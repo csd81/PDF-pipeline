@@ -4,8 +4,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from p0_core.docx_export import export_docx
 from p0_core.errors import InsufficientDiskSpaceError
-from p0_core.io_utils import read_json, sha256_file, write_bytes_atomic, write_json, write_text_atomic
+from p0_core.io_utils import (
+    read_json,
+    sha256_file,
+    write_bytes_atomic,
+    write_json,
+    write_text_atomic,
+)
 from p0_core.phase_contract import resolve_resource_limits
 from p0_core.phase_helpers import committed_artifact_path
 from p0_core.resources import ensure_disk_capacity
@@ -14,6 +21,7 @@ from p0_core.text_utils import coverage_key
 
 from .pdf_verifier import _verify_pdf
 from .reflow_latex import LayoutOverflowError, _safe_comment, render_target_latex
+
 
 def normalize_pdf_mode(raw: Any) -> str:
     if raw is None or raw is False:
@@ -219,8 +227,9 @@ def build_target(project: Path, out_dir: Path, config: dict[str, Any]) -> dict[s
         "error": error,
     }
     write_json(out_path, doc)
+    docx_path = export_docx(doc, out_dir / "target.docx", text_key="target_text")
     return {
-        "passed": True, "path": out_path, "doc": doc,
+        "passed": True, "path": out_path, "docx_path": docx_path, "doc": doc,
         "pdf_mode": pdf_mode, "pdf_status": pdf_status,
         "pdf_path": pdf_path, "tex_path": tex_path,
         "missing_translation": missing_translation,

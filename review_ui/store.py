@@ -36,38 +36,60 @@ def _parse_issue_codes(comment: str) -> list[str]:
     return [part.strip() for part in str(comment or "").split(";") if part.strip()]
 
 
+_NON_DETERMINISTIC_ISSUE_CODES = frozenset({
+    "semantic_evaluator_issue",
+    "semantic_evaluator_failed",
+    "semantic_evaluator_invalid",
+    "semantic_evaluator_mismatch",
+    "semantic_evaluator_missing",
+    "reverse_translation_mismatch",
+    "semantic_length_truncation",
+    "semantic_length_expansion",
+    "untranslated_source_copy",
+})
+
+
 class ReviewStore:
     """Thread- and process-safe store backed directly by the 10-column review TSV."""
 
     def __init__(
         self,
-        project: Path | str,
+        project: Path | str | None = None,
         *,
         tsv_path: Path | str | None = None,
         candidates_path: Path | str | None = None,
         knowledge_db: KnowledgeDB | None = None,
     ) -> None:
-        self.project = Path(project).resolve()
-        self.tsv_path = (
-            Path(tsv_path).resolve()
-            if tsv_path is not None
-            else default_review_tsv(self.project)
-        )
-        self.candidates_path = (
+        self.project: Path | None = Path(project).resolve() if project is not None else None
+        if tsv_path is not None:
+            self.tsv_path: Path | None = Path(tsv_path).resolve()
+        elif self.project is not None:
+            self.tsv_path = default_review_tsv(self.project)
+        else:
+            self.tsv_path = None
+        self.candidates_path: Path | None = (
             Path(candidates_path).resolve()
             if candidates_path is not None
-            else self.project / "project" / "review" / "p6_translate_candidates.json"
+            else (
+                self.project / "project" / "review" / "p6_translate_candidates.json"
+                if self.project is not None
+                else None
+            )
         )
-        self._translation_path = (
+        self._translation_path: Path | None = (
             self.project / "project" / "artifacts" / "p6_translate" / "translation.json"
+            if self.project is not None
+            else None
         )
-        self._snapshots_dir = (
+        self._snapshots_dir: Path | None = (
             self.project / "project" / "artifacts" / "p2_vision" / "snapshots"
+            if self.project is not None
+            else None
         )
         self.knowledge_db = knowledge_db or KnowledgeDB()
 
     def read_rows(self) -> list[dict[str, str]]:
-        if not self.tsv_path.is_file():
+        if self.tsv_path is None or not self.tsv_path.is_file():
             return []
         with self.tsv_path.open("r", encoding="utf-8", newline="") as handle:
             reader = csv.DictReader(handle, delimiter="\t")
@@ -79,6 +101,8 @@ class ReviewStore:
             return rows
 
     def write_rows(self, rows: list[dict[str, str]]) -> None:
+        if self.tsv_path is None:
+            raise ValueError("No workspace loaded. Upload or open a project first.")
         buf = io.StringIO()
         writer = csv.writer(buf, delimiter="\t", lineterminator="\n")
         writer.writerow(REVIEW_TSV_COLUMNS)
@@ -88,7 +112,7 @@ class ReviewStore:
 
     def _load_translation_meta(self) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
         default_meta = {"source_language": "en", "target_language": "hu", "glossary": {}}
-        if not self._translation_path.is_file():
+        if self._translation_path is None or not self._translation_path.is_file():
             return {}, default_meta
         try:
             doc = read_json(self._translation_path)
@@ -124,7 +148,7 @@ class ReviewStore:
         return by_id, meta
 
     def _load_candidates(self) -> dict[str, list[dict[str, str]]]:
-        if not self.candidates_path.is_file():
+        if self.candidates_path is None or not self.candidates_path.is_file():
             return {}
         try:
             raw = read_json(self.candidates_path)
@@ -149,7 +173,13 @@ class ReviewStore:
                 normalized[str(key)] = entries
         return normalized
 
+    def _primary_segment_id(self, row: dict[str, str]) -> str:
+        ids = row_segment_ids(row)
+        return ids[0] if ids else row["alignment_id"].split(":")[0]
+
     def save_candidate(self, alignment_id: str, label: str, text: str) -> None:
+        if self.candidates_path is None:
+            raise ValueError("No workspace loaded. Upload or open a project first.")
         cleaned = str(text or "").strip()
         if not cleaned:
             return
@@ -174,7 +204,7 @@ class ReviewStore:
             write_json(self.candidates_path, raw, compact=False)
 
     def page_snapshot_path(self, page: int) -> Path | None:
-        if page < 1:
+        if page < 1 or self._snapshots_dir is None:
             return None
         candidate = self._snapshots_dir / f"page_{page:03d}.png"
         return candidate if candidate.is_file() else None
@@ -211,8 +241,9 @@ class ReviewStore:
                 "source_preview": row["source_text"][:100],
             })
         return {
-            "project": str(self.project),
-            "tsv_path": str(self.tsv_path),
+            "workspace_loaded": self.project is not None,
+            "project": str(self.project) if self.project is not None else "",
+            "tsv_path": str(self.tsv_path) if self.tsv_path is not None else "",
             "total": len(items),
             "resolved": resolved,
             "pending": len(items) - resolved,
@@ -229,11 +260,7 @@ class ReviewStore:
         by_id, doc_meta = self._load_translation_meta()
         candidates_map = self._load_candidates()
 
-        primary_seg_id = (
-            target_row["source_object_ids"].split(",")[0].strip()
-            if target_row["source_object_ids"]
-            else alignment_id.split(":")[0]
-        )
+        primary_seg_id = self._primary_segment_id(target_row)
         seg = by_id.get(primary_seg_id, {})
         source_text = target_row["source_text"]
         target_text = target_row["target_text"]
@@ -288,6 +315,8 @@ class ReviewStore:
 
     def save_proposal(self, alignment_id: str, proposed_target_text: str) -> dict[str, Any]:
         """Atomically update proposed_target_text for alignment_id in the review TSV."""
+        if self.project is None or self.tsv_path is None:
+            raise ValueError("No workspace loaded. Upload or open a project first.")
         with locked_path(self.tsv_path):
             rows = self.read_rows()
             found = False
@@ -316,6 +345,8 @@ class ReviewStore:
 
     def export_decisions_json(self) -> dict[str, Any]:
         """Export resolved TSV proposals into decisions.json (merges with existing)."""
+        if self.project is None or self.tsv_path is None:
+            raise ValueError("No workspace loaded. Upload or open a project first.")
         rows = self.read_rows()
         by_seg: dict[str, list[dict[str, str]]] = {}
         for row in rows:
@@ -323,10 +354,13 @@ class ReviewStore:
                 by_seg.setdefault(sid, []).append(row)
 
         updates: dict[str, str] = {}
+        cleared: set[str] = set()
         for sid, seg_rows in by_seg.items():
             ordered = sorted(seg_rows, key=sentence_order)
             if ordered and all(r["proposed_target_text"].strip() for r in ordered):
                 updates[sid] = " ".join(r["proposed_target_text"].strip() for r in ordered)
+            else:
+                cleared.add(sid)
 
         dec_path = decisions_file(self.project, {})
         with locked_path(dec_path):
@@ -334,7 +368,11 @@ class ReviewStore:
             if dec_path.is_file():
                 raw = read_json(dec_path)
                 if isinstance(raw, dict):
-                    existing = {str(k): str(v) for k, v in raw.items()}
+                    existing = {
+                        str(k): str(v)
+                        for k, v in raw.items()
+                        if str(k) not in cleared
+                    }
             merged = {**existing, **updates}
             write_json(dec_path, merged, compact=False)
         return {
@@ -345,6 +383,13 @@ class ReviewStore:
 
     def revalidate_pending(self, *, mark_clean_resolved: bool = False) -> dict[str, Any]:
         """Re-run deterministic checks on all pending rows against the updated Knowledge DB."""
+        if self.tsv_path is None:
+            return {
+                "checked": 0,
+                "now_clean_count": 0,
+                "now_clean_ids": [],
+                "still_failing_count": 0,
+            }
         locked = locked_path(self.tsv_path)
         with locked:
             rows = self.read_rows()
@@ -360,11 +405,7 @@ class ReviewStore:
                     continue
                 checked += 1
                 aid = row["alignment_id"]
-                primary_seg_id = (
-                    row["source_object_ids"].split(",")[0].strip()
-                    if row["source_object_ids"]
-                    else aid.split(":")[0]
-                )
+                primary_seg_id = self._primary_segment_id(row)
                 seg = by_id.get(primary_seg_id, {})
                 glossary_hits = seg.get("glossary_hits") or {}
                 rep = validate_candidate_text(
@@ -377,6 +418,10 @@ class ReviewStore:
                     terminology_dir=term_dir,
                 )
                 if rep["passed"]:
+                    existing_codes = set(_parse_issue_codes(row["review_comment"]))
+                    if existing_codes & _NON_DETERMINISTIC_ISSUE_CODES:
+                        still_failing_ids.append(aid)
+                        continue
                     now_clean_ids.append(aid)
                     if mark_clean_resolved and str(row["target_text"]).strip():
                         row["proposed_target_text"] = row["target_text"].strip()

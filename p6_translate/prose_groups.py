@@ -139,6 +139,7 @@ def translate_prose_groups(
     """Translate assembled prose groups with segment tags and per-segment fallback."""
     if not callable(translator) or not pending:
         return
+    active_translator: TranslationProvider = translator
     groups = assemble_prose_groups(pending)
     if not groups:
         return
@@ -148,7 +149,7 @@ def translate_prose_groups(
             index, enriched = group[0]
             return {
                 index: _translate_single_segment(
-                    translator, enriched, glossary, project=project, config=config,
+                    active_translator, enriched, glossary, project=project, config=config,
                 )
             }
         tagged_parts: list[str] = []
@@ -200,7 +201,7 @@ def translate_prose_groups(
         try:
             translated = str(
                 invoke_tracked_callable(
-                    translator,
+                    active_translator,
                     payload,
                     glossary,
                     project=project,
@@ -215,7 +216,7 @@ def translate_prose_groups(
         parts = parse_tagged_translation(translated, len(group))
         if parts is None:
             return {
-                index: _translate_single_segment(translator, enriched, glossary, project=project, config=config)
+                index: _translate_single_segment(active_translator, enriched, glossary, project=project, config=config)
                 for index, enriched in group
             }
         return {group[pos][0]: parts[pos] for pos in range(len(group))}

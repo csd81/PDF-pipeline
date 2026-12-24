@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import Any
 from p0_core.furniture import is_page_furniture
+from p0_core.schema import ordered_page_objects
 
 
 def evaluate_page(res: dict[str, Any], page: dict[str, Any]) -> dict[str, Any]:
@@ -22,7 +23,7 @@ def evaluate(res: dict[str, Any]) -> dict[str, Any]:
         if "## Contents" in text and "](#" not in text:
             issues.append({"code": f"broken_toc_{name}"})
     objects = [
-        o for page in res["doc"].get("pages", []) for o in page.get("objects", [])
+        o for page in res["doc"].get("pages", []) for o in ordered_page_objects(page)
         if not (isinstance(o, dict) and is_page_furniture(o, page))
     ]
     source_ids = [o.get("id") for o in objects if str(o.get("text") or "").strip()]

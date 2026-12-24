@@ -10,15 +10,21 @@ _MIN_NATIVE_WORDS = 2
 _VISUAL_DRAWING_THRESHOLD = 20
 
 
-def _clipped_area(box: Any, width: float, height: float) -> float:
+def _clipped_area(
+    box: Any,
+    x_min: float,
+    y_min: float,
+    x_max: float,
+    y_max: float,
+) -> float:
     if not (isinstance(box, (list, tuple)) and len(box) == 4):
         return 0.0
     try:
         x0, y0, x1, y1 = (float(v) for v in box)
     except (TypeError, ValueError):
         return 0.0
-    x0, x1 = max(0.0, min(x0, x1)), max(0.0, min(width, max(x0, x1)))
-    y0, y1 = max(0.0, min(y0, y1)), max(0.0, min(height, max(y0, y1)))
+    x0, x1 = max(x_min, min(x0, x1)), max(x_min, min(x_max, max(x0, x1)))
+    y0, y1 = max(y_min, min(y0, y1)), max(y_min, min(y_max, max(y0, y1)))
     return max(0.0, x1 - x0) * max(0.0, y1 - y0)
 
 
@@ -30,9 +36,12 @@ def analyze_page(page: Any) -> dict[str, Any]:
     vision/OCR. Pages with a native text layer plus visual content keep the
     native text strategy but allow a visual-only vision pass downstream.
     """
+    x_min = y_min = x_max = y_max = 0.0
     width = height = 0.0
     try:
         rect = page.rect
+        x_min, y_min = float(rect.x0), float(rect.y0)
+        x_max, y_max = float(rect.x1), float(rect.y1)
         width, height = float(rect.width), float(rect.height)
     except (AttributeError, TypeError, ValueError, RuntimeError):
         pass
@@ -55,7 +64,7 @@ def analyze_page(page: Any) -> dict[str, Any]:
     try:
         image_count = len(page.get_images(full=True) or [])
         for info in page.get_image_info() or []:
-            image_area += _clipped_area(info.get("bbox"), width, height)
+            image_area += _clipped_area(info.get("bbox"), x_min, y_min, x_max, y_max)
     except (AttributeError, TypeError, ValueError, RuntimeError):
         pass
     drawing_count = 0

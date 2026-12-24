@@ -351,6 +351,52 @@ def _collect_equation_and_standalone_captions(
             caption_objects.add(oi)
 
 
+def _is_full_width_box(box: list[float], page_width: float) -> bool:
+    return page_width > 0 and (float(box[2]) - float(box[0])) >= page_width * 0.62
+
+
+def _page_has_two_columns(objects: list[dict[str, Any]], page: dict[str, Any], width: float) -> bool:
+    narrow_boxes = [
+        parse_bbox(o.get("bbox"))
+        for o in objects
+        if not is_page_furniture(o, page) and _object_has_content(o)
+    ]
+    narrow = [
+        b for b in narrow_boxes
+        if b is not None and not _is_full_width_box(b, width)
+    ]
+    return (
+        any((b[0] + b[2]) / 2.0 < width * 0.5 for b in narrow)
+        and any((b[0] + b[2]) / 2.0 >= width * 0.5 for b in narrow)
+    )
+
+
+def _collect_spanning_blocks(
+    objects: list[dict[str, Any]], page: dict[str, Any], width: float,
+    fixed_anchors: list[dict[str, Any]], caption_objects: set[int],
+) -> None:
+    """Keep full-width titles/abstracts/banners out of narrow two-column tracks."""
+    if not _page_has_two_columns(objects, page, width):
+        return
+    for oi, obj in enumerate(objects):
+        if oi in caption_objects or is_page_furniture(obj, page):
+            continue
+        figure = obj.get("figure") if isinstance(obj.get("figure"), dict) else {}
+        if figure.get("asset_path"):
+            continue
+        tgt = str(obj.get("target_text") or "").strip()
+        if not tgt:
+            continue
+        box = parse_bbox(obj.get("bbox"))
+        if box is None or not _is_full_width_box(box, width):
+            continue
+        fixed_anchors.append({
+            "kind": "spanning", "bbox": box, "parts": [tgt],
+            "owner": oi, "object": obj, "owner_ids": [str(obj.get("id"))],
+        })
+        caption_objects.add(oi)
+
+
 def _collect_fixed_anchors(
     objects: list[dict[str, Any]], page: dict[str, Any], width: float, height: float,
     caption_groups: dict[str, list[list[float]]], caption_texts: dict[str, str],
@@ -359,6 +405,7 @@ def _collect_fixed_anchors(
         objects, page, width, height, caption_groups, caption_texts,
     )
     _collect_equation_and_standalone_captions(objects, page, fixed_anchors, caption_objects)
+    _collect_spanning_blocks(objects, page, width, fixed_anchors, caption_objects)
     return fixed_anchors, caption_objects
 
 
@@ -377,10 +424,11 @@ def _compute_column_intervals(
         if isinstance(o.get("bbox"), list) and len(o["bbox"]) == 4
         and not is_page_furniture(o, page) and _object_has_content(o)
     ]
-    has_two_columns = (
-        any((o["bbox"][0] + o["bbox"][2]) / 2 < width * 0.5 for o in valid_boxes)
-        and any((o["bbox"][0] + o["bbox"][2]) / 2 >= width * 0.5 for o in valid_boxes)
-    )
+    has_two_columns = _page_has_two_columns(objects, page, width)
+    column_boxes = [
+        o for o in valid_boxes
+        if not has_two_columns or not _is_full_width_box([float(v) for v in o["bbox"]], width)
+    ]
 
     def col_index(obj: dict[str, Any]) -> int:
         bbox = obj.get("bbox")
@@ -390,8 +438,18 @@ def _compute_column_intervals(
 
     col_bounds: dict[int, tuple[float, float]] = {}
     for cidx in ({0, 1} if has_two_columns else {0}):
-        boxes = [[float(v) for v in o["bbox"]] for o in valid_boxes if col_index(o) == cidx]
-        boxes.extend(anchor["bbox"] for anchor in fixed_anchors if col_index({"bbox": anchor["bbox"]}) == cidx)
+        boxes = [
+            [float(v) for v in o["bbox"]]
+            for o in column_boxes
+            if col_index(o) == cidx
+            and (not has_two_columns or not _is_full_width_box([float(v) for v in o["bbox"]], width))
+        ]
+        boxes.extend(
+            anchor["bbox"]
+            for anchor in fixed_anchors
+            if col_index({"bbox": anchor["bbox"]}) == cidx
+            and (not has_two_columns or not _is_full_width_box(anchor["bbox"], width))
+        )
         if boxes:
             col_bounds[cidx] = (min(b[0] for b in boxes), max(b[2] for b in boxes))
     if not col_bounds:
@@ -404,7 +462,8 @@ def _compute_column_intervals(
         margin = min(36.0, max(0.0, min(bbox_candidates)))
         col_bounds[0] = (margin, max(margin + 10.0, width - margin))
 
-    top = min(float(o["bbox"][1]) for o in valid_boxes) if valid_boxes else 24.0
+    top_boxes = column_boxes if has_two_columns and column_boxes else valid_boxes
+    top = min(float(o["bbox"][1]) for o in top_boxes) if top_boxes else 24.0
     bottom = height - 14.0
     intervals_by_col: dict[int, list[tuple[float, float]]] = {}
     for cidx, (cx0, cx1) in col_bounds.items():
@@ -475,6 +534,23 @@ def _render_fixed_anchor(
         return
     caption_text = "\n".join(part for part in anchor.get("parts", []) if part)
     if not caption_text.strip():
+        return
+    if anchor["kind"] == "spanning":
+        sp_obj = anchor.get("object") if isinstance(anchor.get("object"), dict) else {}
+        sp_kind = str(sp_obj.get("kind") or "").casefold()
+        target_rows = table_rows(sp_obj, "target_table") if kind_group(sp_kind) == "table" else []
+        font_names = " ".join(str(v) for v in (sp_obj.get("font_names") or [])).casefold()
+        bold = any(token in font_names for token in ("bold", "black", "heavy")) or sp_kind == "title"
+        italic = any(token in font_names for token in ("italic", "oblique"))
+        size = fit_font_size(caption_text, box_w, box_h, measure_font, min_size=1.0)
+        rendered = (
+            _render_table(target_rows)
+            if target_rows
+            else render_text_with_math(caption_text, inline_equations=False)
+        )
+        entries.append(textblock(
+            ax0, ay0, box_w, box_h, rendered, font_size=size, bold=bold, italic=italic,
+        ))
         return
     is_equation = anchor["kind"] == "equation"
     if is_equation and source_pdf and source_pdf.is_file() and out_dir is not None:

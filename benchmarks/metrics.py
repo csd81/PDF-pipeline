@@ -23,8 +23,25 @@ def _safe_div(num: float, den: float) -> float:
     return round(num / den, 4) if den > 0 else 0.0
 
 
+_SEVERITY_ORDER: dict[str, int] = {
+    "critical": 0,
+    "major": 1,
+    "minor": 2,
+    "neutral": 3,
+}
+
+
 def _defect_matches(expected: dict[str, Any], actual: RecordedIssue) -> bool:
     if expected["category"] != actual.category:
+        return False
+    exp_sev = str(expected.get("severity") or "").strip().casefold()
+    act_sev = str(actual.severity or "").strip().casefold()
+    # Actual severity must be at least as severe as the ground-truth defect.
+    if (
+        exp_sev in _SEVERITY_ORDER
+        and act_sev in _SEVERITY_ORDER
+        and _SEVERITY_ORDER[act_sev] > _SEVERITY_ORDER[exp_sev]
+    ):
         return False
     span = str(expected.get("span_hu") or "").strip().casefold()
     if span:

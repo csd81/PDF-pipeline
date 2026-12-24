@@ -144,8 +144,44 @@ def _wrap_lines(text: str, font: Any, font_size: float, width: float) -> list[st
     return lines
 
 
+def _orient_embedded_image(
+    source_bytes: bytes, asset_box: list[float] | None, rotation: int, dpi: float = 144.0,
+) -> bytes:
+    """Rotate raw PDF XObject image bytes into upright page coordinate space when page is rotated."""
+    rot = int(rotation or 0) % 360
+    if rot == 0 or not source_bytes:
+        return source_bytes
+    try:
+        import pymupdf
+        if isinstance(asset_box, list) and len(asset_box) == 4:
+            w = max(1.0, float(asset_box[2]) - float(asset_box[0]))
+            h = max(1.0, float(asset_box[3]) - float(asset_box[1]))
+        else:
+            with pymupdf.open(stream=source_bytes) as probe:
+                rect = probe[0].rect
+                w, h = (
+                    (float(rect.height), float(rect.width))
+                    if rot in (90, 270)
+                    else (float(rect.width), float(rect.height))
+                )
+        doc = pymupdf.open()
+        try:
+            page = doc.new_page(width=max(1.0, w), height=max(1.0, h))
+            page.insert_image(
+                pymupdf.Rect(0, 0, max(1.0, w), max(1.0, h)),
+                stream=source_bytes,
+                rotate=rot,
+            )
+            return page.get_pixmap(dpi=max(72, int(round(dpi)))).tobytes("png")
+        finally:
+            doc.close()
+    except Exception:  # noqa: BLE001 - renderer boundary
+        return source_bytes
+
+
 def _crop_extracted_image(
     source_bytes: bytes, asset_box: list[float], fig_box: list[float], dpi: float,
+    *, rotation: int = 0,
 ) -> bytes | None:
     """Crop an extracted embedded image (never a page snapshot) to the figure bbox."""
     try:
@@ -160,10 +196,13 @@ def _crop_extracted_image(
         ]
         if clip_box[2] <= clip_box[0] or clip_box[3] <= clip_box[1]:
             return None
+        rot = int(rotation or 0) % 360
         doc = pymupdf.open()
         try:
             page = doc.new_page(width=asset_w, height=asset_h)
-            page.insert_image(pymupdf.Rect(0, 0, asset_w, asset_h), stream=source_bytes)
+            page.insert_image(
+                pymupdf.Rect(0, 0, asset_w, asset_h), stream=source_bytes, rotate=rot,
+            )
             pixmap = page.get_pixmap(clip=pymupdf.Rect(*clip_box), dpi=max(72, int(round(dpi))))
             return pixmap.tobytes("png")
         finally:
@@ -277,8 +316,7 @@ def _embedded_native_labels(oid: str, fig_box: list[float], blocks: list[Any],
             continue
         bx = [float(v) for v in box]
         bx0, by0, bx1, by1 = [min(bx[0], bx[2]), min(bx[1], bx[3]), max(bx[0], bx[2]), max(bx[1], bx[3])]
-        cx, cy = (bx0 + bx1) / 2.0, (by0 + by1) / 2.0
-        if not (fx0 - 1 <= cx <= fx1 + 1 and fy0 - 1 <= cy <= fy1 + 1):
+        if bx0 < fx0 - 1.0 or by0 < fy0 - 1.0 or bx1 > fx1 + 1.0 or by1 > fy1 + 1.0:
             continue
         norm = text.casefold()
         if norm in existing_texts:
@@ -305,17 +343,49 @@ def _load_figure_context(project: Path, config: dict[str, Any]) -> dict[str, Any
     source_pdf = p1_dir / "source.pdf"
     extracted_path = p1_dir / "extracted.json"
     extracted = read_json(extracted_path) if extracted_path.is_file() else {}
-    native_by_page = {
-        int(page.get("page") or 0): page.get("blocks") or []
-        for page in extracted.get("pages", []) if isinstance(page, dict)
-    }
+    native_by_page: dict[int, list[Any]] = {}
+    rotation_by_page: dict[int, int] = {}
+    for page in extracted.get("pages", []):
+        if not isinstance(page, dict):
+            continue
+        pno = int(page.get("page") or 0)
+        rotation_by_page[pno] = int(page.get("rotation") or 0)
+        blocks = list(page.get("blocks") or [])
+        origin = page.get("origin")
+        if (
+            not page.get("origin_normalized")
+            and isinstance(origin, (list, tuple))
+            and len(origin) == 2
+        ):
+            try:
+                dx, dy = float(origin[0]), float(origin[1])
+            except (TypeError, ValueError):
+                dx, dy = 0.0, 0.0
+            if dx != 0.0 or dy != 0.0:
+                normalized_blocks: list[Any] = []
+                for blk in blocks:
+                    box = parse_bbox(blk.get("bbox")) if isinstance(blk, dict) else None
+                    if box is not None:
+                        blk = {
+                            **blk,
+                            "bbox": [
+                                round(box[0] - dx, 3),
+                                round(box[1] - dy, 3),
+                                round(box[2] - dx, 3),
+                                round(box[3] - dy, 3),
+                            ],
+                        }
+                    normalized_blocks.append(blk)
+                blocks = normalized_blocks
+        native_by_page[pno] = blocks
     model = read_json(p7_dir / "locked" / "document_model.json")
     lock = read_json(p7_dir / "source_lock.json")
     context_path = p9_dir / "context.json"
     context = read_json(context_path) if context_path.is_file() else {}
     return {
         "source_pdf": source_pdf, "p1_assets_dir": p1_dir / "assets",
-        "native_by_page": native_by_page, "model": model, "lock": lock,
+        "native_by_page": native_by_page, "rotation_by_page": rotation_by_page,
+        "model": model, "lock": lock,
         "glossary": dict(context.get("glossary") or config.get("glossary") or {}),
         "source_lang": str(context.get("source_lang") or config.get("source_language") or "en"),
         "target_lang": str(context.get("target_lang") or config.get("target_language") or "hu"),
@@ -358,23 +428,29 @@ def _figure_targets(
 
 def _source_asset_payload(
     source_asset: dict[str, Any] | None, p1_assets_dir: Path, source_pdf: Path,
-    pno: int, fig_box: list[float],
+    pno: int, fig_box: list[float], *, rotation: int = 0,
 ) -> tuple[bytes | None, str | None, bytes | None]:
     if source_asset is None:
         return None, None, None
     candidate = p1_assets_dir / str(source_asset.get("source_file") or "")
     if not (candidate.is_file() and sha256_file(candidate) == source_asset.get("sha256")):
         return None, None, None
-    source_bytes = candidate.read_bytes()
+    raw_bytes = candidate.read_bytes()
     source_file = str(source_asset.get("source_file"))
     asset_box = source_asset.get("bbox")
+    dpi = _native_asset_dpi(source_asset)
     cropped = None
     if (isinstance(asset_box, list) and len(asset_box) == 4
             and _area(asset_box) > 3.0 * max(_area(fig_box), 1.0)):
         cropped = _crop_extracted_image(
-            source_bytes, asset_box, fig_box, _native_asset_dpi(source_asset),
+            raw_bytes, asset_box, fig_box, dpi, rotation=rotation,
         )
-    return source_bytes, source_file, cropped
+    oriented = _orient_embedded_image(
+        raw_bytes, asset_box if isinstance(asset_box, list) else None, rotation, dpi,
+    )
+    if int(rotation or 0) % 360 != 0 and oriented is not raw_bytes:
+        source_file = f"{Path(source_file).stem}.png"
+    return oriented, source_file, cropped
 
 
 def _fit_and_build_labels(
@@ -494,41 +570,38 @@ def _batch_verify_figures(
     return [failure for group in nested for failure in group]
 
 
-def translate_images(project: Path, out_dir: Path, config: dict[str, Any]) -> dict[str, Any]:
-    ctx = _load_figure_context(project, config)
-    model, lock, decisions = ctx["model"], ctx["lock"], ctx["decisions"]
+def _collect_figure_jobs(
+    ctx: dict[str, Any],
+    out_dir: Path,
+    translator: TranslationProvider | None,
+    mock_mode: bool,
+) -> tuple[list[dict[str, Any]], list[tuple[int, int, dict[str, Any]]], dict[str, Any] | None]:
+    """Collect figure targets and translatable label jobs across all pages."""
+    model, decisions = ctx["model"], ctx["decisions"]
     glossary, target_lang = ctx["glossary"], ctx["target_lang"]
-    translator: TranslationProvider | None = config.get("figure_translator") or config.get("translator")
-    min_font = float(config.get("min_readable_font_size") or 6.0)
-    figures_dir = out_dir / "figures"
-    figures: dict[str, Any] = {}
-    fit_failures: list[dict[str, Any]] = []
-    verification_caller: VisionProvider | None = (
-        config.get("figure_verification_caller") or config.get("verification_vision_caller")
-    )
-    asset_paths: list[tuple[str, Path]] = []
-    mock_mode = bool(config.get("mock_mode"))
-
-    # 1. Collect all figure work items and translatable labels across all pages.
     figure_items: list[dict[str, Any]] = []
     translation_jobs: list[tuple[int, int, dict[str, Any]]] = []
+
     for page in model.get("pages", []):
         pno = int(page.get("page") or 0)
         page_w, page_h = float(page.get("width") or 0), float(page.get("height") or 0)
         assets = [a for a in page.get("assets") or [] if isinstance(a, dict)]
         blocks = ctx["native_by_page"].get(pno, [])
+        rotation = int(ctx.get("rotation_by_page", {}).get(pno) or page.get("rotation") or 0)
         source_lines = pdf_text_lines_with_text(ctx["source_pdf"], pno) if ctx["source_pdf"].is_file() else []
+        standalone_objects = [o for o in page.get("objects", []) if isinstance(o, dict)]
+
         for obj, fig_box in _figure_targets(page, blocks, source_lines):
             oid = str(obj["id"])
             raw_labels = list(obj.get("labels")) if isinstance(obj.get("labels"), list) else []
             source_asset = _source_asset(assets, fig_box)
             source_bytes, source_file, cropped_bytes = _source_asset_payload(
                 source_asset, ctx["p1_assets_dir"], ctx["source_pdf"], pno, fig_box,
+                rotation=rotation,
             )
             if raw_labels or source_bytes is not None:
                 raw_labels.extend(_embedded_native_labels(
-                    oid, fig_box, blocks, raw_labels,
-                    standalone_objects=[o for o in page.get("objects", []) if isinstance(o, dict)],
+                    oid, fig_box, blocks, raw_labels, standalone_objects=standalone_objects,
                 ))
             if not raw_labels and source_bytes is None:
                 continue
@@ -563,20 +636,18 @@ def translate_images(project: Path, out_dir: Path, config: dict[str, Any]) -> di
                     elif mock_mode:
                         target_text = f"[{target_lang.upper()}] {source_text}"
                     else:
-                        return {
+                        return [], [], {
                             "passed": False, "error": "figure_translator_missing",
                             "doc": {"schema_version": 1, "lock_id": ctx["lock"].get("lock_id", ""),
                                     "source_language": ctx["source_lang"], "target_language": target_lang,
-                                    "page_count": ctx["model"].get("page_count", 0), "figures": {}},
-                            "model": ctx["model"], "out_dir": out_dir, "asset_paths": [], "fit_failures": [],
-                            "min_font_size": min_font, "decisions": decisions,
+                                    "page_count": model.get("page_count", 0), "figures": {}},
+                            "model": model, "out_dir": out_dir, "asset_paths": [], "fit_failures": [],
+                            "min_font_size": 6.0, "decisions": decisions,
                         }
                     disposition = "translated"
                 label_specs.append({
-                    "label_id": label_id,
-                    "source_text": source_text,
-                    "disposition": disposition,
-                    "raw": raw,
+                    "label_id": label_id, "source_text": source_text,
+                    "disposition": disposition, "raw": raw,
                 })
                 translated_texts.append(target_text)
 
@@ -587,6 +658,29 @@ def translate_images(project: Path, out_dir: Path, config: dict[str, Any]) -> di
                 "source_file": source_file, "cropped_bytes": cropped_bytes,
                 "label_specs": label_specs, "translated_texts": translated_texts,
             })
+    return figure_items, translation_jobs, None
+
+
+def translate_images(project: Path, out_dir: Path, config: dict[str, Any]) -> dict[str, Any]:
+    ctx = _load_figure_context(project, config)
+    model, lock, decisions = ctx["model"], ctx["lock"], ctx["decisions"]
+    glossary, target_lang = ctx["glossary"], ctx["target_lang"]
+    translator: TranslationProvider | None = config.get("figure_translator") or config.get("translator")
+    min_font = float(config.get("min_readable_font_size") or 6.0)
+    figures_dir = out_dir / "figures"
+    figures: dict[str, Any] = {}
+    fit_failures: list[dict[str, Any]] = []
+    verification_caller: VisionProvider | None = (
+        config.get("figure_verification_caller") or config.get("verification_vision_caller")
+    )
+    asset_paths: list[tuple[str, Path]] = []
+    mock_mode = bool(config.get("mock_mode"))
+
+    # 1. Collect all figure work items and translatable labels across all pages.
+    figure_items, translation_jobs, error_res = _collect_figure_jobs(ctx, out_dir, translator, mock_mode)
+    if error_res is not None:
+        error_res["min_font_size"] = min_font
+        return error_res
 
     # 2. Batch-translate all figure labels in a single bounded worker pool.
     if translation_jobs:

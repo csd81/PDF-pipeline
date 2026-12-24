@@ -27,7 +27,15 @@ def _is_math_font(name: Any) -> bool:
     return any(hint in base for hint in _MATH_FONT_HINTS)
 
 
-def _page_span_metadata(page: Any) -> list[dict[str, Any]]:
+def _page_origin(page: Any) -> tuple[float, float]:
+    try:
+        rect = page.rect
+        return float(rect.x0), float(rect.y0)
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        return 0.0, 0.0
+
+
+def _page_span_metadata(page: Any, *, dx: float = 0.0, dy: float = 0.0) -> list[dict[str, Any]]:
     spans: list[dict[str, Any]] = []
     try:
         blocks = page.get_text("dict").get("blocks", [])
@@ -43,20 +51,27 @@ def _page_span_metadata(page: Any) -> list[dict[str, Any]]:
             sizes = [float(sp.get("size") or 0.0) for sp in line_spans]
             base_size = max(sizes) if sizes else 0.0
             origins = [sp.get("origin") for sp in line_spans if isinstance(sp.get("origin"), (list, tuple)) and len(sp.get("origin")) >= 2]
-            base_y = origins[0][1] if origins else 0.0
+            base_y = (float(origins[0][1]) - dy) if origins else 0.0
             for sp in line_spans:
                 box = sp.get("bbox")
                 if not (isinstance(box, (list, tuple)) and len(box) == 4):
                     continue
                 size = float(sp.get("size") or 0.0)
                 origin = sp.get("origin")
-                oy = float(origin[1]) if isinstance(origin, (list, tuple)) and len(origin) >= 2 else float(box[3])
+                oy = (
+                    (float(origin[1]) - dy)
+                    if isinstance(origin, (list, tuple)) and len(origin) >= 2
+                    else (float(box[3]) - dy)
+                )
                 is_small = base_size > 0 and size < base_size * 0.85
                 spans.append({
                     "text": str(sp.get("text") or ""),
                     "font": str(sp.get("font") or ""),
                     "size": size,
-                    "bbox": [float(v) for v in box],
+                    "bbox": [
+                        float(box[0]) - dx, float(box[1]) - dy,
+                        float(box[2]) - dx, float(box[3]) - dy,
+                    ],
                     "origin_y": oy,
                     "superscript": bool(is_small and oy < base_y - 1.5),
                     "subscript": bool(is_small and oy > base_y + 1.5),
@@ -64,7 +79,7 @@ def _page_span_metadata(page: Any) -> list[dict[str, Any]]:
     return spans
 
 
-def _drawing_rules(page: Any) -> list[list[float]]:
+def _drawing_rules(page: Any, *, dx: float = 0.0, dy: float = 0.0) -> list[list[float]]:
     try:
         drawings = page.get_drawings()
     except Exception:
@@ -75,7 +90,8 @@ def _drawing_rules(page: Any) -> list[list[float]]:
         if rect is None:
             continue
         try:
-            x0, y0, x1, y1 = float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)
+            x0, y0 = float(rect.x0) - dx, float(rect.y0) - dy
+            x1, y1 = float(rect.x1) - dx, float(rect.y1) - dy
         except (AttributeError, TypeError, ValueError):
             continue
         w, h = abs(x1 - x0), abs(y1 - y0)
@@ -124,12 +140,12 @@ def _block_math_metadata(block: dict[str, Any], spans: list[dict[str, Any]],
     )
     superscripts = sum(1 for sp in inside if sp["superscript"])
     subscripts = sum(1 for sp in inside if sp["subscript"])
-    vector_rules = rules_in_bbox(rules, bbox)
+    vector_rules = rules_in_bbox(rules, bbox, margin=2.5)
     horizontal_rules = 0
     vertical_rules = 0
     for rule in rules:
         cx, cy = (rule[0] + rule[2]) / 2.0, (rule[1] + rule[3]) / 2.0
-        if not (x0 - 1.5 <= cx <= x1 + 1.5 and y0 - 1.5 <= cy <= y1 + 1.5):
+        if not (x0 - 2.5 <= cx <= x1 + 2.5 and y0 - 2.5 <= cy <= y1 + 2.5):
             continue
         if (rule[2] - rule[0]) >= (rule[3] - rule[1]):
             horizontal_rules += 1
@@ -160,15 +176,20 @@ def _block_math_metadata(block: dict[str, Any], spans: list[dict[str, Any]],
     }
 
 
-def _round_bbox(raw: Any) -> list[float]:
+def _round_bbox(raw: Any, *, dx: float = 0.0, dy: float = 0.0) -> list[float]:
     x0, y0, x1, y1 = (float(v) for v in raw[:4])
+    x0 -= dx
+    x1 -= dx
+    y0 -= dy
+    y1 -= dy
     return [round(min(x0, x1), 3), round(min(y0, y1), 3), round(max(x0, x1), 3), round(max(y0, y1), 3)]
 
 
 
 def _extract_images(doc: Any, page: Any, page_no: int, assets_dir: Path,
                     asset_paths: list[tuple[str, Path]],
-                    errors: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+                    errors: list[dict[str, Any]] | None = None,
+                    *, dx: float = 0.0, dy: float = 0.0) -> list[dict[str, Any]]:
     images: list[dict[str, Any]] = []
     try:
         infos = list(page.get_image_info(xrefs=True))
@@ -199,16 +220,18 @@ def _extract_images(doc: Any, page: Any, page_no: int, assets_dir: Path,
             target = assets_dir / filename
             if not target.is_file():
                 write_bytes_atomic(target, bytes(data))
-                asset_paths.append((f"asset_{digest[:16]}", target))
+            asset_key = f"asset_{digest[:16]}"
+            if not any(existing_key == asset_key for existing_key, _ in asset_paths):
+                asset_paths.append((asset_key, target))
             saved[xref] = (filename, int(extracted.get("width") or 0), int(extracted.get("height") or 0), digest)
         filename, width, height, digest = saved[xref]
-        bbox = _round_bbox(info.get("bbox") or [0, 0, 0, 0])
-        page_rect = page.rect
+        bbox = _round_bbox(info.get("bbox") or [0, 0, 0, 0], dx=dx, dy=dy)
+        page_w, page_h = float(page.rect.width), float(page.rect.height)
         clipped = _round_bbox([
-            max(float(page_rect.x0), min(float(page_rect.x1), bbox[0])),
-            max(float(page_rect.y0), min(float(page_rect.y1), bbox[1])),
-            max(float(page_rect.x0), min(float(page_rect.x1), bbox[2])),
-            max(float(page_rect.y0), min(float(page_rect.y1), bbox[3])),
+            max(0.0, min(page_w, bbox[0])),
+            max(0.0, min(page_h, bbox[1])),
+            max(0.0, min(page_w, bbox[2])),
+            max(0.0, min(page_h, bbox[3])),
         ])
         if clipped[2] <= clipped[0] or clipped[3] <= clipped[1]:
             continue
@@ -224,7 +247,8 @@ def _extract_images(doc: Any, page: Any, page_no: int, assets_dir: Path,
     return images
 
 
-def _extract_links(page: Any, page_no: int, errors: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+def _extract_links(page: Any, page_no: int, errors: list[dict[str, Any]] | None = None,
+                   *, dx: float = 0.0, dy: float = 0.0) -> list[dict[str, Any]]:
     links: list[dict[str, Any]] = []
     try:
         raw_links = list(page.get_links() or [])
@@ -241,7 +265,7 @@ def _extract_links(page: Any, page_no: int, errors: list[dict[str, Any]] | None 
             "page": link.get("page"),
             "uri": link.get("uri"),
             "file": link.get("file"),
-            "bbox": _round_bbox(bbox) if bbox is not None else None,
+            "bbox": _round_bbox(bbox, dx=dx, dy=dy) if bbox is not None else None,
         })
     return links
 
@@ -279,9 +303,10 @@ def _extract_page(
     doc: Any, page: Any, idx: int, assets_dir: Path, asset_paths: list[tuple[str, Path]],
     extraction_errors: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    dx, dy = _page_origin(page)
     blocks: list[dict[str, Any]] = []
-    spans = _page_span_metadata(page)
-    rules = _drawing_rules(page)
+    spans = _page_span_metadata(page, dx=dx, dy=dy)
+    rules = _drawing_rules(page, dx=dx, dy=dy)
     page_height = float(page.rect.height)
     for raw in page.get_text("blocks"):
         if len(raw) < 7 or int(raw[6]) != 0:
@@ -291,15 +316,17 @@ def _extract_page(
             continue
         block = {
             "id": f"p{idx}_b{len(blocks) + 1}", "kind": "paragraph",
-            "text": text, "bbox": _round_bbox(raw[:4]),
+            "text": text, "bbox": _round_bbox(raw[:4], dx=dx, dy=dy),
         }
         block.update(_block_math_metadata(block, spans, rules))
         block["furniture"] = bool(is_page_furniture(block, {"height": page_height}))
         blocks.append(block)
     raw_font_list = [str(font[3]) for font in page.get_fonts() if len(font) > 3 and font[3]]
     fonts = sorted({name for name in raw_font_list if name})
-    images = _extract_images(doc, page, idx, assets_dir, asset_paths, extraction_errors)
-    links = _extract_links(page, idx, extraction_errors)
+    images = _extract_images(
+        doc, page, idx, assets_dir, asset_paths, extraction_errors, dx=dx, dy=dy,
+    )
+    links = _extract_links(page, idx, extraction_errors, dx=dx, dy=dy)
     assets = [{"page": idx, **asset} for asset in images]
     raw_text = str(page.get_text("text") or "")
     extracted_text = " ".join(str(block.get("text") or "") for block in blocks)
@@ -318,7 +345,10 @@ def _extract_page(
         "font_complete": set(raw_font_list) == set(fonts),
     }
     page_doc = {
-        "page": idx, "width": round(float(page.rect.width), 3),
+        "page": idx,
+        "origin": [round(dx, 3), round(dy, 3)],
+        "origin_normalized": True,
+        "width": round(float(page.rect.width), 3),
         "height": round(float(page.rect.height), 3), "rotation": int(page.rotation),
         "blocks": blocks, "fonts": fonts, "images": images, "links": links,
         "image_count": len(images), "coverage": coverage, **analyze_page(page),

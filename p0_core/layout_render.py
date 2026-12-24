@@ -296,8 +296,10 @@ def pdf_text_lines_with_text(source_pdf: Path | str, page_number: int) -> list[t
             index = int(page_number) - 1
             if index < 0 or index >= doc.page_count:
                 return []
+            page = doc[index]
+            dx, dy = float(page.rect.x0), float(page.rect.y0)
             lines: list[tuple[list[float], str]] = []
-            for block in doc[index].get_text("dict").get("blocks", []):
+            for block in page.get_text("dict").get("blocks", []):
                 if int(block.get("type") or 0) == 1:
                     continue
                 for line in block.get("lines", []) or []:
@@ -306,7 +308,11 @@ def pdf_text_lines_with_text(source_pdf: Path | str, page_number: int) -> list[t
                         continue
                     box = line.get("bbox")
                     if isinstance(box, (list, tuple)) and len(box) == 4:
-                        lines.append(([float(v) for v in box], text))
+                        lines.append((
+                            [float(box[0]) - dx, float(box[1]) - dy,
+                             float(box[2]) - dx, float(box[3]) - dy],
+                            text,
+                        ))
             return lines
     except Exception:  # noqa: BLE001 - renderer boundary
         return []
@@ -331,12 +337,15 @@ def pdf_vector_rules(source_pdf: Path | str, page_number: int) -> list[list[floa
             index = int(page_number) - 1
             if index < 0 or index >= doc.page_count:
                 return []
+            page = doc[index]
+            dx, dy = float(page.rect.x0), float(page.rect.y0)
             rules: list[list[float]] = []
-            for drawing in doc[index].get_drawings():
+            for drawing in page.get_drawings():
                 rect = drawing.get("rect")
                 if rect is None:
                     continue
-                x0, y0, x1, y1 = float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)
+                x0, y0 = float(rect.x0) - dx, float(rect.y0) - dy
+                x1, y1 = float(rect.x1) - dx, float(rect.y1) - dy
                 w, h = abs(x1 - x0), abs(y1 - y0)
                 if (h <= 2.5 and w >= 2.0) or (w <= 2.5 and h >= 2.0):
                     rules.append([min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)])
@@ -378,7 +387,10 @@ def crop_vector_pdf(source_pdf: Path | str, page_number: int, bbox: list[float],
             index = int(page_number) - 1
             if index < 0 or index >= src.page_count:
                 return False
-            clip = pymupdf.Rect(*[float(v) for v in bbox]) & src[index].rect
+            src_page = src[index]
+            dx, dy = float(src_page.rect.x0), float(src_page.rect.y0)
+            bx0, by0, bx1, by1 = (float(v) for v in bbox[:4])
+            clip = pymupdf.Rect(bx0 + dx, by0 + dy, bx1 + dx, by1 + dy) & src_page.rect
             if clip.is_empty or clip.width < 1 or clip.height < 1:
                 return False
             out = pymupdf.open()

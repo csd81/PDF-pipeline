@@ -110,7 +110,11 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
         if length < 0 or length > MAX_BODY_BYTES:
             raise ValueError("Request body too large.")
         raw = self.rfile.read(length) if length > 0 else b"{}"
-        parsed = json.loads(raw.decode("utf-8"))
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Request body must be valid UTF-8.") from exc
+        parsed = json.loads(decoded)
         if not isinstance(parsed, dict):
             raise TypeError("Expected JSON object.")
         return parsed
@@ -146,6 +150,9 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             ):
                 self._send_json({"error": "Invalid filename"}, status=HTTPStatus.BAD_REQUEST)
                 return
+            if store.project is None:
+                self._send_json({"error": "No workspace loaded"}, status=HTTPStatus.NOT_FOUND)
+                return
             results_root = (store.project / "results").resolve()
             fpath = (results_root / fname).resolve()
             if fpath.parent != results_root or not fpath.is_file():
@@ -160,6 +167,7 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                 ".md": "text/markdown; charset=utf-8",
                 ".tsv": "text/tab-separated-values; charset=utf-8",
                 ".tex": "application/x-tex; charset=utf-8",
+                ".json": "application/json; charset=utf-8",
             }
             data = fpath.read_bytes()
             self.send_response(HTTPStatus.OK)
@@ -169,6 +177,8 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             )
             self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(data)
             return
@@ -253,6 +263,9 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             except KeyError as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
                 return
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
             queue = store.get_queue()
             self._send_json({
                 "saved": True,
@@ -266,7 +279,11 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/export-decisions":
-            result = store.export_decisions_json()
+            try:
+                result = store.export_decisions_json()
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
             self._send_json(result)
             return
 
@@ -351,10 +368,18 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             try:
+                max_examples = int(body.get("max_examples") or 3)
+            except (TypeError, ValueError):
+                self._send_json(
+                    {"error": "max_examples must be an integer."},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            try:
                 result = store.redraft_item(
                     alignment_id,
                     self.server.translator_fn,
-                    max_examples=int(body.get("max_examples") or 3),
+                    max_examples=max_examples,
                     config=self.server.pipeline_config,
                 )
             except KeyError as exc:
@@ -367,13 +392,21 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/propagate":
+            try:
+                max_items = int(body.get("max_items") or 20)
+            except (TypeError, ValueError):
+                self._send_json(
+                    {"error": "max_items must be an integer."},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
             result = store.propagate_fixes(
                 source_alignment_id=str(body.get("alignment_id") or ""),
                 source_term=str(body.get("source_term") or ""),
                 forbidden_hu=str(body.get("forbidden_hu") or ""),
                 translator_fn=self.server.translator_fn,
                 auto_apply_clean=bool(body.get("auto_apply_clean", False)),
-                max_items=int(body.get("max_items") or 20),
+                max_items=max_items,
                 config=self.server.pipeline_config,
             )
             queue = store.get_queue()
@@ -412,7 +445,7 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
 
 
 def create_server(
-    project: Path | str,
+    project: Path | str | None = None,
     *,
     tsv_path: Path | str | None = None,
     candidates_path: Path | str | None = None,
@@ -456,7 +489,11 @@ def create_server(
     ws_root = (
         Path(workspaces_dir).resolve()
         if workspaces_dir is not None
-        else Path(project).resolve().parent / "workspaces"
+        else (
+            Path(project).resolve().parent
+            if project is not None
+            else Path("workspaces").resolve()
+        )
     )
     runner = UploadJobRunner(ws_root, base_config=job_cfg, on_ready=_on_job_ready)
     srv = ReviewHTTPServer(
@@ -475,7 +512,18 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m review_ui.server",
         description="Zero-dependency local web UI for reviewing flagged translation sentences.",
     )
-    parser.add_argument("--project", type=Path, default=Path("workspaces/default"), help="Pipeline project workspace directory.")
+    parser.add_argument(
+        "--project",
+        type=Path,
+        default=None,
+        help="Optional pipeline project workspace directory (omit to start Studio idle).",
+    )
+    parser.add_argument(
+        "--workspaces-dir",
+        type=Path,
+        default=None,
+        help="Directory for uploaded Studio workspaces (default: ./workspaces).",
+    )
     parser.add_argument("--tsv", type=Path, default=None, help="Explicit review TSV path (optional).")
     parser.add_argument("--candidates", type=Path, default=None, help="Optional candidates JSON sidecar.")
     parser.add_argument("--kb-dir", type=Path, default=None, help="Centralized Knowledge Home directory (default: <repo>/kb).")
@@ -493,6 +541,9 @@ def main(argv: list[str] | None = None) -> int:
     translator_fn = None
     pipeline_config: dict[str, Any] | None = None
     provider_cfg = build_provider_config(args)
+    provider_project = (
+        args.project.resolve() if args.project is not None else Path("workspaces").resolve()
+    )
     if provider_cfg.get("llm_model") or provider_cfg.get("llm_strong_model"):
         llm_cfg: dict[str, Any] = {
             "source_language": "en",
@@ -501,9 +552,17 @@ def main(argv: list[str] | None = None) -> int:
         }
         if not llm_cfg.get("llm_model") and llm_cfg.get("llm_strong_model"):
             llm_cfg["llm_model"] = llm_cfg["llm_strong_model"]
-        providers = build_provider_callables(llm_cfg, args.project)
+            if llm_cfg.get("llm_strong_provider"):
+                llm_cfg["llm_provider"] = llm_cfg["llm_strong_provider"]
+            if llm_cfg.get("llm_strong_base_url"):
+                llm_cfg["llm_base_url"] = llm_cfg["llm_strong_base_url"]
+            if llm_cfg.get("llm_strong_api_key_env"):
+                llm_cfg["llm_api_key_env"] = llm_cfg["llm_strong_api_key_env"]
+            if llm_cfg.get("llm_strong_api"):
+                llm_cfg["llm_api"] = llm_cfg["llm_strong_api"]
+        providers = build_provider_callables(llm_cfg, provider_project)
         translator_fn = providers.get("translator") or llm_translate_callable(
-            llm_cfg, args.project
+            llm_cfg, provider_project
         )
         pipeline_config = {**llm_cfg, **providers}
     server = create_server(
@@ -514,13 +573,17 @@ def main(argv: list[str] | None = None) -> int:
         terminology_dir=args.terminology_dir,
         learned_jsonl=args.learned_jsonl,
         translator_fn=translator_fn,
+        workspaces_dir=args.workspaces_dir,
         pipeline_config=pipeline_config,
         host=args.host,
         port=args.port,
     )
     url = f"http://{args.host}:{server.server_port}/"
     print(f"Review UI running at {url}")
-    print(f"TSV: {server.store.tsv_path}")
+    if server.store.tsv_path is not None:
+        print(f"TSV: {server.store.tsv_path}")
+    else:
+        print("Studio mode: ready for drag-and-drop upload (.pdf, .md, .docx, .txt)")
     print("Press Ctrl+C to stop.")
     if not args.no_browser:
         webbrowser.open(url)

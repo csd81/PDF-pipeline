@@ -141,6 +141,29 @@ class TestBenchmarks(unittest.TestCase):
         assert good_res.repair_outcome is not None
         self.assertEqual(good_res.repair_outcome.status, "fixed_cleanly")
 
+    def test_adapter_preserves_document_level_issues(self) -> None:
+        from unittest.mock import patch
+
+        case = BenchmarkCase(
+            id="doc-level-issue",
+            bucket="gold_clean",
+            domain="ml",
+            source_en="Hello world.",
+            target_hu="Helló világ.",
+            expected_decision=CoarseDecision.ACCEPT,
+        )
+        adapter = QualityEngineAdapter()
+        with patch.object(
+            adapter,
+            "_segment_maps",
+            return_value=({"seg_1_target": ""}, {"seg_1_target": "Helló világ."}),
+        ):
+            res = adapter.evaluate_case(case, mode="deterministic", use_cache=False)
+        segment_ids = {issue.segment_id for issue in res.actual_issues}
+        rule_ids = {issue.rule_id for issue in res.actual_issues}
+        self.assertIn("<document>", segment_ids)
+        self.assertIn("STRUCT_EMPTY_SOURCE_DOCUMENT", rule_ids)
+
     def test_cli_validate_eval_diff_sweep(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

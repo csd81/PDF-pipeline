@@ -1,7 +1,6 @@
 """Lightweight token-overlap few-shot memory backed by learned_v1.jsonl (zero deps)."""
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,25 +37,14 @@ def load_learned_examples(
     domain: str | None = None,
 ) -> tuple[LearnedExample, ...]:
     """Load human-approved examples from a JSONL file; missing files return ()."""
+    from p0_core.io_utils import iter_jsonl_objects
+
     target = Path(path) if path is not None else DEFAULT_LEARNED_JSONL
     if not target.is_file():
         return ()
     domain_norm = str(domain or "").strip().casefold()
     examples: list[LearnedExample] = []
-    try:
-        lines = target.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return ()
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(row, Mapping):
-            continue
+    for row in iter_jsonl_objects(target):
         src = str(row.get("source_en") or "").strip()
         approved = str(row.get("approved_hu") or "").strip()
         if not src or not approved:

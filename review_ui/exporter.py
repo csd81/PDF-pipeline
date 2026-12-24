@@ -11,6 +11,7 @@ from p0_core.io_utils import read_json, write_text_atomic
 from p0_core.knowledge_home import TRUST_TIER_HUMAN
 from p0_core.review_tsv import row_segment_ids, write_review_tsv
 from p9_export.markdown_export import render_markdown
+from review_ui.validator_api import validate_candidate_text
 
 if TYPE_CHECKING:
     from review_ui.store import ReviewStore
@@ -69,7 +70,7 @@ def assemble_export_document(
                 src = str(obj.get("text") or seg.get("source_text") or "")
                 tgt = str(decisions.get(oid) or seg.get("target_text") or src)
                 merged = {**obj, "target_text": tgt}
-                if isinstance(seg.get("target_table"), dict):
+                if oid not in decisions and isinstance(seg.get("target_table"), dict):
                     merged["target_table"] = seg["target_table"]
                 new_objs.append(merged)
                 segments.append({
@@ -104,6 +105,42 @@ def assemble_export_document(
     return {"schema_version": 1, "pages": pages}, segments, drafts_by_id
 
 
+def _validate_digital_export_segments(
+    segments: list[dict[str, Any]],
+    *,
+    source_language: str,
+    target_language: str,
+    glossary: Mapping[str, Any] | None = None,
+    terminology_dir: Path | str | None,
+) -> None:
+    """Fail closed when any exported segment fails deterministic QA gates."""
+    failures: list[str] = []
+    for seg in segments:
+        source_text = str(seg.get("source_text") or "")
+        target_text = str(seg.get("target_text") or "")
+        if not source_text.strip() and not target_text.strip():
+            continue
+        report = validate_candidate_text(
+            segment_id=str(seg.get("segment_id") or ""),
+            source_text=source_text,
+            candidate_text=target_text,
+            source_language=source_language,
+            target_language=target_language,
+            glossary=glossary,
+            terminology_dir=terminology_dir,
+        )
+        if not report["passed"]:
+            codes = sorted({str(i.get("code") or "issue") for i in report["issues"]})
+            failures.append(f"{seg.get('segment_id') or '<unknown>'} ({', '.join(codes)})")
+    if failures:
+        preview = "; ".join(failures[:5])
+        suffix = "" if len(failures) <= 5 else f"; ... {len(failures) - 5} more"
+        raise ValueError(
+            f"Cannot finalize: deterministic QA failed on {len(failures)} segment(s): "
+            f"{preview}{suffix}"
+        )
+
+
 def finalize_and_export(
     store: ReviewStore,
     *,
@@ -117,6 +154,8 @@ def finalize_and_export(
     For digital-only workspaces (.md/.docx/.txt), exports ``target.md``,
     ``source.md``, ``target.docx``, and ``final_approved.tsv`` into ``results/``.
     """
+    if store.project is None or store.tsv_path is None:
+        raise ValueError("No workspace loaded. Upload or open a project first.")
     rows = store.read_rows()
     pending = [
         row["alignment_id"]
@@ -142,7 +181,6 @@ def finalize_and_export(
     approved_ids = approved_segment_ids(rows, decisions)
 
     results_dir = store.project / "results"
-    results_dir.mkdir(parents=True, exist_ok=True)
 
     p5_lock = store.project / "project" / "artifacts" / "p5_verify" / "source_lock.json"
     export_mode = "digital_direct"
@@ -189,7 +227,47 @@ def finalize_and_export(
         target_doc = read_json(p9_doc_path)
         export_mode = "full_pipeline"
 
-    export_docx(target_doc, results_dir / "target.docx", text_key="target_text")
+    if export_mode == "digital_direct":
+        cfg_langs = dict(pipeline_config or {})
+        pure_mock = bool(cfg_langs.get("mock_mode")) and not callable(
+            cfg_langs.get("translator")
+        )
+        if not pure_mock:
+            trans_path = (
+                store.project / "project" / "artifacts" / "p6_translate" / "translation.json"
+            )
+            trans_meta_raw = read_json(trans_path) if trans_path.is_file() else {}
+            trans_meta: Mapping[str, Any] = (
+                trans_meta_raw if isinstance(trans_meta_raw, Mapping) else {}
+            )
+            trans_glossary = (
+                trans_meta.get("glossary")
+                if isinstance(trans_meta.get("glossary"), Mapping)
+                else {}
+            )
+            cfg_glossary = (
+                cfg_langs.get("glossary")
+                if isinstance(cfg_langs.get("glossary"), Mapping)
+                else {}
+            )
+            effective_glossary = {**dict(trans_glossary), **dict(cfg_glossary)}
+            _validate_digital_export_segments(
+                segments,
+                source_language=str(
+                    cfg_langs.get("source_language")
+                    or trans_meta.get("source_language")
+                    or "en"
+                ),
+                target_language=str(
+                    cfg_langs.get("target_language")
+                    or trans_meta.get("target_language")
+                    or "hu"
+                ),
+                glossary=effective_glossary,
+                terminology_dir=store.knowledge_db.terminology_dir,
+            )
+
+    results_dir.mkdir(parents=True, exist_ok=True)
 
     if export_mode == "digital_direct":
         import time
@@ -198,6 +276,7 @@ def finalize_and_export(
         from p0_core.publication import _render_summary_md
         from p0_core.usage_tracker import aggregate_api_usage
 
+        export_docx(target_doc, results_dir / "target.docx", text_key="target_text")
         pages = target_doc.get("pages") or []
         write_text_atomic(
             results_dir / "source.md",

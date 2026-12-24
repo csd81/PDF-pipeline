@@ -7,6 +7,7 @@ from functools import lru_cache
 from typing import Protocol
 
 from p0_core.quality.models import Category, Detector, QualityIssue, Severity
+from p0_core.text_utils import fold_accents
 from p0_core.quality.morphology import (
     DeterministicHungarianAnalyzer,
     HuSpaCyAnalyzer,
@@ -57,6 +58,17 @@ def _find_exact_phrase_span(text: str, phrase: str) -> tuple[int, int] | None:
     return (match.start(), match.end()) if match else None
 
 
+def _lemmas_compatible(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    folded_left = fold_accents(left).casefold()
+    folded_right = fold_accents(right).casefold()
+    if folded_left == folded_right:
+        return True
+    shorter, longer = sorted((folded_left, folded_right), key=len)
+    return len(shorter) >= 3 and longer.startswith(shorter)
+
+
 def _find_lemma_sequence_span(
     tokens: Sequence[MorphologicalToken],
     target_lemmas: Sequence[str],
@@ -66,7 +78,10 @@ def _find_lemma_sequence_span(
     width = len(target_lemmas)
     for index in range(len(tokens) - width + 1):
         window = tuple(token.lemma for token in tokens[index : index + width])
-        if window == tuple(target_lemmas):
+        if all(
+            _lemmas_compatible(actual, expected)
+            for actual, expected in zip(window, target_lemmas)
+        ):
             return (
                 tokens[index].start,
                 tokens[index + width - 1].end,
@@ -92,10 +107,66 @@ def _matches_keep_english(
     return False
 
 
-def _context_matches(source_lower: str, keywords: tuple[str, ...]) -> bool:
+_IRREGULAR_EN_PLURALS: dict[str, str] = {
+    "matrix": "matrices",
+    "index": "indices",
+    "vertex": "vertices",
+    "axis": "axes",
+    "basis": "bases",
+    "analysis": "analyses",
+    "hypothesis": "hypotheses",
+    "criterion": "criteria",
+    "phenomenon": "phenomena",
+}
+
+
+def _english_term_variants(phrase: str) -> tuple[str, ...]:
+    """Generate singular + regular/irregular plural forms of an English term."""
+    clean = phrase.strip()
+    if not clean:
+        return ()
+    parts = clean.split()
+    last = parts[-1]
+    last_lower = last.lower()
+    forms = [clean]
+    if last_lower in _IRREGULAR_EN_PLURALS:
+        forms.append(" ".join([*parts[:-1], _IRREGULAR_EN_PLURALS[last_lower]]))
+    elif last_lower.endswith("y") and len(last_lower) >= 4 and last_lower[-2] not in "aeiou":
+        forms.append(" ".join([*parts[:-1], last[:-1] + "ies"]))
+    elif last_lower.endswith(("s", "x", "z", "ch", "sh")):
+        forms.append(" ".join([*parts[:-1], last + "es"]))
+    elif len(last_lower) >= 3:
+        forms.append(" ".join([*parts[:-1], last + "s"]))
+    return tuple(dict.fromkeys(forms))
+
+
+def _find_english_term_span(text: str, phrase: str) -> tuple[int, int] | None:
+    for variant in _english_term_variants(phrase):
+        span = _find_exact_phrase_span(text, variant)
+        if span is not None:
+            return span
+    return None
+
+
+def _context_matches(
+    source_lower: str,
+    keywords: tuple[str, ...],
+    term_span: tuple[int, int] | None = None,
+    *,
+    window_chars: int = 120,
+) -> bool:
     if not keywords:
         return True
-    return any(keyword in source_lower for keyword in keywords)
+    if term_span is not None:
+        start = max(0, term_span[0] - window_chars)
+        end = min(len(source_lower), term_span[1] + window_chars)
+        haystack = source_lower[start:end]
+    else:
+        haystack = source_lower
+    for keyword in keywords:
+        if any(variant.casefold() in haystack for variant in _english_term_variants(keyword)):
+            return True
+    return False
 
 
 class TerminologyValidator:
@@ -143,6 +214,7 @@ class TerminologyValidator:
         source_term: str,
         default_hu: str,
         source_lower: str,
+        term_span: tuple[int, int] | None = None,
     ) -> str:
         """Apply the most specific matching context-sensitive domain override."""
         source_key = source_term.lower()
@@ -155,7 +227,7 @@ class TerminologyValidator:
                 continue
             if rule.context_keywords:
                 if contextual is None and _context_matches(
-                    source_lower, rule.context_keywords
+                    source_lower, rule.context_keywords, term_span=term_span
                 ):
                     contextual = rule.preferred_hu
             elif fallback is None:
@@ -198,9 +270,9 @@ class TerminologyValidator:
         for false_friend in self._kb.false_friends:
             if false_friend.domain not in {"general", self._domain}:
                 continue
-            source_span = _find_exact_phrase_span(source_text, false_friend.source_term)
+            source_span = _find_english_term_span(source_text, false_friend.source_term)
             if source_span is None or not _context_matches(
-                source_lower, false_friend.context_keywords
+                source_lower, false_friend.context_keywords, term_span=source_span
             ):
                 continue
             target_span = _find_exact_phrase_span(
@@ -239,11 +311,11 @@ class TerminologyValidator:
         for entry in self._kb.glossary:
             if entry.domain not in {"general", self._domain}:
                 continue
-            source_span = _find_exact_phrase_span(source_text, entry.source_term)
+            source_span = _find_english_term_span(source_text, entry.source_term)
             if source_span is None:
                 continue
             expected_hu = self._resolve_expected_hu(
-                entry.source_term, entry.canonical_hu, source_lower
+                entry.source_term, entry.canonical_hu, source_lower, term_span=source_span
             )
             if _find_exact_phrase_span(target_text, expected_hu) is not None:
                 continue
@@ -322,6 +394,8 @@ __all__ = [
     "TerminologyAdjudicator",
     "TerminologyKnowledgeBase",
     "TerminologyValidator",
+    "_english_term_variants",
+    "_find_english_term_span",
     "_find_exact_phrase_span",
     "_find_lemma_sequence_span",
     "_is_keep_english_inflection",

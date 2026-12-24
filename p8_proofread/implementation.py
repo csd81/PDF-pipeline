@@ -64,7 +64,12 @@ def proofread(project: Path, out_dir: Path, config: dict[str, Any]) -> dict[str,
         results = run_bounded(_call, pending, config.get("provider_max_workers"))
         for (index, _seg), tgt in zip(pending, results):
             targets[index] = tgt
-    segments = [{**seg, "target_text": str(tgt or "")} for seg, tgt in zip(trans["segments"], targets)]
+    segments: list[dict[str, Any]] = []
+    for seg, tgt in zip(trans["segments"], targets):
+        updated = {**seg, "target_text": str(tgt or "")}
+        if str(seg.get("segment_id") or "") in decisions:
+            updated.pop("target_table", None)
+        segments.append(updated)
     out_path = out_dir / "proofread_final.json"
     doc = {
         "schema_version": 1,

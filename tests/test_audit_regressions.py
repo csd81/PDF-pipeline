@@ -1,4 +1,5 @@
 import functools
+import io
 import json
 import os
 import threading
@@ -339,8 +340,10 @@ class AuditRegressionTests(unittest.TestCase):
     def test_release_script_excludes_generated_archive(self):
         script = (Path(__file__).resolve().parents[1] / "release.sh").read_text(encoding="utf-8")
         self.assertIn('! -path "./$ARCHIVE_PATH"', script)
-        self.assertIn('-x "*.zip"', script)
-        self.assertIn('-x "*.txt"', script)
+        self.assertIn("! -iname '*.zip'", script)
+        self.assertIn("! -iname '*.txt'", script)
+        self.assertIn("'./workspaces'", script)
+        self.assertIn("'./kb'", script)
 
     def test_cli_chat_api_omits_default_service_tier_and_keeps_base_url(self):
         parser = build_parser()
@@ -2835,6 +2838,1481 @@ class AuditRegressionTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=2)
+
+
+    def test_p9_export_and_publication_produce_valid_target_docx(self):
+        from p0_core.multiformat_ingest import ingest_to_document_model
+        from p9_export import build_validator
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            source_pdf = tmp_path / "sample.pdf"
+            source_pdf.write_bytes(MINIMAL_PDF)
+            project = tmp_path / "workspace"
+            regions = [{
+                "id": "p1_b1", "kind": "paragraph",
+                "text": "Original value 42.", "bbox": [36, 36, 500, 100],
+            }]
+            result = PhaseOrchestrator(
+                project,
+                config={
+                    "source_pdf": str(source_pdf),
+                    "source_language": "en",
+                    "target_language": "hu",
+                    "pdf_mode": "not_requested",
+                    "mock_mode": True,
+                    "tex_compiler": fake_tex_compiler,
+                    "vision_caller": lambda page: {"regions": [dict(r) for r in regions]},
+                    "verification_vision_caller": lambda page: {"regions": [dict(r) for r in regions]},
+                },
+            ).run()
+            self.assertEqual(result.status, "complete", result.to_dict())
+            p9_dir = project / "project" / "artifacts" / "p9_export"
+            staged_docx = p9_dir / "target.docx"
+            published_docx = project / "results" / "target.docx"
+            self.assertTrue(staged_docx.is_file())
+            self.assertTrue(published_docx.is_file())
+
+            p9_manifest = json.loads((p9_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("target_docx", p9_manifest["outputs"])
+            summary = json.loads((project / "results" / "summary.json").read_text(encoding="utf-8"))
+            self.assertIn("target.docx", summary["deliverables"])
+            self.assertEqual(
+                summary["deliverables"]["target.docx"]["sha256"],
+                p9_manifest["outputs"]["target_docx"]["sha256"],
+            )
+            parsed = ingest_to_document_model(published_docx)
+            self.assertEqual(parsed["source_format"], "docx")
+            self.assertGreater(len(parsed["pages"][0]["objects"]), 0)
+
+            bad_docx = tmp_path / "corrupt.docx"
+            bad_docx.write_bytes(b"not-a-zip")
+            invalid_rep = build_validator.validate({
+                "doc": {"pages": [{"page": 1, "width": 595.0, "height": 842.0, "objects": []}]},
+                "docx_path": bad_docx,
+                "pdf_mode": "not_requested",
+                "pdf_status": "not_requested",
+            })
+            self.assertFalse(invalid_rep["passed"])
+            self.assertIn("invalid_target_docx", {i["code"] for i in invalid_rep["issues"]})
+
+    def test_p6_translate_repairs_defective_table_cell(self):
+        from p0_core.io_utils import write_json
+        from p0_core.phase_contract import PhaseRequest
+        from p0_core.phase_helpers import commit_phase_result, staging_phase_dir
+        from p6_translate.phase import phase as p6_phase
+
+        with tempfile.TemporaryDirectory() as td:
+            project = Path(td) / "proj"
+            gate_path = project / "project" / "logs" / "gate_manifest.json"
+            staged_p3 = staging_phase_dir(project, "r1", "p3_document")
+            model_path = staged_p3 / "document_model.json"
+            write_json(model_path, {
+                "schema_version": 1,
+                "phase": "p3_document",
+                "source_sha256": "a" * 64,
+                "page_count": 1,
+                "pages": [{
+                    "page": 1,
+                    "width": 595.0,
+                    "height": 842.0,
+                    "objects": [{
+                        "id": "p1_t1",
+                        "page": 1,
+                        "reading_order": 1,
+                        "kind": "table",
+                        "text": "accuracy 95.5%",
+                        "bbox": [36.0, 36.0, 400.0, 120.0],
+                        "table": {"rows": [["accuracy 95.5%"]]},
+                    }],
+                }],
+            })
+            page_gate = staged_p3 / "pages" / "page_gate.json"
+            write_json(page_gate, {"status": "passed", "passed": True, "pages": [1]})
+            ok = {"status": "passed", "passed": True, "issues": []}
+            commit_phase_result(
+                phase="p3_document",
+                project=project,
+                gate_path=gate_path,
+                validator_report=ok,
+                qa_report=ok,
+                inputs={},
+                outputs={"document_model": model_path, "page_gate": page_gate},
+                staged_dir=staged_p3,
+            )
+
+            calls: list[dict] = []
+
+            def fake_translator(seg, glossary=None):
+                calls.append(dict(seg))
+                if int(seg.get("repair_attempt") or 0) == 0:
+                    return "hibás"
+                return "pontosság 95,5%"
+
+            res = p6_phase.run(PhaseRequest(
+                phase="p6_translate",
+                project=project,
+                config={
+                    "run_id": "r1",
+                    "gate_path": str(gate_path),
+                    "source_language": "en",
+                    "target_language": "hu",
+                    "translator": fake_translator,
+                    "max_repair_attempts": 2,
+                },
+            ))
+            self.assertTrue(res.passed)
+            self.assertTrue(any(int(c.get("repair_attempt") or 0) == 1 for c in calls))
+            trans = json.loads(
+                (project / "project" / "artifacts" / "p6_translate" / "translation.json")
+                .read_text(encoding="utf-8")
+            )
+            seg = trans["segments"][0]
+            self.assertEqual(seg["target_table"]["rows"][0][0], "pontosság 95,5%")
+            self.assertIn("95,5%", seg["target_text"])
+
+    def test_review_server_idle_startup_has_no_default_tsv(self):
+        import threading
+        from urllib.request import urlopen
+
+        from review_ui.server import create_server
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            srv = create_server(
+                project=None,
+                kb_dir=tmp_path / "kb",
+                workspaces_dir=tmp_path / "workspaces",
+                port=0,
+            )
+            self.assertIsNone(srv.store.project)
+            self.assertIsNone(srv.store.tsv_path)
+            self.assertFalse((tmp_path / "workspaces" / "default").exists())
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{srv.server_port}/api/queue"
+                with urlopen(url, timeout=5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertFalse(payload["workspace_loaded"])
+                self.assertEqual(payload["tsv_path"], "")
+                self.assertEqual(payload["items"], [])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=2)
+
+
+    def test_promote_does_not_auto_resolve_semantic_failures(self) -> None:
+        from p0_core.review_tsv import write_review_tsv
+        from review_ui.knowledge_db import KnowledgeDB
+        from review_ui.store import ReviewStore
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            review_dir.mkdir(parents=True)
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            seg = {
+                "segment_id": "p1_b1",
+                "page": 1,
+                "section": "Methods",
+                "source_text": "Increasing regularization decreases variance.",
+                "target_text": "A regularizáció növelése növeli a varianciát.",
+            }
+            write_review_tsv(
+                tsv,
+                [seg],
+                "p6_translate",
+                {"p1_b1": ("needs_review", "semantic_evaluator_issue")},
+            )
+            kb = KnowledgeDB(kb_dir=tmp / "kb")
+            store = ReviewStore(project, tsv_path=tsv, knowledge_db=kb)
+            kb.promote_glossary("variance", "variancia", domain="ml")
+            reval = store.revalidate_pending(mark_clean_resolved=True)
+            self.assertEqual(reval["now_clean_ids"], [])
+            self.assertEqual(reval["still_failing_count"], 1)
+            rows = store.read_rows()
+            self.assertEqual(rows[0]["proposed_target_text"], "")
+
+    def test_markdown_validator_accepts_escaped_table_pipes_and_newlines(self) -> None:
+        from p9_export.markdown_export import render_markdown
+        from p9_export.md_validator import _validate_markdown
+
+        pages = [{
+            "page": 1,
+            "objects": [{
+                "id": "p1_t1",
+                "kind": "table",
+                "text": "A | B",
+                "target_text": "A | B",
+                "target_table": {"rows": [["Expr", "Notes"], ["|x| + 1", "line1\nline2"]]},
+            }],
+        }]
+        with tempfile.TemporaryDirectory() as td:
+            md_path = Path(td) / "target.md"
+            md_path.write_text(render_markdown(pages, "target_text", "Doc"), encoding="utf-8")
+            issues = _validate_markdown(md_path, "target_text", pages[0]["objects"], None)
+            self.assertEqual(issues, [])
+
+    def test_openai_responses_preserves_reasoning_effort_in_provider_callables(self) -> None:
+        from p0_core.llm import build_provider_callables
+
+        seen_payloads: list[dict[str, object]] = []
+
+        def fake_transport(payload: dict[str, object]) -> dict[str, object]:
+            seen_payloads.append(dict(payload))
+            return {
+                "status": "completed",
+                "output": [{"content": [{"type": "output_text", "text": "Fordítás"}]}],
+                "usage": {"input_tokens": 5, "output_tokens": 3},
+            }
+
+        providers = build_provider_callables({
+            "llm_provider": "openai",
+            "llm_api": "responses",
+            "llm_model": "gpt-5-mini",
+            "llm_effort": "low",
+            "llm_transport": fake_transport,
+        })
+        providers["translator"]({"source_text": "Hello"}, {})
+        self.assertEqual(seen_payloads[0].get("reasoning"), {"effort": "low"})
+
+    def test_review_download_json_has_utf8_mime_and_security_headers(self) -> None:
+        import threading
+        from urllib.request import urlopen
+
+        from review_ui.server import create_server
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            (project / "results").mkdir(parents=True)
+            (project / "results" / "summary.json").write_text('{"ok": true}', encoding="utf-8")
+            srv = create_server(project, kb_dir=tmp / "kb", port=0)
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{srv.server_port}/api/download/summary.json"
+                with urlopen(url, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "application/json; charset=utf-8")
+                    self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+                    self.assertEqual(resp.read(), b'{"ok": true}')
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=2)
+
+    def test_knowledge_import_jsonl_respects_argument_trust_tier_and_coerces_invalid_rows(self) -> None:
+        from p0_core.knowledge_home import KnowledgeStore
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            jsonl = tmp / "in.jsonl"
+            rows = [
+                {
+                    "source_en": "A clean sentence about regularization.",
+                    "approved_hu": "Egy tiszta mondat a regularizációról.",
+                    "trust_tier": 3,
+                    "domain": "ml",
+                },
+                {
+                    "source_en": "Another sentence with invalid tier.",
+                    "approved_hu": "Egy másik mondat érvénytelen szinttel.",
+                    "trust_tier": "bad",
+                    "domain": "ml",
+                },
+            ]
+            jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            store = KnowledgeStore(tmp / "knowledge.sqlite3")
+            count = store.import_jsonl(jsonl, trust_tier=1)
+            self.assertEqual(count, 2)
+            stats = store.stats()
+            self.assertEqual(stats["by_tier"]["tier_1_human"], 2)
+            self.assertEqual(stats["by_tier"]["tier_3_bulk"], 0)
+
+            res = store.record_examples_batch([{
+                "source_en": "Bad tier row should not roll back the batch.",
+                "approved_hu": "A hibás szint ne dobja vissza a köteget.",
+                "trust_tier": "bad",
+                "domain": "ml",
+            }], default_trust_tier=2)
+            self.assertEqual(res["added"], 1)
+
+    def test_finalize_digital_export_blocks_deterministic_qa_regression(self):
+        from p0_core.io_utils import write_json
+        from p0_core.knowledge_home import KnowledgeStore, resolve_knowledge_db_path
+        from p0_core.review_tsv import write_review_tsv
+        from review_ui.knowledge_db import KnowledgeDB
+        from review_ui.store import ReviewStore
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            p3_dir = project / "project" / "artifacts" / "p3_document"
+            p6_dir = project / "project" / "artifacts" / "p6_translate"
+            for directory in (review_dir, p3_dir, p6_dir):
+                directory.mkdir(parents=True)
+            write_json(p3_dir / "document_model.json", {
+                "schema_version": 1,
+                "pages": [{
+                    "page": 1,
+                    "width": 595.0,
+                    "height": 842.0,
+                    "objects": [{
+                        "id": "p1_b1",
+                        "kind": "paragraph",
+                        "text": "The model uses 16 GB of memory.",
+                    }],
+                }],
+            })
+            write_json(p6_dir / "translation.json", {
+                "source_language": "en",
+                "target_language": "hu",
+                "glossary": {},
+                "segments": [{
+                    "segment_id": "p1_b1",
+                    "page": 1,
+                    "section": "Methods",
+                    "source_text": "The model uses 16 GB of memory.",
+                    "target_text": "A modell 32 GB memóriát használ.",
+                    "glossary_hits": {},
+                }],
+            })
+            tsv_path = review_dir / "p6_translate_human_review.tsv"
+            write_review_tsv(
+                tsv_path,
+                [{
+                    "segment_id": "p1_b1",
+                    "page": 1,
+                    "section": "Methods",
+                    "source_text": "The model uses 16 GB of memory.",
+                    "target_text": "A modell 32 GB memóriát használ.",
+                    "proposed_target_text": "A modell 32 GB memóriát használ.",
+                    "glossary_hits": {},
+                }],
+                "p6_translate",
+                {"p1_b1": ("needs_review", "numeric_mismatch")},
+            )
+            kb_dir = tmp / "kb"
+            store = ReviewStore(
+                project,
+                tsv_path=tsv_path,
+                knowledge_db=KnowledgeDB(kb_dir=kb_dir),
+            )
+            with self.assertRaises(ValueError) as ctx:
+                store.finalize_and_export()
+            message = str(ctx.exception)
+            self.assertIn("deterministic QA", message)
+            self.assertIn("p1_b1", message)
+            self.assertIn("numeric_mismatch", message)
+            self.assertFalse((project / "results" / "target.docx").exists())
+            self.assertFalse((project / "results").exists())
+            store_db = resolve_knowledge_db_path({"kb_dir": str(kb_dir)})
+            self.assertEqual(KnowledgeStore(store_db).stats()["by_tier"]["tier_1_human"], 0)
+
+    def test_review_server_rejects_invalid_utf8_and_bad_integer_params(self):
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+
+        from review_ui.server import create_server
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            srv = create_server(
+                project=None,
+                kb_dir=tmp / "kb",
+                workspaces_dir=tmp / "workspaces",
+                translator_fn=lambda *_a, **_k: "Fordítás",
+                port=0,
+            )
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{srv.server_port}"
+
+            def post_expect_400(path: str, data: bytes) -> dict[str, object]:
+                req = Request(
+                    f"{base}{path}",
+                    data=data,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    urlopen(req, timeout=5)
+                except HTTPError as exc:
+                    try:
+                        self.assertEqual(exc.code, 400)
+                        return json.loads(exc.read().decode("utf-8"))
+                    finally:
+                        exc.close()
+                self.fail(f"Expected HTTP 400 for {path}")
+
+            try:
+                utf8_err = post_expect_400("/api/save", b"\xff\xfe")
+                self.assertIn("UTF-8", str(utf8_err.get("error") or ""))
+
+                redraft_err = post_expect_400(
+                    "/api/redraft",
+                    json.dumps({"alignment_id": "x", "max_examples": "many"}).encode("utf-8"),
+                )
+                self.assertIn("max_examples", str(redraft_err.get("error") or ""))
+
+                propagate_err = post_expect_400(
+                    "/api/propagate",
+                    json.dumps({"alignment_id": "x", "max_items": ["bad"]}).encode("utf-8"),
+                )
+                self.assertIn("max_items", str(propagate_err.get("error") or ""))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=2)
+
+
+    def test_p6_qa_skips_llm_semantic_eval_for_human_overridden_segments(self) -> None:
+        from p6_translate.qa import evaluate as p6_qa_evaluate
+
+        called_ids: list[str] = []
+
+        def judge(seg: dict[str, object]) -> dict[str, object]:
+            called_ids.append(str(seg.get("segment_id") or ""))
+            return {"passed": True, "score": 0.99, "issues": []}
+
+        res = {
+            "decisions": {"s1": "Emberi fordítás."},
+            "doc": {
+                "source_language": "en",
+                "target_language": "hu",
+                "segments": [
+                    {"segment_id": "s1", "source_text": "Hello.", "target_text": "Emberi fordítás."},
+                    {"segment_id": "s2", "source_text": "World.", "target_text": "Világ."},
+                ],
+            },
+        }
+        report = p6_qa_evaluate(
+            res,
+            {"semantic_evaluator": judge, "semantic_evaluate_all": True, "reverse_translate_all": False},
+        )
+        self.assertTrue(report["passed"])
+        self.assertEqual(called_ids, ["s2"])
+
+    def test_export_decisions_json_removes_cleared_proposals(self) -> None:
+        from p0_core.review_tsv import write_review_tsv
+        from review_ui.knowledge_db import KnowledgeDB
+        from review_ui.store import ReviewStore
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            review_dir.mkdir(parents=True)
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            write_review_tsv(
+                tsv,
+                [{"segment_id": "p1_b1", "page": 1, "section": "S", "source_text": "Src.", "target_text": "Draft."}],
+                "p6_translate",
+                {"p1_b1": ("needs_review", "check")},
+            )
+            store = ReviewStore(project, tsv_path=tsv, knowledge_db=KnowledgeDB(kb_dir=tmp / "kb"))
+            store.save_proposal("p1_b1:s1", "Javított.")
+            store.export_decisions_json()
+            self.assertEqual(read_json(project / "decisions.json").get("p1_b1"), "Javított.")
+
+            store.save_proposal("p1_b1:s1", "")
+            store.export_decisions_json()
+            self.assertNotIn("p1_b1", read_json(project / "decisions.json"))
+
+    def test_finalize_digital_export_uses_translation_glossary(self) -> None:
+        from p0_core.io_utils import write_json
+        from p0_core.review_tsv import write_review_tsv
+        from review_ui.knowledge_db import KnowledgeDB
+        from review_ui.store import ReviewStore
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            p3_dir = project / "project" / "artifacts" / "p3_document"
+            p6_dir = project / "project" / "artifacts" / "p6_translate"
+            for directory in (review_dir, p3_dir, p6_dir):
+                directory.mkdir(parents=True)
+            source = "The learning rate is 0.01."
+            target = "A sebesség 0,01."
+            write_json(p3_dir / "document_model.json", {
+                "schema_version": 1,
+                "pages": [{
+                    "page": 1, "width": 595.0, "height": 842.0,
+                    "objects": [{"id": "p1_b1", "kind": "paragraph", "text": source}],
+                }],
+            })
+            write_json(p6_dir / "translation.json", {
+                "source_language": "en",
+                "target_language": "hu",
+                "glossary": {"learning rate": "tanulási sebesség"},
+                "segments": [{
+                    "segment_id": "p1_b1", "page": 1, "section": "S",
+                    "source_text": source, "target_text": target, "glossary_hits": {},
+                }],
+            })
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            write_review_tsv(
+                tsv,
+                [{
+                    "segment_id": "p1_b1", "page": 1, "section": "S",
+                    "source_text": source, "target_text": target,
+                    "proposed_target_text": target, "glossary_hits": {},
+                }],
+                "p6_translate",
+                {"p1_b1": ("needs_review", "TERM_GLOSSARY_MISS")},
+            )
+            store = ReviewStore(project, tsv_path=tsv, knowledge_db=KnowledgeDB(kb_dir=tmp / "kb"))
+            with self.assertRaises(ValueError) as ctx:
+                store.finalize_and_export()
+            self.assertIn("glossary_term_missing", str(ctx.exception))
+            self.assertFalse((project / "results").exists())
+
+    def test_p6_table_segment_routes_to_human_review_and_override_clears_stale_target_table(self) -> None:
+        from p0_core.io_utils import write_json
+        from p6_translate.implementation import translate
+        from p8_proofread.implementation import proofread
+        from p9_export.markdown_export import render_markdown
+
+        with tempfile.TemporaryDirectory() as td:
+            project = Path(td) / "proj"
+            p3_dir = project / "project/artifacts/p3_document"
+            p3_dir.mkdir(parents=True)
+            write_json(p3_dir / "document_model.json", {
+                "schema_version": 1,
+                "source_sha256": "deadbeef",
+                "page_count": 1,
+                "pages": [{
+                    "page": 1,
+                    "width": 595.0,
+                    "height": 842.0,
+                    "objects": [{
+                        "id": "p1_t1",
+                        "page": 1,
+                        "reading_order": 1,
+                        "kind": "table",
+                        "text": "Regularization decreases variance.",
+                        "bbox": [36.0, 36.0, 500.0, 120.0],
+                        "table": {"rows": [["Regularization decreases variance."]]},
+                    }],
+                }],
+            })
+            out_p6 = project / "project/artifacts/p6_translate"
+            out_p6.mkdir(parents=True)
+
+            res1 = translate(
+                project,
+                out_p6,
+                {
+                    "mock_mode": True,
+                    "max_repair_attempts": 0,
+                    "translator": lambda seg, g=None: "A regularizáció növeli a varianciát.",
+                    "semantic_evaluator": lambda seg: {
+                        "passed": False,
+                        "score": 0.2,
+                        "issues": [{"category": "polarity", "severity": "major", "message": "decreases -> növeli"}],
+                    },
+                    "semantic_evaluate_all": True,
+                },
+            )
+            self.assertTrue(res1["passed"])
+            review_tsv = project / "project/review/p6_translate_human_review.tsv"
+            self.assertTrue(review_tsv.is_file())
+            self.assertIn("p1_t1:s1", review_tsv.read_text(encoding="utf-8"))
+
+            write_json(project / "decisions.json", {"p1_t1": "A regularizáció csökkenti a varianciát."})
+            res2 = translate(
+                project,
+                out_p6,
+                {
+                    "mock_mode": True,
+                    "max_repair_attempts": 0,
+                    "translator": lambda seg, g=None: "A regularizáció növeli a varianciát.",
+                },
+            )
+            seg_p6 = res2["doc"]["segments"][0]
+            self.assertEqual(seg_p6["target_text"], "A regularizáció csökkenti a varianciát.")
+            self.assertNotIn("target_table", seg_p6)
+
+            out_p8 = project / "project/artifacts/p8_proofread"
+            out_p8.mkdir(parents=True)
+            res3 = proofread(project, out_p8, {"mock_mode": True})
+            seg_p8 = res3["doc"]["segments"][0]
+            self.assertEqual(seg_p8["target_text"], "A regularizáció csökkenti a varianciát.")
+            self.assertNotIn("target_table", seg_p8)
+
+            md = render_markdown(
+                [{"page": 1, "objects": [{**seg_p8, "id": "p1_t1", "kind": "table", "text": "Regularization decreases variance."}]}],
+                "target_text",
+                "Doc",
+            )
+            self.assertIn("A regularizáció csökkenti a varianciát.", md)
+            self.assertNotIn("növeli", md)
+
+    def test_benchmark_metrics_severity_requires_at_least_expected_severity(self) -> None:
+        from benchmarks.metrics import _defect_matches
+        from benchmarks.schema import RecordedIssue
+
+        expected = {"category": "accuracy", "severity": "critical", "span_hu": "hiba"}
+        minor = RecordedIssue(
+            segment_id="seg_1_target",
+            category="accuracy",
+            subtype="minor_issue",
+            severity="minor",
+            detector="deterministic_rule",
+            source_span="",
+            target_span="hiba",
+            explanation="minor issue at hiba",
+        )
+        critical = RecordedIssue(
+            segment_id="seg_1_target",
+            category="accuracy",
+            subtype="critical_issue",
+            severity="critical",
+            detector="deterministic_rule",
+            source_span="",
+            target_span="hiba",
+            explanation="critical issue at hiba",
+        )
+        self.assertFalse(_defect_matches(expected, minor))
+        self.assertTrue(_defect_matches(expected, critical))
+
+
+    def test_p5_verify_skips_raw_tex_math_for_vector_fallback_equations(self) -> None:
+        from p5_verify.implementation import _math_verification
+
+        objects = [
+            {"id": "p1_eq1", "kind": "equation", "text": "Fraction $\\frac{a}{b} = c$"},
+        ]
+        tex = "% PAGE 1\n% OBJ p1_eq1\n\\includegraphics{assets/p1_eq1_vector.pdf}\n"
+        eq_ids, missing_math = _math_verification(tex, objects)
+        self.assertEqual(eq_ids, {"p1_eq1"})
+        self.assertEqual(missing_math, [])
+
+    def test_layout_adapter_catches_clipped_short_equation(self) -> None:
+        from p0_core.layout_adapter import validate_pdf_layout
+
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "eq_clip.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page(width=200, height=200)
+            page.insert_text((185, 80), "x = 1")
+            doc.save(str(pdf))
+            doc.close()
+
+            target_doc = {
+                "lock_id": "l1",
+                "pages": [{
+                    "page": 1,
+                    "objects": [{
+                        "id": "p1_eq1",
+                        "kind": "equation",
+                        "text": "x = 1",
+                        "target_text": "x = 1",
+                        "bbox": [185, 65, 215, 85],
+                    }],
+                }],
+            }
+            res = validate_pdf_layout(pdf, target_doc)
+            self.assertIn("LAYOUT_CLIPPED_EQUATION", {i["code"] for i in res["issues"]})
+
+    def test_extract_protected_tokens_handles_escaped_dollar_in_display_math(self) -> None:
+        from p0_core.pre_translation import extract_protected_tokens
+
+        tokens = extract_protected_tokens(r"Total is $$\text{USD } \$5 + x$$ here.")
+        math_tokens = [t for t in tokens if t["kind"] == "math_display"]
+        self.assertEqual(len(math_tokens), 1)
+        self.assertEqual(math_tokens[0]["token"], r"$$\text{USD } \$5 + x$$")
+        self.assertEqual([t for t in tokens if t["kind"] == "math_inline"], [])
+
+    def test_p1_extract_and_vector_crop_handle_nonzero_page_origin(self) -> None:
+        from p0_core.layout_render import crop_vector_pdf, pdf_text_lines_with_text, pdf_vector_rules
+        from p1_extract.implementation import extract_document
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf = root / "cropped.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page(width=600, height=800)
+            page.set_cropbox(pymupdf.Rect(100, 150, 500, 700))
+            page.insert_text((140, 210), "Fraction x + y = 1")
+            page.draw_line(pymupdf.Point(140, 215), pymupdf.Point(210, 215))
+            doc.save(str(pdf))
+            doc.close()
+
+            project = root / "proj"
+            out_dir = root / "p1_out"
+            out_dir.mkdir(parents=True)
+            res = extract_document(project, out_dir, pdf, {})
+            self.assertTrue(res["passed"], res)
+
+            page_doc = res["doc"]["pages"][0]
+            self.assertEqual(page_doc["width"], 400.0)
+            self.assertEqual(page_doc["height"], 550.0)
+            block = page_doc["blocks"][0]
+            self.assertGreaterEqual(block["bbox"][0], 0.0)
+            self.assertLessEqual(block["bbox"][2], 400.0)
+            self.assertTrue(block["has_math"])
+            self.assertEqual(block["horizontal_rule_count"], 1)
+
+            lines = pdf_text_lines_with_text(pdf, 1)
+            self.assertEqual(len(lines), 1)
+            self.assertGreaterEqual(lines[0][0][0], 0.0)
+            self.assertEqual(len(pdf_vector_rules(pdf, 1)), 1)
+
+            vec_out = root / "eq_vec.pdf"
+            self.assertTrue(crop_vector_pdf(pdf, 1, block["bbox"], vec_out))
+            with pymupdf.open(str(vec_out)) as clipped:
+                self.assertIn("Fraction", clipped[0].get_text())
+
+    def test_rotated_and_cropped_pdf_coordinates_consistent_across_p1_p2_p3(self) -> None:
+        from p0_core.page_strategy import analyze_page
+        from p1_extract.implementation import extract_document
+        from p2_vision.implementation import run_vision
+        from p3_document.implementation import build_document
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf = root / "rot_crop.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page(width=600, height=800)
+            page.set_cropbox(pymupdf.Rect(50, 80, 550, 720))
+            page.set_rotation(90)
+            page.insert_text((100, 150), "Rotated cropped text 42.")
+            doc.save(str(pdf))
+            doc.close()
+
+            with pymupdf.open(str(pdf)) as opened:
+                p = opened[0]
+                strategy = analyze_page(p)
+                self.assertTrue(strategy["has_text_layer"])
+                expected_w = round(float(p.rect.width), 3)
+                expected_h = round(float(p.rect.height), 3)
+
+            project = root / "proj"
+            p1_out = project / "project/artifacts/p1_extract"
+            p2_out = project / "project/artifacts/p2_vision"
+            p3_out = project / "project/artifacts/p3_document"
+            for d in (p1_out, p2_out, p3_out):
+                d.mkdir(parents=True)
+
+            r1 = extract_document(project, p1_out, pdf, {})
+            self.assertTrue(r1["passed"], r1)
+            self.assertEqual(r1["doc"]["pages"][0]["width"], expected_w)
+            self.assertEqual(r1["doc"]["pages"][0]["height"], expected_h)
+
+            r2 = run_vision(project, p2_out, {"mock_mode": True})
+            self.assertTrue(r2["passed"], r2)
+            regions = r2["doc"]["pages"][0]["regions"]
+            self.assertEqual(len(regions), 1)
+            bx0, by0, bx1, by1 = regions[0]["bbox"]
+            self.assertGreaterEqual(bx0, 0.0)
+            self.assertGreaterEqual(by0, 0.0)
+            self.assertLessEqual(bx1, expected_w)
+            self.assertLessEqual(by1, expected_h)
+
+            r3 = build_document(project, p3_out, {})
+            self.assertTrue(r3["passed"], r3)
+            self.assertEqual(r3["reconciled_doc"]["unresolved"], [])
+
+    def test_p7_figures_handles_rotated_embedded_image_and_strict_label_containment(self) -> None:
+        from p0_core.io_utils import sha256_bytes
+        from p7_figures.implementation import _embedded_native_labels, translate_images
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            project = root / "proj"
+            p1_assets = project / "project/artifacts/p1_extract/assets"
+            p5_locked = project / "project/artifacts/p5_verify/locked"
+            p6_dir = project / "project/artifacts/p6_translate"
+            for d in (p1_assets, p5_locked, p6_dir):
+                d.mkdir(parents=True)
+
+            img_doc = pymupdf.open()
+            img_page = img_doc.new_page(width=200, height=100)
+            img_page.draw_rect(pymupdf.Rect(0, 0, 100, 100), color=(1, 0, 0), fill=(1, 0, 0))
+            img_page.draw_rect(pymupdf.Rect(100, 0, 200, 100), color=(0, 0, 1), fill=(0, 0, 1))
+            raw_png_bytes = img_doc[0].get_pixmap(dpi=72).tobytes("png")
+            img_doc.close()
+
+            digest = sha256_bytes(raw_png_bytes)
+            (p1_assets / f"{digest[:16]}.png").write_bytes(raw_png_bytes)
+            (project / "project/artifacts/p1_extract/extracted.json").write_text(
+                json.dumps({
+                    "pages": [{
+                        "page": 1,
+                        "rotation": 90,
+                        "origin": [0.0, 0.0],
+                        "origin_normalized": True,
+                        "blocks": [
+                            {"id": "p1_b_protrude", "text": "Protruding text", "bbox": [120, 100, 165, 120]},
+                        ],
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            (project / "project/artifacts/p5_verify/source_lock.json").write_text(
+                json.dumps({"lock_id": "L1"}), encoding="utf-8",
+            )
+            (p5_locked / "document_model.json").write_text(
+                json.dumps({
+                    "page_count": 1,
+                    "pages": [{
+                        "page": 1,
+                        "width": 500.0,
+                        "height": 700.0,
+                        "assets": [{
+                            "id": "p1_img1",
+                            "kind": "image",
+                            "source_phase": "p1_extract",
+                            "source_file": f"{digest[:16]}.png",
+                            "sha256": digest,
+                            "bbox": [50.0, 50.0, 150.0, 250.0],
+                        }],
+                        "objects": [{
+                            "id": "p1_f1",
+                            "kind": "figure",
+                            "text": "Fig 1",
+                            "bbox": [50.0, 50.0, 150.0, 250.0],
+                            "labels": [{"label_id": "p1_f1_l1", "text": "Signal", "bbox": [60.0, 70.0, 140.0, 95.0]}],
+                        }],
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            (p6_dir / "context.json").write_text(json.dumps({"glossary": {}}), encoding="utf-8")
+
+            self.assertEqual(
+                _embedded_native_labels(
+                    "p1_f1",
+                    [50.0, 50.0, 150.0, 250.0],
+                    [{"id": "p1_b_protrude", "text": "Protruding text", "bbox": [120, 100, 165, 120]}],
+                    [],
+                ),
+                [],
+            )
+
+            out_dir = project / "p7_out"
+            out_dir.mkdir()
+            res = translate_images(project, out_dir, {"mock_mode": True})
+            self.assertTrue(res["passed"], res)
+            self.assertEqual(res["fit_failures"], [])
+            rendered_png = out_dir / "figures/p1_f1.png"
+            self.assertTrue(rendered_png.is_file())
+            with pymupdf.open(str(rendered_png)) as out_pdf:
+                pix = out_pdf[0].get_pixmap()
+                self.assertGreater(pix.height, pix.width)
+
+
+    def test_markdown_and_docx_preserve_two_column_reading_order_and_equations(self) -> None:
+        import zipfile
+        from p0_core.docx_export import render_docx_bytes
+        from p9_export.markdown_export import render_markdown
+        from p9_export.md_validator import _validate_markdown
+
+        pages = [{
+            "page": 1,
+            "width": 595.0,
+            "height": 842.0,
+            "objects": [
+                {"id": "p1_title", "kind": "title", "text": "Title", "target_text": "Cím", "bbox": [36, 36, 559, 60]},
+                {"id": "p1_l1", "kind": "paragraph", "text": "Left 1", "target_text": "Bal első", "bbox": [36, 80, 285, 110]},
+                {"id": "p1_r1", "kind": "paragraph", "text": "Right 1", "target_text": "Jobb első", "bbox": [310, 85, 559, 115]},
+                {"id": "p1_l2", "kind": "paragraph", "text": "Left 2", "target_text": "Bal második", "bbox": [36, 130, 285, 160]},
+                {"id": "p1_eq1", "kind": "equation", "text": "x_t = W x_{t-1} + b", "target_text": "x_t = W x_{t-1} + b", "bbox": [36, 170, 285, 195]},
+                {"id": "p1_tbl", "kind": "table", "text": "Fallback row", "target_text": "Tartalék sor", "table": {"rows": [[""]]}, "target_table": {"rows": [[""]]}},
+            ],
+        }]
+        md = render_markdown(pages, "target_text", "Doc")
+        self.assertLess(md.index("Cím"), md.index("Bal első"))
+        self.assertLess(md.index("Bal első"), md.index("Bal második"))
+        self.assertLess(md.index("Bal második"), md.index("Jobb első"))
+        self.assertIn("$$\nx_{t} = W x_{t-1} + b\n$$", md)
+        self.assertIn("Tartalék sor", md)
+
+        with tempfile.TemporaryDirectory() as td:
+            md_path = Path(td) / "target.md"
+            md_path.write_text(md, encoding="utf-8")
+            self.assertEqual(_validate_markdown(md_path, "target_text", pages[0]["objects"], None), [])
+
+        docx_bytes = render_docx_bytes({"pages": pages}, text_key="target_text")
+        with zipfile.ZipFile(io.BytesIO(docx_bytes), "r") as zf:
+            xml = zf.read("word/document.xml").decode("utf-8")
+        self.assertLess(xml.index("Bal első"), xml.index("Bal második"))
+        self.assertLess(xml.index("Bal második"), xml.index("Jobb első"))
+        self.assertIn("Tartalék sor", xml)
+
+
+    def test_hungarian_stem_lengthening_and_plural_english_glossary_matching(self) -> None:
+        from p0_core.quality.morphology import DeterministicHungarianAnalyzer, strip_hungarian_suffixes
+        from p0_core.quality.terminology import TerminologyValidator
+        from p0_core.quality.terminology_kb import FalseFriendEntry, GlossaryEntry, TerminologyKnowledgeBase
+
+        self.assertEqual(strip_hungarian_suffixes("rátával"), "ráta")
+        self.assertEqual(strip_hungarian_suffixes("hibát"), "hiba")
+        self.assertEqual(strip_hungarian_suffixes("korszakában"), "korszak")
+
+        kb = TerminologyKnowledgeBase(
+            glossary=(
+                GlossaryEntry("learning rate", "tanulási ráta", "ml"),
+                GlossaryEntry("neural network", "neurális hálózat", "ml"),
+            ),
+            false_friends=(
+                FalseFriendEntry(
+                    "bias", "elfogultság", "eltolási paraméter",
+                    context_keywords=("neural", "layer"), domain="ml",
+                ),
+            ),
+        )
+        validator = TerminologyValidator(kb, analyzer=DeterministicHungarianAnalyzer(), domain="ml")
+
+        ok_issues = validator.validate_segment(
+            "s1",
+            "We train neural networks with a small learning rate.",
+            "Kis tanulási rátával tanítjuk a neurális hálózatokat.",
+        )
+        self.assertEqual(ok_issues, ())
+
+        miss_issues = validator.validate_segment(
+            "s2",
+            "Deep neural networks generalize well.",
+            "A mély modellek jól általánosítanak.",
+        )
+        self.assertEqual({i.rule_id for i in miss_issues}, {"TERM_GLOSSARY_MISS"})
+
+        distant_ctx = validator.validate_segment(
+            "s3",
+            "Historical dataset bias leads to unfair hiring outcomes in practice. "
+            + ("This socio-technical auditing observation applies broadly across institutions. " * 2)
+            + "Separately, each neural layer applies an activation.",
+            "A történeti adathalmazok elfogultsága igazságtalan felvételi eredményekhez vezet a gyakorlatban. "
+            + ("Ez a társadalmi-technikai auditálási megfigyelés széles körben érvényes az intézményekben. " * 2)
+            + "Külön, minden egyes réteg aktivációt alkalmaz.",
+        )
+        self.assertNotIn("TERM_FALSE_FRIEND", {i.rule_id for i in distant_ctx})
+
+
+    def test_reflow_two_column_page_with_full_width_title_does_not_overlap_columns(self) -> None:
+        from p0_core.layout_adapter import validate_pdf_layout
+        from p0_core.tex_utils import compile_tex_to_pdf
+        from p9_export.reflow_latex import render_target_latex
+
+        doc = {
+            "lock_id": "two-col-title",
+            "pages": [{
+                "page": 1,
+                "width": 595.0,
+                "height": 842.0,
+                "objects": [
+                    {
+                        "id": "p1_title",
+                        "kind": "title",
+                        "text": "Full Width Paper Title",
+                        "target_text": "Teljes szélességű cikkcím",
+                        "bbox": [36.0, 36.0, 559.0, 72.0],
+                    },
+                    {
+                        "id": "p1_col1",
+                        "kind": "paragraph",
+                        "text": "Left column paragraph text.",
+                        "target_text": "Bal hasáb bekezdés szövege.",
+                        "bbox": [36.0, 90.0, 285.0, 140.0],
+                    },
+                    {
+                        "id": "p1_col2",
+                        "kind": "paragraph",
+                        "text": "Right column paragraph text.",
+                        "target_text": "Jobb hasáb bekezdés szövege.",
+                        "bbox": [310.0, 90.0, 559.0, 140.0],
+                    },
+                ],
+            }],
+        }
+        tex = render_target_latex(doc)
+        self.assertNotIn("\\begin{textblock*}{523.00bp}(36.00bp,90.00bp)", tex)
+        self.assertIn("\\begin{textblock*}{249.00bp}(36.00bp,90.00bp)", tex)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            tex_path = out_dir / "target.tex"
+            pdf_path = out_dir / "target.pdf"
+            tex_path.write_text(tex, encoding="utf-8")
+            ok, err = compile_tex_to_pdf(tex_path, pdf_path, out_dir)
+            if ok:
+                layout = validate_pdf_layout(pdf_path, doc)
+                self.assertEqual(layout["issues"], [])
+
+    def test_pdf_verifier_symbol_counts_accepts_ascii_minus_for_unicode_minus(self) -> None:
+        from p9_export.pdf_verifier import _symbol_counts
+
+        self.assertEqual(_symbol_counts("a − b = c"), _symbol_counts("a - b = c"))
+        self.assertNotEqual(_symbol_counts("10⁻³"), _symbol_counts("10³"))
+
+
+    def test_cli_headless_propagate_forwards_fixes_and_auto_applies_clean(self) -> None:
+        from p0_core.cli import main as cli_main
+        from p0_core.review_tsv import write_review_tsv
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            p6_dir = project / "project" / "artifacts" / "p6_translate"
+            review_dir.mkdir(parents=True)
+            p6_dir.mkdir(parents=True)
+
+            segments = [
+                {
+                    "segment_id": "p1_b1",
+                    "page": 1,
+                    "section": "Methods",
+                    "source_text": "Regularization reduces variance with small bias.",
+                    "target_text": "A regularizáció kis elfogultsággal csökkenti a varianciát.",
+                    "proposed_target_text": "A regularizáció kis torzítással csökkenti a varianciát.",
+                },
+                {
+                    "segment_id": "p2_b1",
+                    "page": 2,
+                    "section": "Results",
+                    "source_text": "L2 regularization reduces variance with small bias.",
+                    "target_text": "Az L2 regularizáció kis elfogultsággal csökkenti a varianciát.",
+                },
+            ]
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            write_review_tsv(
+                tsv,
+                segments,
+                "p6_translate",
+                {"p1_b1": ("needs_review", "false_friend"), "p2_b1": ("needs_review", "false_friend")},
+            )
+            (p6_dir / "translation.json").write_text(
+                json.dumps({"source_language": "en", "target_language": "hu", "glossary": {}, "segments": segments}),
+                encoding="utf-8",
+            )
+
+            with patch(
+                "p0_core.cli.build_provider_callables",
+                return_value={"translator": lambda seg, g=None: "Az L2 regularizáció kis torzítással csökkenti a varianciát."},
+            ):
+                rc = cli_main([
+                    "propagate",
+                    "--project", str(project),
+                    "--kb-dir", str(tmp / "kb"),
+                    "--model", "fake-model",
+                    "--propagate-from", "p1_b1:s1",
+                    "--propagate-term", "bias",
+                    "--auto-apply-clean",
+                    "--json",
+                ])
+            self.assertEqual(rc, 0)
+            updated_tsv = tsv.read_text(encoding="utf-8")
+            self.assertIn("Az L2 regularizáció kis torzítással csökkenti a varianciát.", updated_tsv)
+
+    def test_cli_headless_promote_adds_rules_and_revalidates_workspace(self) -> None:
+        from p0_core.cli import main as cli_main
+        from p0_core.quality import TerminologyKnowledgeBase
+        from p0_core.review_tsv import write_review_tsv
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            kb_dir = tmp / "kb"
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            review_dir.mkdir(parents=True)
+
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            write_review_tsv(
+                tsv,
+                [{
+                    "segment_id": "p1_b1",
+                    "page": 1,
+                    "section": "Methods",
+                    "source_text": "The learning rate is 0.01.",
+                    "target_text": "A tanulási sebesség 0,01.",
+                }],
+                "p6_translate",
+                {"p1_b1": ("needs_review", "TERM_GLOSSARY_MISS")},
+            )
+
+            rc1 = cli_main([
+                "promote",
+                "--kb-dir", str(kb_dir),
+                "--project", str(project),
+                "--promote-kind", "variant",
+                "--source-term", "learning rate",
+                "--target-term", "tanulási sebesség",
+                "--domain", "ml",
+                "--revalidate",
+                "--json",
+            ])
+            self.assertEqual(rc1, 0)
+            self.assertIn("A tanulási sebesség 0,01.", tsv.read_text(encoding="utf-8").splitlines()[1].split("\t")[-1])
+
+            rc2 = cli_main([
+                "promote",
+                "--kb-dir", str(kb_dir),
+                "--promote-kind", "false_friend",
+                "--source-term", "bias",
+                "--forbidden-term", "elfogultság",
+                "--target-term", "torzítás",
+                "--context-keywords", "variance,estimator",
+                "--domain", "ml",
+                "--json",
+            ])
+            self.assertEqual(rc2, 0)
+            kb = TerminologyKnowledgeBase.from_directory(kb_dir / "terminology")
+            self.assertTrue(
+                any(ff.source_term == "bias" and ff.forbidden_hu == "elfogultság" and ff.preferred_hu == "torzítás"
+                    for ff in kb.false_friends)
+            )
+
+    def test_cli_headless_redraft_uses_kb_and_auto_applies_clean(self) -> None:
+        from p0_core.cli import main as cli_main
+        from p0_core.review_tsv import write_review_tsv
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            review_dir.mkdir(parents=True)
+
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            write_review_tsv(
+                tsv,
+                [{
+                    "segment_id": "p1_b1",
+                    "page": 1,
+                    "section": "Methods",
+                    "source_text": "The model uses 16 GB of memory.",
+                    "target_text": "A modell 32 GB memóriát használ.",
+                }],
+                "p6_translate",
+                {"p1_b1": ("needs_review", "numeric_mismatch")},
+            )
+
+            with patch(
+                "p0_core.cli.build_provider_callables",
+                return_value={"translator": lambda seg, g=None: "A modell 16 GB memóriát használ."},
+            ):
+                rc = cli_main([
+                    "redraft",
+                    "--project", str(project),
+                    "--kb-dir", str(tmp / "kb"),
+                    "--model", "fake-model",
+                    "--redraft-id", "p1_b1:s1",
+                    "--auto-apply-clean",
+                    "--json",
+                ])
+            self.assertEqual(rc, 0)
+            saved_line = tsv.read_text(encoding="utf-8").splitlines()[1]
+            self.assertTrue(saved_line.endswith("\tA modell 16 GB memóriát használ."))
+            cand_path = review_dir / "p6_translate_candidates.json"
+            self.assertTrue(cand_path.is_file())
+            cands = json.loads(cand_path.read_text(encoding="utf-8"))
+            self.assertEqual(cands["p1_b1:s1"][0]["label"], "Live Redraft (KB)")
+
+    def test_cli_headless_queue_and_show_inspect_tsv_and_candidates(self) -> None:
+        import contextlib
+        from p0_core.cli import main as cli_main
+        from p0_core.review_tsv import write_review_tsv
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            review_dir.mkdir(parents=True)
+
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            write_review_tsv(
+                tsv,
+                [
+                    {
+                        "segment_id": "p1_b1",
+                        "page": 1,
+                        "section": "Methods",
+                        "source_text": "The model uses 16 GB of memory.",
+                        "target_text": "A modell 32 GB memóriát használ.",
+                    },
+                    {
+                        "segment_id": "p1_b2",
+                        "page": 1,
+                        "section": "Methods",
+                        "source_text": "Dropout reduces overfitting.",
+                        "target_text": "A dropout csökkenti a túltanulást.",
+                        "proposed_target_text": "A dropout csökkenti a túltanulást.",
+                    },
+                ],
+                "p6_translate",
+                {"p1_b1": ("needs_review", "numeric_mismatch"), "p1_b2": ("passed", "")},
+            )
+            (review_dir / "p6_translate_candidates.json").write_text(
+                json.dumps({"p1_b1:s1": [{"label": "Strong Model", "text": "A modell 16 GB memóriát használ."}]}),
+                encoding="utf-8",
+            )
+
+            buf_q = io.StringIO()
+            with contextlib.redirect_stdout(buf_q):
+                rc_q = cli_main(["queue", "--project", str(project), "--kb-dir", str(tmp / "kb"), "--status", "pending", "--json"])
+            self.assertEqual(rc_q, 0)
+            q_payload = json.loads(buf_q.getvalue())
+            self.assertEqual(q_payload["total"], 2)
+            self.assertEqual(q_payload["pending"], 1)
+            self.assertEqual(q_payload["filtered_count"], 1)
+            self.assertEqual(q_payload["items"][0]["alignment_id"], "p1_b1:s1")
+
+            buf_s = io.StringIO()
+            with contextlib.redirect_stdout(buf_s):
+                rc_s = cli_main(["show", "--project", str(project), "--kb-dir", str(tmp / "kb"), "--show", "p1_b1:s1", "--json"])
+            self.assertEqual(rc_s, 0)
+            item_payload = json.loads(buf_s.getvalue())
+            self.assertEqual(item_payload["alignment_id"], "p1_b1:s1")
+            self.assertEqual(len(item_payload["candidates"]), 2)
+
+    def test_cli_end_to_end_headless_docx_review_and_export_lifecycle(self) -> None:
+        import contextlib
+        import zipfile
+        from p0_core.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            kb_dir = tmp / "kb"
+            project = tmp / "ws_docx"
+            docx_path = tmp / "input.docx"
+            doc_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<w:document xmlns:w="http://openxmlformats.org">'
+                '<w:body><w:p><w:r><w:t>The model uses 16 GB of memory.</w:t></w:r></w:p></w:body></w:document>'
+            )
+            with zipfile.ZipFile(docx_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("word/document.xml", doc_xml)
+
+            with patch(
+                "p0_core.cli.build_provider_callables",
+                return_value={"translator": lambda seg, g=None: "A modell 32 GB memóriát használ."},
+            ):
+                rc_run = cli_main([
+                    "run", "--source", str(docx_path), "--project", str(project),
+                    "--kb-dir", str(kb_dir), "--model", "fake-model", "--json",
+                ])
+            self.assertEqual(rc_run, 1)
+
+            self.assertEqual(
+                cli_main([
+                    "validate", "--project", str(project), "--kb-dir", str(kb_dir),
+                    "--alignment-id", "p1_b1:s1", "--draft-text", "A modell 32 GB memóriát használ.",
+                ]),
+                1,
+            )
+            self.assertEqual(
+                cli_main([
+                    "validate", "--project", str(project), "--kb-dir", str(kb_dir),
+                    "--alignment-id", "p1_b1:s1", "--draft-text", "A modell 16 GB memóriát használ.",
+                ]),
+                0,
+            )
+
+            self.assertEqual(
+                cli_main([
+                    "save", "--project", str(project), "--kb-dir", str(kb_dir),
+                    "--alignment-id", "p1_b1:s1", "--proposal", "A modell 16 GB memóriát használ.",
+                ]),
+                0,
+            )
+            buf_kb = io.StringIO()
+            with contextlib.redirect_stdout(buf_kb):
+                self.assertEqual(cli_main(["kb-stats", "--kb-dir", str(kb_dir), "--json"]), 0)
+            self.assertEqual(json.loads(buf_kb.getvalue())["counts"]["sqlite_examples"], 1)
+
+            self.assertEqual(cli_main(["export-decisions", "--project", str(project), "--kb-dir", str(kb_dir)]), 0)
+            self.assertTrue((project / "decisions.json").is_file())
+
+            self.assertEqual(cli_main(["export", "--project", str(project), "--kb-dir", str(kb_dir)]), 0)
+            self.assertTrue((project / "results" / "target.docx").is_file())
+            self.assertTrue((project / "results" / "target.md").is_file())
+
+    def test_cli_export_passes_pdf_mode_and_archived_source_pdf_for_pdf_workspace(self) -> None:
+        from p0_core.cli import main as cli_main
+        from p0_core.review_tsv import write_review_tsv
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "ws_pdf"
+            p1_dir = project / "project" / "artifacts" / "p1_extract"
+            p5_dir = project / "project" / "artifacts" / "p5_verify"
+            review_dir = project / "project" / "review"
+            for d in (p1_dir, p5_dir, review_dir):
+                d.mkdir(parents=True)
+
+            archived_pdf = p1_dir / "source.pdf"
+            archived_pdf.write_bytes(MINIMAL_PDF)
+            (p5_dir / "source_lock.json").write_text("{}", encoding="utf-8")
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            write_review_tsv(
+                tsv,
+                [{
+                    "segment_id": "p1_b1",
+                    "page": 1,
+                    "section": "Methods",
+                    "source_text": "Original value 42.",
+                    "target_text": "Eredeti érték 42.",
+                    "proposed_target_text": "Eredeti érték 42.",
+                }],
+                "p6_translate",
+                {"p1_b1": ("passed", "")},
+            )
+
+            captured_cfg: dict[str, object] = {}
+
+            def fake_finalize(self, *, pipeline_config=None):
+                captured_cfg.update(pipeline_config or {})
+                return {
+                    "exported": True, "mode": "full_pipeline",
+                    "results_dir": str(project / "results"), "locked_examples": 1, "files": [],
+                }
+
+            with patch("review_ui.store.ReviewStore.finalize_and_export", fake_finalize):
+                rc = cli_main([
+                    "export",
+                    "--project", str(project),
+                    "--kb-dir", str(tmp / "kb"),
+                    "--pdf-mode", "required",
+                    "--mock-mode",
+                    "--json",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_cfg.get("pdf_mode"), "required")
+            self.assertEqual(captured_cfg.get("source_pdf"), str(archived_pdf.resolve()))
+
+    def test_cli_headless_md_txt_docx_mock_run_exports_and_export_only(self) -> None:
+        import zipfile
+        from p0_core.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            samples = tmp / "samples"
+            samples.mkdir()
+            md = samples / "notes.md"
+            md.write_text("# Notes\n\nRegularization reduces variance.\n", encoding="utf-8")
+            txt = samples / "notes.txt"
+            txt.write_text("The model uses 16 GB of memory.\n", encoding="utf-8")
+            docx = samples / "notes.docx"
+            doc_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<w:document xmlns:w="http://openxmlformats.org"><w:body>'
+                '<w:p><w:r><w:t>Dropout reduces overfitting.</w:t></w:r></w:p>'
+                '</w:body></w:document>'
+            )
+            with zipfile.ZipFile(docx, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("word/document.xml", doc_xml)
+            kb = tmp / "kb"
+            for source in (md, txt, docx):
+                project = tmp / f"ws_{source.suffix.lstrip('.')}"
+                rc = cli_main([
+                    "run", "--source", str(source), "--project", str(project),
+                    "--kb-dir", str(kb), "--mock-mode", "--json",
+                ])
+                self.assertEqual(rc, 0, source)
+                for name in ("target.md", "source.md", "target.docx", "final_approved.tsv"):
+                    self.assertTrue((project / "results" / name).is_file(), (source, name))
+
+    def test_cli_parser_top_level_source_and_tex_flags(self) -> None:
+        parser = build_parser(prog="python -m p0_core")
+        args = parser.parse_args([
+            "--source", "doc.md", "--mock-mode",
+            "--target-pdf-engine", "xelatex", "--tex-engine", "xelatex",
+            "--tex-timeout-s", "180",
+            "--kb-dir", "kb_custom", "--terminology-dir", "term_custom",
+            "--learned-jsonl", "learned_custom.jsonl",
+        ])
+        self.assertEqual(args.command, "run")
+        cfg = build_config(args)
+        self.assertEqual(cfg["source_pdf"], "doc.md")
+        self.assertEqual(cfg["target_pdf_engine"], "xelatex")
+        self.assertEqual(cfg["tex_engine"], "xelatex")
+        self.assertEqual(cfg["tex_timeout_s"], 180.0)
+        self.assertEqual(cfg["kb_dir"], "kb_custom")
+        self.assertEqual(cfg["terminology_dir"], "term_custom")
+        self.assertEqual(cfg["learned_jsonl"], "learned_custom.jsonl")
+
+
+    def test_cli_top_level_export_only_and_module_entrypoint(self) -> None:
+        import subprocess
+        import sys
+        from p0_core.cli import main as cli_main
+
+        proc = subprocess.run(
+            [sys.executable, "-m", "p0_core", "--help"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("python -m p0_core", proc.stdout)
+        self.assertIn("--export-only", proc.stdout)
+        self.assertIn("kb-stats", proc.stdout)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "ws_md"
+            source = tmp / "sample.md"
+            source.write_text("# Notes\n\nRegularization reduces variance.\n", encoding="utf-8")
+            kb = tmp / "kb"
+            self.assertEqual(
+                cli_main([
+                    "--source", str(source), "--project", str(project),
+                    "--kb-dir", str(kb), "--mock-mode", "--json",
+                ]),
+                0,
+            )
+            tsv = project / "project" / "review" / "p6_translate_human_review.tsv"
+            if not tsv.is_file():
+                tsv = project / "project" / "artifacts" / "p6_translate" / "review.tsv"
+            self.assertTrue(tsv.is_file())
+            for name in ("target.md", "summary.json"):
+                (project / "results" / name).unlink()
+            self.assertEqual(
+                cli_main([
+                    "--project", str(project), "--review-tsv", str(tsv),
+                    "--kb-dir", str(kb), "--export-only", "--mock-mode", "--json",
+                ]),
+                0,
+            )
+            self.assertTrue((project / "results" / "target.md").is_file())
+            self.assertTrue((project / "results" / "summary.json").is_file())
+
+
+    def test_mock_mode_proofread_skips_placeholder_glossary_fidelity(self) -> None:
+        from p8_proofread.qa import evaluate as p8_qa_evaluate
+        from p8_proofread.validator import validate as p8_validate
+
+        seg = {
+            "segment_id": "p1_b1",
+            "section": "Intro",
+            "furniture": False,
+            "source_text": "Dropout reduces overfitting in neural networks.",
+            "target_text": "[HU] Dropout reduces overfitting in neural networks.",
+            "classification": "translatable",
+        }
+        res = {
+            "passed": True,
+            "doc": {
+                "lock_id": "L1", "source_language": "en", "target_language": "hu",
+                "segments": [seg],
+            },
+            "trans": {
+                "lock_id": "L1", "glossary": {"neural network": "neurális hálózat"},
+                "segments": [seg],
+            },
+            "decisions": {},
+        }
+        cfg = {"mock_mode": True}
+        self.assertTrue(p8_validate(res, cfg)["passed"])
+        self.assertTrue(p8_qa_evaluate(res, cfg)["passed"])
 
 
 if __name__ == "__main__":

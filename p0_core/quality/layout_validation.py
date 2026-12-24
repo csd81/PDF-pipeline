@@ -238,6 +238,223 @@ class LayoutValidator:
             suggestion=suggestion,
         )
 
+    def _validate_block(
+        self,
+        *,
+        block: RenderedBlock,
+        page: RenderedPage,
+        ordered_blocks: list[RenderedBlock],
+        idx: int,
+        orphan_cutoff_y: float,
+        revision: str,
+        issues: list[QualityIssue],
+        proposals: list[LayoutAdjustmentProposal],
+        actions_needed: set[LayoutAction],
+    ) -> None:
+        seg_id = block.segment_id or f"page_{page.page_number}.{block.block_id}"
+        exceeds = block.bbox.exceeds(page.content_bbox, tolerance=self._overflow_tol)
+
+        if block.kind is BlockKind.EQUATION and exceeds:
+            actions_needed.add(LayoutAction.BLOCK_RELEASE)
+            issues.append(self._issue(
+                segment_id=seg_id, category=Category.LAYOUT, subtype="clipped_equation",
+                severity=Severity.CRITICAL, source_span="", target_span=block.text[:120],
+                explanation=f"Equation '{block.block_id}' is clipped on page {page.page_number}.",
+                rule_id="LAYOUT_CLIPPED_EQUATION", document_revision=revision,
+                is_hard_gate=True, is_repairable=False,
+            ))
+        elif block.kind is BlockKind.EQUATION and block.is_stretched:
+            actions_needed.add(LayoutAction.LAYOUT_ADJUSTMENT)
+            issues.append(self._issue(
+                segment_id=seg_id, category=Category.LAYOUT, subtype="stretched_equation",
+                severity=Severity.MAJOR, source_span="", target_span=block.text[:120],
+                explanation=f"Equation '{block.block_id}' is distorted (stretched) on page {page.page_number}.",
+                rule_id="LAYOUT_STRETCHED_EQUATION", document_revision=revision,
+                is_hard_gate=True, is_repairable=True,
+            ))
+            proposals.append(self._proposal(
+                block=block, container=page.content_bbox, segment_id=seg_id,
+                rule_id="LAYOUT_STRETCHED_EQUATION",
+                suggestion="Restore the equation's aspect ratio or regenerate the equation with the correct bounding box.",
+            ))
+        elif block.kind is BlockKind.TABLE and (block.is_broken_table or exceeds):
+            actions_needed.add(LayoutAction.LAYOUT_ADJUSTMENT)
+            issues.append(self._issue(
+                segment_id=seg_id, category=Category.LAYOUT, subtype="broken_table",
+                severity=Severity.MAJOR, source_span="", target_span=block.text[:120],
+                explanation=f"Table '{block.block_id}' overflows or is malformed on page {page.page_number}.",
+                rule_id="LAYOUT_BROKEN_TABLE", document_revision=revision,
+                is_hard_gate=True, is_repairable=True,
+            ))
+            proposals.append(self._proposal(
+                block=block, container=page.content_bbox, segment_id=seg_id,
+                rule_id="LAYOUT_BROKEN_TABLE",
+                suggestion="Resize or split the table across pages and reduce column widths.",
+            ))
+        elif block.kind in {BlockKind.PARAGRAPH, BlockKind.HEADING, BlockKind.CAPTION} and exceeds:
+            actions_needed.add(LayoutAction.LAYOUT_ADJUSTMENT)
+            issues.append(self._issue(
+                segment_id=seg_id, category=Category.LAYOUT, subtype="text_overflow",
+                severity=Severity.MAJOR, source_span="", target_span=block.text[:120],
+                explanation=f"Text block '{block.block_id}' overflows margins on page {page.page_number}.",
+                rule_id="LAYOUT_TEXT_OVERFLOW", document_revision=revision,
+                is_hard_gate=True, is_repairable=True,
+            ))
+            proposals.append(self._proposal(
+                block=block, container=page.content_bbox, segment_id=seg_id,
+                rule_id="LAYOUT_TEXT_OVERFLOW",
+                suggestion="Reduce font size, widen the text block, reflow the paragraph, or move it to the next page.",
+            ))
+
+        if block.kind is BlockKind.HEADING:
+            has_following_content = any(b.kind is not BlockKind.HEADING for b in ordered_blocks[idx + 1 :])
+            if not has_following_content and block.bbox.y0 >= orphan_cutoff_y:
+                actions_needed.add(LayoutAction.LAYOUT_ADJUSTMENT)
+                issues.append(self._issue(
+                    segment_id=seg_id, category=Category.LAYOUT, subtype="orphaned_heading",
+                    severity=Severity.MINOR, source_span="", target_span=block.text[:120],
+                    explanation=f"Orphaned heading '{block.block_id}' at bottom of page {page.page_number}.",
+                    rule_id="LAYOUT_ORPHANED_HEADING", document_revision=revision,
+                    is_hard_gate=False, is_repairable=True,
+                ))
+                proposals.append(self._proposal(
+                    block=block, container=page.content_bbox, segment_id=seg_id,
+                    rule_id="LAYOUT_ORPHANED_HEADING",
+                    suggestion="Move the heading to the next page or keep it with following content (keep-with-next).",
+                ))
+
+        if block.kind is BlockKind.FIGURE and block.is_broken_figure:
+            actions_needed.add(LayoutAction.BLOCK_RELEASE)
+            issues.append(self._issue(
+                segment_id=seg_id, category=Category.LAYOUT, subtype="broken_figure",
+                severity=Severity.CRITICAL, source_span=block.figure_id or "", target_span=block.text[:120],
+                explanation=f"Figure '{block.figure_id or block.block_id}' is broken on page {page.page_number}.",
+                rule_id="LAYOUT_BROKEN_FIGURE", document_revision=revision,
+                is_hard_gate=True, is_repairable=False,
+            ))
+
+        if block.has_missing_glyph or any(char in _MISSING_GLYPH_CHARS for char in block.text):
+            actions_needed.add(LayoutAction.FONT_REPAIR)
+            issues.append(self._issue(
+                segment_id=seg_id, category=Category.TYPOGRAPHY, subtype="missing_glyph",
+                severity=Severity.MAJOR, source_span="", target_span=block.text[:120],
+                explanation=f"Missing glyph / tofu character detected in '{block.block_id}' on page {page.page_number}.",
+                rule_id="LAYOUT_MISSING_GLYPH", document_revision=revision,
+                is_hard_gate=True, is_repairable=True,
+            ))
+
+        if block.missing_fonts:
+            actions_needed.add(LayoutAction.FONT_REPAIR)
+            font_list = ", ".join(str(font) for font in block.missing_fonts)
+            issues.append(self._issue(
+                segment_id=seg_id, category=Category.TYPOGRAPHY, subtype="missing_font",
+                severity=Severity.MAJOR, source_span="", target_span=block.text[:120],
+                explanation=f"Missing font(s) ({font_list}) detected in '{block.block_id}' on page {page.page_number}.",
+                rule_id="LAYOUT_MISSING_FONT", document_revision=revision,
+                is_hard_gate=True, is_repairable=True,
+            ))
+
+        if block.text and _UNRESOLVED_REF_RE.search(block.text):
+            actions_needed.add(LayoutAction.STRUCTURAL_REPAIR)
+            issues.append(self._issue(
+                segment_id=seg_id, category=Category.STRUCTURE, subtype="broken_cross_reference",
+                severity=Severity.MAJOR, source_span="", target_span=block.text[:120],
+                explanation=f"Unresolved cross-reference marker rendered in '{block.block_id}' on page {page.page_number}.",
+                rule_id="LAYOUT_BROKEN_CROSS_REF", document_revision=revision,
+                is_hard_gate=True, is_repairable=True,
+            ))
+
+    def _validate_page_overlaps(
+        self,
+        *,
+        page: RenderedPage,
+        ordered_blocks: list[RenderedBlock],
+        revision: str,
+        issues: list[QualityIssue],
+        proposals: list[LayoutAdjustmentProposal],
+        actions_needed: set[LayoutAction],
+    ) -> None:
+        for i in range(len(ordered_blocks)):
+            for j in range(i + 1, len(ordered_blocks)):
+                a, b = ordered_blocks[i], ordered_blocks[j]
+                if a.kind is BlockKind.FIGURE or b.kind is BlockKind.FIGURE:
+                    continue
+                if a.bbox.intersection_area(b.bbox) >= self._overlap_area:
+                    actions_needed.add(LayoutAction.LAYOUT_ADJUSTMENT)
+                    overlap_seg_id = a.segment_id or b.segment_id or f"page_{page.page_number}.{a.block_id}"
+                    issues.append(self._issue(
+                        segment_id=overlap_seg_id, category=Category.LAYOUT, subtype="overlapping_objects",
+                        severity=Severity.MAJOR, source_span="", target_span=f"{a.block_id} <-> {b.block_id}",
+                        explanation=f"Objects '{a.block_id}' and '{b.block_id}' overlap on page {page.page_number}.",
+                        rule_id="LAYOUT_OVERLAPPING_OBJECTS", document_revision=revision,
+                        is_hard_gate=True, is_repairable=True,
+                    ))
+                    proposals.append(self._proposal(
+                        block=a, container=page.content_bbox, segment_id=overlap_seg_id,
+                        rule_id="LAYOUT_OVERLAPPING_OBJECTS",
+                        suggestion=f"Reposition or reflow '{a.block_id}' and '{b.block_id}' so their bounding boxes do not overlap.",
+                    ))
+
+    def _validate_document_invariants(
+        self,
+        *,
+        snapshot: RenderedDocumentSnapshot,
+        rendered_segment_ids: set[str],
+        rendered_figures: dict[str, RenderedBlock],
+        duplicate_figures: set[str],
+        issues: list[QualityIssue],
+        actions_needed: set[LayoutAction],
+    ) -> None:
+        rev = snapshot.document_revision
+        for fig_id in sorted(duplicate_figures):
+            actions_needed.add(LayoutAction.BLOCK_RELEASE)
+            issues.append(self._issue(
+                segment_id=f"figure.{fig_id}", category=Category.STRUCTURE, subtype="incorrect_figure_association",
+                severity=Severity.CRITICAL, source_span=fig_id, target_span=fig_id,
+                explanation=f"Figure '{fig_id}' appears more than once in the rendered document; ownership and associations are ambiguous.",
+                rule_id="LAYOUT_DUPLICATE_FIGURE", document_revision=rev,
+                is_hard_gate=True, is_repairable=False,
+            ))
+        for fig_id, expected_owner in sorted(dict(snapshot.expected_figure_owners).items()):
+            rendered = rendered_figures.get(fig_id)
+            if rendered is None:
+                actions_needed.add(LayoutAction.BLOCK_RELEASE)
+                issues.append(self._issue(
+                    segment_id=f"figure.{fig_id}", category=Category.LAYOUT, subtype="missing_figure",
+                    severity=Severity.CRITICAL, source_span=fig_id, target_span="",
+                    explanation=f"Expected figure '{fig_id}' is missing from rendered PDF.",
+                    rule_id="LAYOUT_MISSING_FIGURE", document_revision=rev,
+                    is_hard_gate=True, is_repairable=False,
+                ))
+            elif expected_owner and rendered.owner_section_id != expected_owner:
+                actions_needed.add(LayoutAction.BLOCK_RELEASE)
+                issues.append(self._issue(
+                    segment_id=rendered.segment_id or f"figure.{fig_id}", category=Category.STRUCTURE,
+                    subtype="incorrect_figure_ownership", severity=Severity.CRITICAL,
+                    source_span=expected_owner, target_span=rendered.owner_section_id or "",
+                    explanation=f"Figure '{fig_id}' belongs to '{expected_owner}', but rendered under '{rendered.owner_section_id}' on page {rendered.page_number}.",
+                    rule_id="LAYOUT_FIGURE_OWNERSHIP", document_revision=rev,
+                    is_hard_gate=True, is_repairable=False,
+                ))
+        for seg_id in sorted(snapshot.expected_segment_ids - rendered_segment_ids):
+            actions_needed.add(LayoutAction.CONTENT_REVALIDATION)
+            issues.append(self._issue(
+                segment_id=seg_id, category=Category.STRUCTURE, subtype="missing_translated_paragraph",
+                severity=Severity.CRITICAL, source_span=seg_id, target_span="",
+                explanation=f"Approved segment '{seg_id}' is missing from rendered PDF output.",
+                rule_id="LAYOUT_MISSING_PARAGRAPH", document_revision=rev,
+                is_hard_gate=True, is_repairable=True,
+            ))
+        for ref_key in snapshot.unresolved_cross_refs:
+            actions_needed.add(LayoutAction.STRUCTURAL_REPAIR)
+            issues.append(self._issue(
+                segment_id=f"ref.{ref_key}", category=Category.STRUCTURE, subtype="broken_cross_reference",
+                severity=Severity.MAJOR, source_span=ref_key, target_span="",
+                explanation=f"Unresolved cross-reference '{ref_key}' reported by PDF compiler.",
+                rule_id="LAYOUT_UNRESOLVED_REF_LOG", document_revision=rev,
+                is_hard_gate=True, is_repairable=True,
+            ))
+
     def validate_snapshot(
         self,
         snapshot: RenderedDocumentSnapshot,
@@ -255,14 +472,9 @@ class LayoutValidator:
 
         for page in snapshot.pages:
             page_height = max(1.0, page.content_bbox.y1 - page.content_bbox.y0)
-            orphan_cutoff_y = page.content_bbox.y1 - (
-                page_height * self._orphan_ratio
-            )
-
-            # Sort blocks top-to-bottom for orphan heading detection.
+            orphan_cutoff_y = page.content_bbox.y1 - (page_height * self._orphan_ratio)
             ordered_blocks = sorted(page.blocks, key=lambda b: (b.bbox.y0, b.bbox.x0))
             for idx, block in enumerate(ordered_blocks):
-                seg_id = block.segment_id or f"page_{page.page_number}.{block.block_id}"
                 if block.segment_id:
                     rendered_segment_ids.add(block.segment_id)
                 if block.kind is BlockKind.FIGURE and block.figure_id:
@@ -270,433 +482,28 @@ class LayoutValidator:
                         duplicate_figures.add(block.figure_id)
                     else:
                         rendered_figures[block.figure_id] = block
-
-                exceeds = block.bbox.exceeds(
-                    page.content_bbox, tolerance=self._overflow_tol
+                self._validate_block(
+                    block=block, page=page, ordered_blocks=ordered_blocks, idx=idx,
+                    orphan_cutoff_y=orphan_cutoff_y, revision=snapshot.document_revision,
+                    issues=issues, proposals=proposals, actions_needed=actions_needed,
                 )
-
-                # 1. Clipped / stretched equation -> Block release or layout adjustment.
-                if block.kind is BlockKind.EQUATION and exceeds:
-                    actions_needed.add(LayoutAction.BLOCK_RELEASE)
-                    issues.append(
-                        self._issue(
-                            segment_id=seg_id,
-                            category=Category.LAYOUT,
-                            subtype="clipped_equation",
-                            severity=Severity.CRITICAL,
-                            source_span="",
-                            target_span=block.text[:120],
-                            explanation=(
-                                f"Equation '{block.block_id}' is clipped on "
-                                f"page {page.page_number}."
-                            ),
-                            rule_id="LAYOUT_CLIPPED_EQUATION",
-                            document_revision=snapshot.document_revision,
-                            is_hard_gate=True,
-                            is_repairable=False,
-                        )
-                    )
-                elif block.kind is BlockKind.EQUATION and block.is_stretched:
-                    actions_needed.add(LayoutAction.LAYOUT_ADJUSTMENT)
-                    issues.append(
-                        self._issue(
-                            segment_id=seg_id,
-                            category=Category.LAYOUT,
-                            subtype="stretched_equation",
-                            severity=Severity.MAJOR,
-                            source_span="",
-                            target_span=block.text[:120],
-                            explanation=(
-                                f"Equation '{block.block_id}' is distorted "
-                                f"(stretched) on page {page.page_number}."
-                            ),
-                            rule_id="LAYOUT_STRETCHED_EQUATION",
-                            document_revision=snapshot.document_revision,
-                            is_hard_gate=True,
-                            is_repairable=True,
-                        )
-                    )
-                    proposals.append(
-                        self._proposal(
-                            block=block,
-                            container=page.content_bbox,
-                            segment_id=seg_id,
-                            rule_id="LAYOUT_STRETCHED_EQUATION",
-                            suggestion=(
-                                "Restore the equation's aspect ratio or regenerate "
-                                "the equation with the correct bounding box."
-                            ),
-                        )
-                    )
-
-                # 2. Broken table -> Layout adjustment.
-                elif block.kind is BlockKind.TABLE and (
-                    block.is_broken_table or exceeds
-                ):
-                    actions_needed.add(LayoutAction.LAYOUT_ADJUSTMENT)
-                    issues.append(
-                        self._issue(
-                            segment_id=seg_id,
-                            category=Category.LAYOUT,
-                            subtype="broken_table",
-                            severity=Severity.MAJOR,
-                            source_span="",
-                            target_span=block.text[:120],
-                            explanation=(
-                                f"Table '{block.block_id}' overflows or is malformed "
-                                f"on page {page.page_number}."
-                            ),
-                            rule_id="LAYOUT_BROKEN_TABLE",
-                            document_revision=snapshot.document_revision,
-                            is_hard_gate=True,
-                            is_repairable=True,
-                        )
-                    )
-                    proposals.append(
-                        self._proposal(
-                            block=block,
-                            container=page.content_bbox,
-                            segment_id=seg_id,
-                            rule_id="LAYOUT_BROKEN_TABLE",
-                            suggestion=(
-                                "Resize or split the table across pages and reduce "
-                                "column widths."
-                            ),
-                        )
-                    )
-
-                # 3. Text overflow -> Layout adjustment.
-                elif block.kind in {
-                    BlockKind.PARAGRAPH,
-                    BlockKind.HEADING,
-                    BlockKind.CAPTION,
-                } and exceeds:
-                    actions_needed.add(LayoutAction.LAYOUT_ADJUSTMENT)
-                    issues.append(
-                        self._issue(
-                            segment_id=seg_id,
-                            category=Category.LAYOUT,
-                            subtype="text_overflow",
-                            severity=Severity.MAJOR,
-                            source_span="",
-                            target_span=block.text[:120],
-                            explanation=(
-                                f"Text block '{block.block_id}' overflows margins "
-                                f"on page {page.page_number}."
-                            ),
-                            rule_id="LAYOUT_TEXT_OVERFLOW",
-                            document_revision=snapshot.document_revision,
-                            is_hard_gate=True,
-                            is_repairable=True,
-                        )
-                    )
-                    proposals.append(
-                        self._proposal(
-                            block=block,
-                            container=page.content_bbox,
-                            segment_id=seg_id,
-                            rule_id="LAYOUT_TEXT_OVERFLOW",
-                            suggestion=(
-                                "Reduce font size, widen the text block, reflow the "
-                                "paragraph, or move it to the next page."
-                            ),
-                        )
-                    )
-
-                # 4. Orphaned heading -> Layout adjustment.
-                if block.kind is BlockKind.HEADING:
-                    has_following_content = any(
-                        b.kind is not BlockKind.HEADING
-                        for b in ordered_blocks[idx + 1 :]
-                    )
-                    if not has_following_content and block.bbox.y0 >= orphan_cutoff_y:
-                        actions_needed.add(LayoutAction.LAYOUT_ADJUSTMENT)
-                        issues.append(
-                            self._issue(
-                                segment_id=seg_id,
-                                category=Category.LAYOUT,
-                                subtype="orphaned_heading",
-                                severity=Severity.MINOR,
-                                source_span="",
-                                target_span=block.text[:120],
-                                explanation=(
-                                    f"Orphaned heading '{block.block_id}' at bottom "
-                                    f"of page {page.page_number}."
-                                ),
-                                rule_id="LAYOUT_ORPHANED_HEADING",
-                                document_revision=snapshot.document_revision,
-                                is_hard_gate=False,
-                                is_repairable=True,
-                            )
-                        )
-                        proposals.append(
-                            self._proposal(
-                                block=block,
-                                container=page.content_bbox,
-                                segment_id=seg_id,
-                                rule_id="LAYOUT_ORPHANED_HEADING",
-                                suggestion=(
-                                    "Move the heading to the next page or keep it "
-                                    "with following content (keep-with-next)."
-                                ),
-                            )
-                        )
-
-                # 5. Broken figure -> Block release.
-                if block.kind is BlockKind.FIGURE and block.is_broken_figure:
-                    actions_needed.add(LayoutAction.BLOCK_RELEASE)
-                    issues.append(
-                        self._issue(
-                            segment_id=seg_id,
-                            category=Category.LAYOUT,
-                            subtype="broken_figure",
-                            severity=Severity.CRITICAL,
-                            source_span=block.figure_id or "",
-                            target_span=block.text[:120],
-                            explanation=(
-                                f"Figure '{block.figure_id or block.block_id}' is "
-                                f"broken on page {page.page_number}."
-                            ),
-                            rule_id="LAYOUT_BROKEN_FIGURE",
-                            document_revision=snapshot.document_revision,
-                            is_hard_gate=True,
-                            is_repairable=False,
-                        )
-                    )
-
-                # 6. Missing glyph -> Font or rendering repair.
-                if block.has_missing_glyph or any(
-                    char in _MISSING_GLYPH_CHARS for char in block.text
-                ):
-                    actions_needed.add(LayoutAction.FONT_REPAIR)
-                    issues.append(
-                        self._issue(
-                            segment_id=seg_id,
-                            category=Category.TYPOGRAPHY,
-                            subtype="missing_glyph",
-                            severity=Severity.MAJOR,
-                            source_span="",
-                            target_span=block.text[:120],
-                            explanation=(
-                                f"Missing glyph / tofu character detected in "
-                                f"'{block.block_id}' on page {page.page_number}."
-                            ),
-                            rule_id="LAYOUT_MISSING_GLYPH",
-                            document_revision=snapshot.document_revision,
-                            is_hard_gate=True,
-                            is_repairable=True,
-                        )
-                    )
-
-                # 7. Missing font -> Font repair.
-                if block.missing_fonts:
-                    actions_needed.add(LayoutAction.FONT_REPAIR)
-                    font_list = ", ".join(str(font) for font in block.missing_fonts)
-                    issues.append(
-                        self._issue(
-                            segment_id=seg_id,
-                            category=Category.TYPOGRAPHY,
-                            subtype="missing_font",
-                            severity=Severity.MAJOR,
-                            source_span="",
-                            target_span=block.text[:120],
-                            explanation=(
-                                f"Missing font(s) ({font_list}) detected in "
-                                f"'{block.block_id}' on page {page.page_number}."
-                            ),
-                            rule_id="LAYOUT_MISSING_FONT",
-                            document_revision=snapshot.document_revision,
-                            is_hard_gate=True,
-                            is_repairable=True,
-                        )
-                    )
-
-                # 8. Broken cross-reference in rendered text -> Structural repair.
-                if block.text and _UNRESOLVED_REF_RE.search(block.text):
-                    actions_needed.add(LayoutAction.STRUCTURAL_REPAIR)
-                    issues.append(
-                        self._issue(
-                            segment_id=seg_id,
-                            category=Category.STRUCTURE,
-                            subtype="broken_cross_reference",
-                            severity=Severity.MAJOR,
-                            source_span="",
-                            target_span=block.text[:120],
-                            explanation=(
-                                f"Unresolved cross-reference marker rendered in "
-                                f"'{block.block_id}' on page {page.page_number}."
-                            ),
-                            rule_id="LAYOUT_BROKEN_CROSS_REF",
-                            document_revision=snapshot.document_revision,
-                            is_hard_gate=True,
-                            is_repairable=True,
-                        )
-                    )
-
-            # 9. Overlapping objects on the same page -> Layout adjustment.
-            for i in range(len(ordered_blocks)):
-                for j in range(i + 1, len(ordered_blocks)):
-                    a, b = ordered_blocks[i], ordered_blocks[j]
-                    if a.kind is BlockKind.FIGURE or b.kind is BlockKind.FIGURE:
-                        # Figures/images may intentionally overlap text (e.g. cover or background art).
-                        continue
-                    if a.bbox.intersection_area(b.bbox) >= self._overlap_area:
-                        actions_needed.add(LayoutAction.LAYOUT_ADJUSTMENT)
-                        overlap_seg_id = (
-                            a.segment_id
-                            or b.segment_id
-                            or f"page_{page.page_number}.{a.block_id}"
-                        )
-                        issues.append(
-                            self._issue(
-                                segment_id=overlap_seg_id,
-                                category=Category.LAYOUT,
-                                subtype="overlapping_objects",
-                                severity=Severity.MAJOR,
-                                source_span="",
-                                target_span=f"{a.block_id} <-> {b.block_id}",
-                                explanation=(
-                                    f"Objects '{a.block_id}' and '{b.block_id}' "
-                                    f"overlap on page {page.page_number}."
-                                ),
-                                rule_id="LAYOUT_OVERLAPPING_OBJECTS",
-                                document_revision=snapshot.document_revision,
-                                is_hard_gate=True,
-                                is_repairable=True,
-                            )
-                        )
-                        proposals.append(
-                            self._proposal(
-                                block=a,
-                                container=page.content_bbox,
-                                segment_id=overlap_seg_id,
-                                rule_id="LAYOUT_OVERLAPPING_OBJECTS",
-                                suggestion=(
-                                    f"Reposition or reflow '{a.block_id}' and "
-                                    f"'{b.block_id}' so their bounding boxes do not overlap."
-                                ),
-                            )
-                        )
-
-        # 10. Missing figure & incorrect figure ownership -> Block release.
-        for fig_id in sorted(duplicate_figures):
-            actions_needed.add(LayoutAction.BLOCK_RELEASE)
-            issues.append(
-                self._issue(
-                    segment_id=f"figure.{fig_id}",
-                    category=Category.STRUCTURE,
-                    subtype="incorrect_figure_association",
-                    severity=Severity.CRITICAL,
-                    source_span=fig_id,
-                    target_span=fig_id,
-                    explanation=(
-                        f"Figure '{fig_id}' appears more than once in the rendered "
-                        "document; ownership and associations are ambiguous."
-                    ),
-                    rule_id="LAYOUT_DUPLICATE_FIGURE",
-                    document_revision=snapshot.document_revision,
-                    is_hard_gate=True,
-                    is_repairable=False,
-                )
+            self._validate_page_overlaps(
+                page=page, ordered_blocks=ordered_blocks, revision=snapshot.document_revision,
+                issues=issues, proposals=proposals, actions_needed=actions_needed,
             )
-        for fig_id, expected_owner in sorted(
-            dict(snapshot.expected_figure_owners).items()
-        ):
-            rendered = rendered_figures.get(fig_id)
-            if rendered is None:
-                actions_needed.add(LayoutAction.BLOCK_RELEASE)
-                issues.append(
-                    self._issue(
-                        segment_id=f"figure.{fig_id}",
-                        category=Category.LAYOUT,
-                        subtype="missing_figure",
-                        severity=Severity.CRITICAL,
-                        source_span=fig_id,
-                        target_span="",
-                        explanation=(
-                            f"Expected figure '{fig_id}' is missing from rendered PDF."
-                        ),
-                        rule_id="LAYOUT_MISSING_FIGURE",
-                        document_revision=snapshot.document_revision,
-                        is_hard_gate=True,
-                        is_repairable=False,
-                    )
-                )
-            elif expected_owner and rendered.owner_section_id != expected_owner:
-                actions_needed.add(LayoutAction.BLOCK_RELEASE)
-                issues.append(
-                    self._issue(
-                        segment_id=rendered.segment_id or f"figure.{fig_id}",
-                        category=Category.STRUCTURE,
-                        subtype="incorrect_figure_ownership",
-                        severity=Severity.CRITICAL,
-                        source_span=expected_owner,
-                        target_span=rendered.owner_section_id or "",
-                        explanation=(
-                            f"Figure '{fig_id}' belongs to '{expected_owner}', "
-                            f"but rendered under '{rendered.owner_section_id}' on "
-                            f"page {rendered.page_number}."
-                        ),
-                        rule_id="LAYOUT_FIGURE_OWNERSHIP",
-                        document_revision=snapshot.document_revision,
-                        is_hard_gate=True,
-                        is_repairable=False,
-                    )
-                )
 
-        # 11. Missing translated paragraph -> Content revalidation.
-        missing_segments = sorted(
-            snapshot.expected_segment_ids - rendered_segment_ids
+        self._validate_document_invariants(
+            snapshot=snapshot, rendered_segment_ids=rendered_segment_ids,
+            rendered_figures=rendered_figures, duplicate_figures=duplicate_figures,
+            issues=issues, actions_needed=actions_needed,
         )
-        for seg_id in missing_segments:
-            actions_needed.add(LayoutAction.CONTENT_REVALIDATION)
-            issues.append(
-                self._issue(
-                    segment_id=seg_id,
-                    category=Category.STRUCTURE,
-                    subtype="missing_translated_paragraph",
-                    severity=Severity.CRITICAL,
-                    source_span=seg_id,
-                    target_span="",
-                    explanation=(
-                        f"Approved segment '{seg_id}' is missing from rendered PDF output."
-                    ),
-                    rule_id="LAYOUT_MISSING_PARAGRAPH",
-                    document_revision=snapshot.document_revision,
-                    is_hard_gate=True,
-                    is_repairable=True,
-                )
-            )
-
-        # 12. Explicit unresolved cross-references from compiler/renderer log.
-        for ref_key in snapshot.unresolved_cross_refs:
-            actions_needed.add(LayoutAction.STRUCTURAL_REPAIR)
-            issues.append(
-                self._issue(
-                    segment_id=f"ref.{ref_key}",
-                    category=Category.STRUCTURE,
-                    subtype="broken_cross_reference",
-                    severity=Severity.MAJOR,
-                    source_span=ref_key,
-                    target_span="",
-                    explanation=(
-                        f"Unresolved cross-reference '{ref_key}' reported by PDF compiler."
-                    ),
-                    rule_id="LAYOUT_UNRESOLVED_REF_LOG",
-                    document_revision=snapshot.document_revision,
-                    is_hard_gate=True,
-                    is_repairable=True,
-                )
-            )
 
         action, reasons = self._resolve_action(actions_needed, policy, state)
         return LayoutValidationResult(
             issues=tuple(issues),
             action=action,
             reasons=reasons,
-            requires_content_revalidation=(
-                LayoutAction.CONTENT_REVALIDATION in actions_needed
-            ),
+            requires_content_revalidation=(LayoutAction.CONTENT_REVALIDATION in actions_needed),
             adjustments=tuple(proposals),
         )
 

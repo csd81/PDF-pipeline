@@ -86,8 +86,83 @@ def table_rows(obj: Mapping[str, Any], table_key: str = "table") -> list[list[st
     return rows
 
 
+def flatten_table_rows(rows: list[list[str]]) -> str:
+    """Join non-empty table cells into a single whitespace-normalized string."""
+    return " ".join(str(cell).strip() for row in rows for cell in row if str(cell).strip())
+
+
+def ordered_page_objects(page: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return page objects in deterministic reading order (column-aware fallback)."""
+    raw_objects = [o for o in (page.get("objects") or ()) if isinstance(o, Mapping)]
+    if not raw_objects:
+        return []
+    if all(
+        isinstance(o.get("reading_order"), int)
+        and not isinstance(o.get("reading_order"), bool)
+        for o in raw_objects
+    ):
+        indexed = sorted(
+            enumerate(raw_objects),
+            key=lambda pair: (int(pair[1]["reading_order"]), pair[0]),
+        )
+        return [dict(o) for _, o in indexed]
+
+    width = float(page.get("width") or 0.0)
+    boxes: list[tuple[int, dict[str, Any], list[float] | None]] = []
+    for idx, obj in enumerate(raw_objects):
+        raw_box = obj.get("bbox")
+        box: list[float] | None = None
+        if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+            try:
+                x0, y0, x1, y1 = (float(v) for v in raw_box)
+                box = [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
+            except (TypeError, ValueError):
+                box = None
+        boxes.append((idx, dict(obj), box))
+
+    narrow = [
+        b for _, _, b in boxes
+        if b is not None and (width <= 0 or (b[2] - b[0]) < width * 0.62)
+    ]
+    has_two_cols = (
+        width > 0
+        and any((b[0] + b[2]) / 2.0 < width * 0.5 for b in narrow)
+        and any((b[0] + b[2]) / 2.0 >= width * 0.5 for b in narrow)
+    )
+    if not has_two_cols:
+        boxes.sort(
+            key=lambda item: (
+                (item[2][1], item[2][0], item[0]) if item[2] else (1e9, 1e9, item[0])
+            )
+        )
+        return [obj for _, obj, _ in boxes]
+
+    narrow_top = min((b[1] for b in narrow), default=0.0)
+    narrow_bottom = max((b[3] for b in narrow), default=1e9)
+
+    def _col_sort_key(
+        item: tuple[int, dict[str, Any], list[float] | None],
+    ) -> tuple[int, float, float, int]:
+        idx, _obj, b = item
+        if b is None:
+            return (3, 1e9, 1e9, idx)
+        is_full = (b[2] - b[0]) >= width * 0.62
+        if is_full:
+            if b[3] <= narrow_top + 2.0:
+                return (0, b[1], b[0], idx)
+            if b[1] >= narrow_bottom - 2.0:
+                return (3, b[1], b[0], idx)
+            return (1, b[1], b[0], idx)
+        col = 1 if (b[0] + b[2]) / 2.0 < width * 0.5 else 2
+        return (col, b[1], b[0], idx)
+
+    boxes.sort(key=_col_sort_key)
+    return [obj for _, obj, _ in boxes]
+
+
 __all__ = [
     "CAPTION_KINDS", "EQUATION_KINDS", "HEADING_KINDS", "NOTE_KINDS",
     "NOTE_METADATA_KEYS", "TABLE_KINDS", "TABLE_METADATA_KEYS", "VISUAL_KINDS",
-    "copy_object_metadata", "is_visual_kind", "kind_group", "table_rows",
+    "copy_object_metadata", "flatten_table_rows", "is_visual_kind", "kind_group",
+    "ordered_page_objects", "table_rows",
 ]

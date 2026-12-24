@@ -3,21 +3,13 @@ set -euo pipefail
 
 PROJECT_NAME=$(basename "$PWD")
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-ZIP_PATH="${PROJECT_NAME}_${TIMESTAMP}.zip"
-ARCHIVE_PATH="${PROJECT_NAME}_${TIMESTAMP}.txt"
+ARCHIVE_PATH="0_full_${TIMESTAMP}_${PROJECT_NAME}.txt"
+
 
 # Remove __pycache__ directories and stray .pyc/.pyo files
 find . -type d -name "__pycache__" -exec rm -rf {} +
 find . -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete
 
-# Zip the current directory, excluding all hidden directories/files and non-project folders
-#zip -r "$ZIP_PATH" . \
-#  -x "*/.*" \
-#  -x "*/.*/*" \
-#  -x "*venv*" \
-#  -x "*node_modules*" \
-#  -x "*.zip" \
-#  -x "*.txt"
 
 # Concatenate source files into a single text archive, pruning all hidden directories
 find . \( -path '*/.*' \
@@ -32,9 +24,17 @@ find . \( -path '*/.*' \
   ! -iname '*.zip' \
   ! -iname '*.txt' \
   ! -iname '*.sqlite3' \
+  ! -iname '*.sqlite3*' \
   ! -iname '*.lock' \
   ! -iname '*.pyc' \
   ! -iname '*.pyo' \
   -exec head -n -0 {} + > "$ARCHIVE_PATH"
 
-echo "Cleaned and archived to: $ZIP_PATH and $ARCHIVE_PATH"
+find ./tests -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_tests.txt"
+find ./p0* -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_core.txt"
+find ./p[1-9]* -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_phases.txt"
+find ./b* -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_bench.txt"
+find ./r* -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_UI.txt"
+
+
+echo "Cleaned and archived to: $ARCHIVE_PATH"

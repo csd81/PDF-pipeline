@@ -13,7 +13,7 @@ import json
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -143,33 +143,25 @@ def _iter_tsv_pairs(path: Path) -> Iterator[tuple[str, str]]:
 
 
 def _iter_jsonl_pairs(path: Path) -> Iterator[tuple[str, str]]:
-    with path.open("r", encoding="utf-8-sig") as handle:
-        for raw_line in handle:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, Mapping):
-                continue
-            src = (
-                obj.get("source_en")
-                or obj.get("source_text")
-                or obj.get("source")
-                or obj.get("en")
-                or ""
-            )
-            tgt = (
-                obj.get("approved_hu")
-                or obj.get("target_hu")
-                or obj.get("target_text")
-                or obj.get("target")
-                or obj.get("hu")
-                or ""
-            )
-            yield str(src), str(tgt)
+    from p0_core.io_utils import iter_jsonl_objects
+
+    for obj in iter_jsonl_objects(path):
+        src = (
+            obj.get("source_en")
+            or obj.get("source_text")
+            or obj.get("source")
+            or obj.get("en")
+            or ""
+        )
+        tgt = (
+            obj.get("approved_hu")
+            or obj.get("target_hu")
+            or obj.get("target_text")
+            or obj.get("target")
+            or obj.get("hu")
+            or ""
+        )
+        yield str(src), str(tgt)
 
 
 def _iter_tmx_pairs(

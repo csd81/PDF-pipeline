@@ -11,6 +11,9 @@ UNSAFE_TEX_RE = re.compile(
     re.IGNORECASE,
 )
 
+MATH_SYMBOL_CHARS = "≤≥≠≈±×÷·∂Σ∑∏∫√∞→←↔−⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹⁼⁽⁾ⁿ"
+MATH_SYMBOL_RE = re.compile("[" + re.escape(MATH_SYMBOL_CHARS) + "]")
+
 TEX_UNICODE_FALLBACK_PREAMBLE = (
     "\\IfFileExists{newunicodechar.sty}{%\n"
     "\\usepackage{newunicodechar}\n"
@@ -414,6 +417,8 @@ __all__ = [
     "LATEX_POSTAMBLE",
     "LATEX_PREAMBLE",
     "TEX_UNICODE_FALLBACK_PREAMBLE",
+    "MATH_SYMBOL_CHARS",
+    "MATH_SYMBOL_RE",
     "UNSAFE_TEX_RE",
     "is_equation_line",
     "unicode_math_to_latex",

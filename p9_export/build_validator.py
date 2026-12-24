@@ -1,6 +1,9 @@
 from __future__ import annotations
+
+import zipfile
 from pathlib import Path
 from typing import Any
+
 from p0_core.io_utils import sha256_file
 from p0_core.tex_utils import UNSAFE_TEX_RE
 
@@ -43,6 +46,16 @@ def validate_page(res: dict[str, Any], page: dict[str, Any]) -> dict[str, Any]:
 def validate(res: dict[str, Any]) -> dict[str, Any]:
     doc = res["doc"]
     issues: list[dict[str, Any]] = []
+    docx_path = res.get("docx_path")
+    if docx_path is None or not Path(docx_path).is_file():
+        issues.append({"code": "missing_target_docx"})
+    else:
+        try:
+            with zipfile.ZipFile(Path(docx_path), "r") as zf:
+                if "word/document.xml" not in zf.namelist():
+                    issues.append({"code": "invalid_target_docx"})
+        except (OSError, zipfile.BadZipFile):
+            issues.append({"code": "invalid_target_docx"})
     pages = doc.get("pages")
     if not isinstance(pages, list) or not pages:
         issues.append({"code": "build_invalid", "detail": "no pages assembled"})

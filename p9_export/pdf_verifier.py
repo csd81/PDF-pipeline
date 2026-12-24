@@ -1,7 +1,6 @@
 """Post-compilation verification for rendered target PDFs in p9_export."""
 from __future__ import annotations
 
-import re
 import unicodedata
 from collections import Counter
 from pathlib import Path
@@ -13,6 +12,7 @@ from p0_core.numeric_validation import numeric__compare, numeric__values
 from p0_core.pre_translation import extract_protected_tokens
 from p0_core.quality import MISSING_GLYPH_CHARS
 from p0_core.schema import kind_group
+from p0_core.tex_utils import MATH_SYMBOL_RE
 from p0_core.text_utils import coverage_key, fuzzy_coverage_contains, math_coverage_key
 from p0_core.usage_tracker import run_bounded
 
@@ -155,12 +155,9 @@ def _expected_page_entries(
     return expected_by_page, target_pages
 
 
-_MATH_SYMBOL_CHARS = "≤≥≠≈±×÷·∂Σ∑∏∫√∞→←↔−⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹⁼⁽⁾ⁿ"
-_MATH_SYMBOL_RE = re.compile("[" + re.escape(_MATH_SYMBOL_CHARS) + "]")
-
-
 def _symbol_counts(text: Any) -> Counter[str]:
-    return Counter(_MATH_SYMBOL_RE.findall(str(text or "")))
+    normalized = str(text or "").replace("\u2212", "-")
+    return Counter(MATH_SYMBOL_RE.findall(normalized))
 
 
 def _block_symbol_mismatches(

@@ -12,6 +12,7 @@ CONFIG_KEYS: tuple[str, ...] = (
     "target_language",
     "glossary",
     "proofreader",
+    "translator",
     "decisions_path",
     "review_tsv_path",
     "mock_mode",

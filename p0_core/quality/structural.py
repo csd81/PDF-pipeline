@@ -554,6 +554,30 @@ class StructuralValidator:
             )
         return tuple(issues)
 
+    @staticmethod
+    def _reconcile_leading_ref(
+        source_text: str,
+        src_refs: Counter[tuple[str, str]],
+        tgt_refs: Counter[tuple[str, str]],
+        *,
+        src_loc: str,
+        tgt_loc: str,
+    ) -> tuple[Counter[tuple[str, str]], str | None]:
+        """Handle Hungarian translations adding an explicit category noun to a bare leading ID."""
+        if (
+            src_loc == "en"
+            and tgt_loc == "hu"
+            and src_refs != tgt_refs
+            and not src_refs
+            and sum(tgt_refs.values()) == 1
+        ):
+            (ref_kind, ref_id), _count = next(iter(tgt_refs.items()))
+            if ref_kind in {"table", "figure", "section", "equation"} and re.match(
+                rf"^\s*{re.escape(ref_id)}(?=\s|$)", source_text
+            ):
+                return Counter(), ref_id
+        return tgt_refs, None
+
     def validate_segment(
         self,
         segment_id: str,
@@ -616,14 +640,9 @@ class StructuralValidator:
         if self.check_cross_references:
             src_refs = _extract_cross_refs(source_text, locale=src_loc)
             tgt_refs = _extract_cross_refs(target_text, locale=tgt_loc)
-            if (src_loc == "en" and tgt_loc == "hu"
-                    and src_refs != tgt_refs and not src_refs and sum(tgt_refs.values()) == 1):
-                (ref_kind, ref_id), _count = next(iter(tgt_refs.items()))
-                if ref_kind in {"table", "figure", "section", "equation"} and re.match(
-                    rf"^\s*{re.escape(ref_id)}(?=\s|$)", source_text
-                ):
-                    elided_ref_id = ref_id
-                    tgt_refs = Counter()
+            tgt_refs, elided_ref_id = self._reconcile_leading_ref(
+                source_text, src_refs, tgt_refs, src_loc=src_loc, tgt_loc=tgt_loc,
+            )
             if src_refs != tgt_refs:
                 missing = dict(src_refs - tgt_refs)
                 extra = dict(tgt_refs - src_refs)

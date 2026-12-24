@@ -219,7 +219,8 @@ class QualityEngineAdapter:
         target_issues = tuple(
             _to_recorded(i)
             for i in report.issues
-            if i.segment_id in {"seg_1_target", "__chapter__"} or i.category.value == "terminology"
+            if i.segment_id in {"seg_1_target", "__chapter__", "<document>"}
+            or i.category.value == "terminology"
         )
 
         repair_outcome: RepairOutcome | None = None

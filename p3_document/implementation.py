@@ -444,10 +444,54 @@ def _attach_native_font_metadata(
                 region[key] = best[1][key]
 
 
+def _normalize_extracted_page_origin(page: dict[str, Any]) -> dict[str, Any]:
+    if page.get("origin_normalized"):
+        return page
+    origin = page.get("origin")
+    if not (isinstance(origin, (list, tuple)) and len(origin) == 2):
+        return page
+    try:
+        dx, dy = float(origin[0]), float(origin[1])
+    except (TypeError, ValueError):
+        return page
+    if dx == 0.0 and dy == 0.0:
+        return page
+
+    def _shift_items(items: Any) -> list[Any]:
+        if not isinstance(items, list):
+            return []
+        shifted: list[Any] = []
+        for item in items:
+            if not isinstance(item, dict):
+                shifted.append(item)
+                continue
+            box = _bbox(item.get("bbox"))
+            if box is not None:
+                item = {
+                    **item,
+                    "bbox": [
+                        round(box[0] - dx, 3),
+                        round(box[1] - dy, 3),
+                        round(box[2] - dx, 3),
+                        round(box[3] - dy, 3),
+                    ],
+                }
+            shifted.append(item)
+        return shifted
+
+    return {
+        **page,
+        "origin_normalized": True,
+        "blocks": _shift_items(page.get("blocks")),
+        "images": _shift_items(page.get("images")),
+    }
+
+
 def _reconcile_page(
     p: dict[str, Any], vis_page: dict[str, Any] | None, config: dict[str, Any],
     discrepancies: list[dict[str, Any]], unresolved: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    p = _normalize_extracted_page_origin(p)
     pno = p["page"]
     native_blocks = list(p.get("blocks", []))
     base_page = {"page": pno, "width": p["width"], "height": p["height"], "assets": _page_assets(p)}

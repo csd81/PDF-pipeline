@@ -48,7 +48,7 @@ def validate_page(res: dict[str, Any], page: dict[str, Any], extracted_page: dic
         bbox = region.get("bbox")
         if not isinstance(bbox, list) or len(bbox) != 4 or not all(_is_number(v) for v in bbox):
             issues.append({"code": "invalid_region_bbox", "page": pno, "id": rid})
-        elif bbox[2] < bbox[0] or bbox[3] < bbox[1]:
+        elif bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
             issues.append({"code": "inverted_region_bbox", "page": pno, "id": rid})
         elif width and height and (bbox[0] < -1 or bbox[1] < -1 or bbox[2] > width + 1 or bbox[3] > height + 1):
             issues.append({"code": "region_bbox_out_of_bounds", "page": pno, "id": rid})

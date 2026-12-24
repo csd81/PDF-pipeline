@@ -8,20 +8,27 @@ def evaluate(res: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     doc = res["doc"]
     source_lang = str(doc.get("source_language") or config.get("source_language") or "en")
     target_lang = str(doc.get("target_language") or config.get("target_language") or "hu")
+    decisions = res.get("decisions") or {}
 
     sem = res.get("semantic_qa")
     pure_mock = bool(config.get("mock_mode")) and not callable(config.get("translator"))
     if pure_mock and not isinstance(sem, dict):
         sem = {"status": "passed", "passed": True, "issues": [], "reverse_checked": []}
     if not isinstance(sem, dict):
+        unoverridden = [
+            seg for seg in doc.get("segments", [])
+            if str(seg.get("segment_id") or "") not in decisions
+            and str(seg.get("classification") or "translatable").strip().casefold() != "protected"
+            and not seg.get("furniture")
+        ]
         sem = evaluate_semantic_qa(
-            doc.get("segments", []),
+            unoverridden,
             source_language=source_lang,
             target_language=target_lang,
             config=config,
             project=res.get("project"),
             phase="p6_translate",
-            decisions=res.get("decisions"),
+            decisions=decisions,
         )
     issues = list(sem.get("issues", []))
 

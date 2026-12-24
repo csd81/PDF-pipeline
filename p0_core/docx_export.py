@@ -11,7 +11,7 @@ from xml.sax.saxutils import escape
 
 from p0_core.furniture import is_page_furniture
 from p0_core.io_utils import write_bytes_atomic
-from p0_core.schema import kind_group, table_rows
+from p0_core.schema import kind_group, ordered_page_objects, table_rows
 
 # Characters that are illegal in XML 1.0 (control chars, lone surrogates, non-characters).
 _ILLEGAL_XML_CHARS = re.compile(
@@ -64,6 +64,16 @@ _STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <w:basedOn w:val="Normal"/>
     <w:rPr><w:b/><w:sz w:val="24"/></w:rPr>
   </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading3">
+    <w:name w:val="heading 3"/>
+    <w:basedOn w:val="Normal"/>
+    <w:rPr><w:b/><w:sz w:val="22"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Caption">
+    <w:name w:val="caption"/>
+    <w:basedOn w:val="Normal"/>
+    <w:rPr><w:i/><w:sz w:val="18"/></w:rPr>
+  </w:style>
 </w:styles>
 """
 
@@ -115,17 +125,18 @@ def render_docx_bytes(
     for page in doc.get("pages") or ():
         if not isinstance(page, Mapping):
             continue
-        for obj in page.get("objects") or ():
-            if not isinstance(obj, Mapping) or is_page_furniture(dict(obj), dict(page)):
+        for obj in ordered_page_objects(page):
+            if is_page_furniture(obj, dict(page)):
                 continue
             kind = str(obj.get("kind") or "paragraph").strip().casefold()
             group = kind_group(kind)
             rows = (
-                table_rows(dict(obj), "target_table")
+                table_rows(obj, "target_table")
                 if text_key == "target_text"
-                else table_rows(dict(obj))
+                else table_rows(obj)
             )
-            if group == "table" and rows:
+            has_table_cells = any(str(cell).strip() for row in rows for cell in row)
+            if group == "table" and has_table_cells:
                 body_parts.append(_xml_table(rows))
                 continue
             text = str(obj.get(text_key) or obj.get("text") or "").strip()
@@ -134,8 +145,15 @@ def render_docx_bytes(
             if kind == "title":
                 body_parts.append(_xml_paragraph(text, style="Title"))
             elif group == "heading":
-                style = "Heading2" if kind in {"section", "heading2", "heading3"} else "Heading1"
+                if kind in {"heading3", "heading4", "heading5", "heading6"}:
+                    style = "Heading3"
+                elif kind in {"section", "heading2"}:
+                    style = "Heading2"
+                else:
+                    style = "Heading1"
                 body_parts.append(_xml_paragraph(text, style=style))
+            elif group == "caption":
+                body_parts.append(_xml_paragraph(text, style="Caption"))
             elif group == "note":
                 notes.append(text)
             else:

@@ -4,8 +4,8 @@ from typing import Any
 from p0_core.furniture import is_page_furniture
 from p0_core.io_utils import read_json, write_bytes_atomic, write_text_atomic
 from p0_core.phase_contract import resolve_resource_limits
-from p0_core.schema import kind_group, table_rows
-from p0_core.tex_utils import render_markdown_with_math
+from p0_core.schema import kind_group, ordered_page_objects, table_rows
+from p0_core.tex_utils import render_markdown_with_math, unicode_math_to_latex
 from p0_core.text_utils import safe_filename_stem, slugify
 from p0_core.usage_tracker import run_bounded
 
@@ -13,7 +13,25 @@ _HEADING_PREFIX = {"title": "##", "heading": "##", "section": "###"}
 
 
 def _md_cell(cell: str) -> str:
-    return str(cell).replace("\\", "\\\\").replace("|", "\\|").replace("\n", "<br>")
+    cleaned = str(cell).replace("\r\n", "\n").replace("\r", "\n")
+    return cleaned.replace("\\", "\\\\").replace("|", "\\|").replace("\n", "<br>")
+
+
+def _render_markdown_equation(text: str) -> str:
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    if (
+        (stripped.startswith("$$") and stripped.endswith("$$"))
+        or (stripped.startswith(r"\[") and stripped.endswith(r"\]"))
+        or (stripped.startswith("$") and stripped.endswith("$") and len(stripped) > 2)
+    ):
+        return stripped
+    converted = render_markdown_with_math(stripped)
+    if "$$" in converted or "$" in converted:
+        return converted
+    latex = unicode_math_to_latex(stripped).strip()
+    return f"$$\n{latex or stripped}\n$$"
 
 
 def _render_table(rows: list[list[str]]) -> list[str]:
@@ -38,14 +56,15 @@ def render_markdown(pages: list[dict[str, Any]], text_key: str, title: str,
     footnotes: list[tuple[int, str]] = []
     fn_index = 0
     for page in pages:
-        for obj in page.get("objects", []):
+        for obj in ordered_page_objects(page):
             if is_page_furniture(obj, page):
                 continue
             kind = str(obj.get("kind") or "paragraph").strip().casefold()
             group = kind_group(kind)
             text = str(obj.get(text_key) or "").strip()
             rows = table_rows(obj, "target_table") if text_key == "target_text" else table_rows(obj)
-            if group == "table" and rows:
+            has_table_cells = any(str(cell).strip() for row in rows for cell in row)
+            if group == "table" and has_table_cells:
                 body.extend(_render_table(rows))
                 body.append("")
                 continue
@@ -67,6 +86,8 @@ def render_markdown(pages: list[dict[str, Any]], text_key: str, title: str,
                 anchor = slugify(heading_text, used)
                 toc.append((len(prefix), heading_text, anchor))
                 body.extend([f"{prefix} {heading_text}", ""])
+            elif group == "equation":
+                body.extend([_render_markdown_equation(text), ""])
             elif group == "note":
                 fn_index += 1
                 footnotes.append((fn_index, render_markdown_with_math(text)))

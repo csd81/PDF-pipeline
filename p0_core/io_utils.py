@@ -13,6 +13,7 @@ import os
 import tempfile
 import threading
 from collections import OrderedDict
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -172,12 +173,34 @@ def read_json(path: Path | str) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def iter_jsonl_objects(path: Path | str) -> Iterator[dict[str, Any]]:
+    """Yield parsed JSON dict objects from a UTF-8 JSONL file, skipping blank/malformed lines."""
+    target = Path(path)
+    if not target.is_file():
+        return
+    try:
+        with target.open("r", encoding="utf-8-sig") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, dict):
+                    yield row
+    except (OSError, UnicodeDecodeError):
+        return
+
+
 __all__ = [
     "CANONICAL_JSON_VERSION",
     "canonical_json_bytes",
     "canonical_json_hash",
     "canonical_json_text",
     "clear_file_hash_cache",
+    "iter_jsonl_objects",
     "new_sha256_hasher",
     "read_json",
     "sha256_bytes",

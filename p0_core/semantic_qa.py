@@ -157,10 +157,14 @@ def _select_evaluator_targets(
     segments: Sequence[Mapping[str, Any]],
     high_risk_ids: set[str],
     settings: SemanticConfig,
+    override_ids: set[str] | None = None,
 ) -> list[Mapping[str, Any]]:
+    excluded = override_ids or set()
     targets: list[Mapping[str, Any]] = []
     for seg in segments:
         sid = str(seg.get("segment_id") or "")
+        if sid in excluded:
+            continue
         if settings.evaluate_all or sid in high_risk_ids:
             targets.append(seg)
         elif settings.sample_rate > 0:
@@ -279,8 +283,9 @@ def _evaluate_candidates(
     config: Mapping[str, Any],
     project: Path | str | None,
     phase: str,
+    override_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    targets = _select_evaluator_targets(segments, high_risk_ids, settings)
+    targets = _select_evaluator_targets(segments, high_risk_ids, settings, override_ids)
     if not targets:
         return [], []
     sim_threshold = settings.similarity_threshold
@@ -320,10 +325,14 @@ def _check_backtranslations(
     config: Mapping[str, Any],
     project: Path | str | None,
     phase: str,
+    override_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    excluded = override_ids or set()
     candidates: list[tuple[str, str, str]] = []
     for seg in segments:
         sid = str(seg.get("segment_id") or "")
+        if sid in excluded:
+            continue
         if not settings.reverse_translate_all and sid not in high_risk_ids:
             continue
         src = str(seg.get("source_text") or "").strip()
@@ -414,6 +423,7 @@ def evaluate_semantic_qa(
                 config=config,
                 project=project,
                 phase=phase,
+                override_ids=override_ids,
             )
             reverse_future = pool.submit(
                 _check_backtranslations,
@@ -426,6 +436,7 @@ def evaluate_semantic_qa(
                 config=config,
                 project=project,
                 phase=phase,
+                override_ids=override_ids,
             )
             try:
                 eval_issues, semantic_checked = judge_future.result()
@@ -440,14 +451,14 @@ def evaluate_semantic_qa(
     elif has_judge:
         eval_issues, semantic_checked = _evaluate_candidates(
             segments, high_risk_ids, settings=settings, semantic_evaluator=semantic_evaluator,
-            config=config, project=project, phase=phase,
+            config=config, project=project, phase=phase, override_ids=override_ids,
         )
         issues.extend(eval_issues)
     elif has_reverse:
         reverse_issues, reverse_checked = _check_backtranslations(
             segments, high_risk_ids, settings=settings, reverse_fn=reverse_fn,
             source_language=source_language, target_language=target_language,
-            config=config, project=project, phase=phase,
+            config=config, project=project, phase=phase, override_ids=override_ids,
         )
         issues.extend(reverse_issues)
 

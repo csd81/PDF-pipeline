@@ -22,7 +22,7 @@ from p0_core.pre_translation import (
 )
 from p0_core.protocols import TranslationProvider
 from p0_core.quality_adapter import quality_hard_issues, terminology_hints
-from p0_core.schema import copy_object_metadata, table_rows
+from p0_core.schema import copy_object_metadata, flatten_table_rows, table_rows
 from p0_core.semantic_qa import evaluate_semantic_qa
 from p0_core.usage_tracker import (
     invoke_tracked_callable,
@@ -274,10 +274,13 @@ def _translate_tables(
     """Compatibility helper: translate table cells in one bounded worker pool."""
     table_targets, cell_jobs = _prepare_table_jobs(table_pending, translator, target_lang)
     if cell_jobs:
+        assert callable(translator)
+        active_translator: TranslationProvider = translator
+
         def _translate_cell(job: tuple[int, int, int, dict[str, Any]]) -> str:
             _index, _row, _col, payload = job
             return str(invoke_tracked_callable(
-                translator, payload, glossary, project=project, phase="p6_translate",
+                active_translator, payload, glossary, project=project, phase="p6_translate",
                 config=config, default_provider="translator", default_model="translator",
             ))
 
@@ -286,10 +289,7 @@ def _translate_tables(
             table_targets[index]["rows"][row_index][col_index] = result
 
     for index, _enriched, _rows in table_pending:
-        target_rows = table_targets[index]["rows"]
-        targets[index] = " ".join(
-            str(cell).strip() for row in target_rows for cell in row if str(cell).strip()
-        )
+        targets[index] = flatten_table_rows(table_targets[index]["rows"])
     return table_targets
 
 
@@ -310,6 +310,199 @@ def _record_candidate(
     entries.append({"label": label, "text": cleaned})
 
 
+def _dispatch_unified_queue(
+    pending: list[tuple[int, dict[str, Any]]],
+    table_pending: list[tuple[int, dict[str, Any], list[list[str]]]],
+    targets: list[str | None],
+    translator: TranslationProvider | None,
+    glossary: dict[str, str],
+    project: Path,
+    config: dict[str, Any],
+    target_lang: str,
+) -> tuple[dict[int, dict[str, Any]], list[tuple[int, int, int, dict[str, Any]]]]:
+    """Dispatch un-translated prose segments and table cells in one bounded worker queue."""
+    table_targets, cell_jobs = _prepare_table_jobs(table_pending, translator, target_lang)
+    unified_jobs: list[tuple[Any, ...]] = [
+        ("prose", index, enriched) for index, enriched in pending if targets[index] is None
+    ] + [
+        ("cell", index, row_idx, col_idx, payload)
+        for index, row_idx, col_idx, payload in cell_jobs
+    ]
+    if unified_jobs:
+        assert callable(translator)
+        active_translator: TranslationProvider = translator
+
+        def _call_unified(job: tuple[Any, ...]) -> str:
+            return str(invoke_tracked_callable(
+                active_translator, job[-1], glossary, project=project, phase="p6_translate",
+                config=config, default_provider="translator", default_model="translator",
+            ))
+
+        results = run_bounded(_call_unified, unified_jobs, config.get("provider_max_workers"))
+        for job, result in zip(unified_jobs, results):
+            if job[0] == "prose":
+                targets[job[1]] = result
+            else:
+                _, index, row_idx, col_idx, _ = job
+                table_targets[index]["rows"][row_idx][col_idx] = result
+
+    for index, _enriched, _rows in table_pending:
+        targets[index] = flatten_table_rows(table_targets[index]["rows"])
+    return table_targets, cell_jobs
+
+
+def _run_bounded_repair(
+    work_items: list[tuple[Any, dict[str, Any], str]],
+    *,
+    repair_fn: TranslationProvider | None,
+    max_repair_attempts: int,
+    glossary: dict[str, str],
+    project: Path,
+    config: dict[str, Any],
+    source_lang: str,
+    target_lang: str,
+    decisions: dict[str, str],
+    candidates_by_id: dict[str, list[dict[str, str]]] | None = None,
+    record_candidates: bool = True,
+) -> dict[Any, str]:
+    """Run bounded, monotonic deterministic repair attempts across prose or table-cell items."""
+    def _issues(enriched: dict[str, Any], target: str) -> list[dict[str, Any]]:
+        return _segment_issues(
+            enriched, target, glossary=glossary, decisions=decisions, config=config,
+            source_lang=source_lang, target_lang=target_lang,
+        )
+
+    best_targets: dict[Any, str] = {}
+    best_issues: dict[Any, list[dict[str, Any]]] = {}
+    best_ranks: dict[Any, tuple[int, int]] = {}
+    seen_candidates: dict[Any, set[str]] = {}
+    for key, enriched, initial in work_items:
+        current = str(initial or "")
+        if record_candidates:
+            _record_candidate(candidates_by_id, str(enriched.get("segment_id") or ""), "Worker Draft", current)
+        issues = _issues(enriched, current)
+        best_targets[key] = current
+        best_issues[key] = issues
+        best_ranks[key] = _repair_rank(issues)
+        seen_candidates[key] = {current}
+
+    if not callable(repair_fn) or max_repair_attempts <= 0:
+        return best_targets
+    active_repair_fn: TranslationProvider = repair_fn
+
+    for attempt in range(1, max_repair_attempts + 1):
+        repair_pending = [
+            (key, enriched, best_issues.get(key, []))
+            for key, enriched, _initial in work_items
+            if best_issues.get(key, [])
+        ]
+        if not repair_pending:
+            break
+
+        def _repair(
+            item: tuple[Any, dict[str, Any], list[dict[str, Any]]],
+            attempt: int = attempt,
+        ) -> str:
+            key, enriched, issues = item
+            payload = {
+                **enriched, "target_text": best_targets.get(key, ""),
+                "current_target": best_targets.get(key, ""),
+                "validation_issues": issues, "repair_attempt": attempt,
+            }
+            return invoke_tracked_callable(
+                active_repair_fn, payload, glossary, project=project, phase="p6_translate",
+                config=config, default_provider="repair_translator", default_model="translator",
+            )
+
+        repaired = run_bounded(_repair, repair_pending, config.get("provider_max_workers"))
+        improved = False
+        for (key, enriched, _previous_issues), tgt in zip(repair_pending, repaired):
+            candidate = str(tgt or "")
+            if record_candidates:
+                _record_candidate(candidates_by_id, str(enriched.get("segment_id") or ""), f"Repair #{attempt}", candidate)
+            if candidate in seen_candidates.setdefault(key, set()):
+                continue
+            seen_candidates[key].add(candidate)
+            candidate_issues = _issues(enriched, candidate)
+            candidate_rank = _repair_rank(candidate_issues)
+            if not best_issues.get(key) or candidate_rank < best_ranks.get(key, (10**9, 10**9)):
+                best_targets[key] = candidate
+                best_issues[key] = candidate_issues
+                best_ranks[key] = candidate_rank
+                improved = True
+        if not improved:
+            break
+
+    return best_targets
+
+
+def _repair_flagged_segments(
+    pending: list[tuple[int, dict[str, Any]]],
+    targets: list[str | None],
+    translator: TranslationProvider | None,
+    glossary: dict[str, str],
+    project: Path,
+    config: dict[str, Any],
+    source_lang: str,
+    target_lang: str,
+    decisions: dict[str, str],
+    candidates_by_id: dict[str, list[dict[str, str]]] | None = None,
+    *,
+    table_targets: dict[int, dict[str, Any]] | None = None,
+    cell_jobs: list[tuple[int, int, int, dict[str, Any]]] | None = None,
+) -> None:
+    """Run bounded, monotonic deterministic repair attempts on flagged segments and table cells."""
+    configured_repairs = config.get("max_repair_attempts")
+    if configured_repairs is None:
+        configured_repairs = 0 if bool(config.get("mock_mode")) else 2
+    max_repair_attempts = max(0, int(configured_repairs))
+    repair_fn = config.get("repair_translator") or config.get("translation_repair_caller") or translator
+
+    if pending:
+        prose_items = [(index, enriched, str(targets[index] or "")) for index, enriched in pending]
+        repaired_prose = _run_bounded_repair(
+            prose_items,
+            repair_fn=repair_fn,
+            max_repair_attempts=max_repair_attempts,
+            glossary=glossary,
+            project=project,
+            config=config,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            decisions=decisions,
+            candidates_by_id=candidates_by_id,
+            record_candidates=True,
+        )
+        for index, best in repaired_prose.items():
+            targets[index] = best
+
+    if table_targets and cell_jobs:
+        cell_items = [
+            ((index, row_idx, col_idx), payload, table_targets[index]["rows"][row_idx][col_idx])
+            for index, row_idx, col_idx, payload in cell_jobs
+        ]
+        repaired_cells = _run_bounded_repair(
+            cell_items,
+            repair_fn=repair_fn,
+            max_repair_attempts=max_repair_attempts,
+            glossary=glossary,
+            project=project,
+            config=config,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            decisions=decisions,
+            candidates_by_id=None,
+            record_candidates=False,
+        )
+        touched_tables: set[int] = set()
+        for (index, row_idx, col_idx), best in repaired_cells.items():
+            if table_targets[index]["rows"][row_idx][col_idx] != best:
+                table_targets[index]["rows"][row_idx][col_idx] = best
+                touched_tables.add(index)
+        for index in touched_tables:
+            targets[index] = flatten_table_rows(table_targets[index]["rows"])
+
+
 def _translate_unified_and_repair(
     pending: list[tuple[int, dict[str, Any]]],
     table_pending: list[tuple[int, dict[str, Any], list[list[str]]]],
@@ -323,115 +516,29 @@ def _translate_unified_and_repair(
     decisions: dict[str, str],
     candidates_by_id: dict[str, list[dict[str, str]]] | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """Translate prose segments and table cells in one unified bounded worker queue."""
-    table_targets, cell_jobs = _prepare_table_jobs(table_pending, translator, target_lang)
-    unified_jobs: list[tuple[Any, ...]] = [
-        ("prose", index, enriched) for index, enriched in pending if targets[index] is None
-    ] + [
-        ("cell", index, row_idx, col_idx, payload)
-        for index, row_idx, col_idx, payload in cell_jobs
-    ]
-
-    if unified_jobs:
-        def _call_unified(job: tuple[Any, ...]) -> str:
-            payload = job[-1]
-            return str(invoke_tracked_callable(
-                translator, payload, glossary, project=project, phase="p6_translate",
-                config=config, default_provider="translator", default_model="translator",
-            ))
-
-        results = run_bounded(_call_unified, unified_jobs, config.get("provider_max_workers"))
-        for job, result in zip(unified_jobs, results):
-            if job[0] == "prose":
-                targets[job[1]] = result
-            else:
-                _, index, row_idx, col_idx, _ = job
-                table_targets[index]["rows"][row_idx][col_idx] = result
-
-    for index, _enriched, _rows in table_pending:
-        target_rows = table_targets[index]["rows"]
-        targets[index] = " ".join(
-            str(cell).strip() for row in target_rows for cell in row if str(cell).strip()
-        )
-
-    if not pending:
-        return table_targets
-
-    configured_repairs = config.get("max_repair_attempts")
-    if configured_repairs is None:
-        configured_repairs = 0 if bool(config.get("mock_mode")) else 2
-    max_repair_attempts = max(0, int(configured_repairs))
-    repair_fn = config.get("repair_translator") or config.get("translation_repair_caller") or translator
-
-    def _issues(enriched: dict[str, Any], target: str) -> list[dict[str, Any]]:
-        return _segment_issues(
-            enriched, target, glossary=glossary, decisions=decisions, config=config,
-            source_lang=source_lang, target_lang=target_lang,
-        )
-
-    best_targets: dict[int, str] = {}
-    best_issues: dict[int, list[dict[str, Any]]] = {}
-    best_ranks: dict[int, tuple[int, int]] = {}
-    seen_candidates: dict[int, set[str]] = {}
-    for index, enriched in pending:
-        current = str(targets[index] or "")
+    """Translate prose segments and table cells in one unified queue, then repair flagged items."""
+    table_targets, cell_jobs = _dispatch_unified_queue(
+        pending, table_pending, targets, translator, glossary, project, config, target_lang,
+    )
+    for index, enriched, _rows in table_pending:
         _record_candidate(
-            candidates_by_id, str(enriched.get("segment_id") or ""), "Worker Draft", current,
+            candidates_by_id,
+            str(enriched.get("segment_id") or ""),
+            "Table Draft",
+            str(targets[index] or ""),
         )
-        issues = _issues(enriched, current)
-        best_targets[index] = current
-        best_issues[index] = issues
-        best_ranks[index] = _repair_rank(issues)
-        seen_candidates[index] = {current}
-
-    for attempt in range(1, max_repair_attempts + 1):
-        repair_pending = [
-            (index, enriched, best_issues.get(index, []))
-            for index, enriched in pending if best_issues.get(index, [])
-        ]
-        if not repair_pending:
-            break
-
-        def _repair(
-            item: tuple[int, dict[str, Any], list[dict[str, Any]]],
-            attempt: int = attempt,
-        ) -> str:
-            index, enriched, issues = item
-            payload = {
-                **enriched, "target_text": best_targets.get(index, ""),
-                "current_target": best_targets.get(index, ""),
-                "validation_issues": issues, "repair_attempt": attempt,
-            }
-            return invoke_tracked_callable(
-                repair_fn, payload, glossary, project=project, phase="p6_translate",
-                config=config, default_provider="repair_translator", default_model="translator",
-            )
-
-        repaired = run_bounded(_repair, repair_pending, config.get("provider_max_workers"))
-        improved = False
-        for (index, enriched, _previous_issues), tgt in zip(repair_pending, repaired):
-            candidate = str(tgt or "")
-            _record_candidate(
-                candidates_by_id,
-                str(enriched.get("segment_id") or ""),
-                f"Repair #{attempt}",
-                candidate,
-            )
-            if candidate in seen_candidates.setdefault(index, set()):
-                continue
-            seen_candidates[index].add(candidate)
-            candidate_issues = _issues(enriched, candidate)
-            candidate_rank = _repair_rank(candidate_issues)
-            if not best_issues.get(index) or candidate_rank < best_ranks.get(index, (10**9, 10**9)):
-                best_targets[index] = candidate
-                best_issues[index] = candidate_issues
-                best_ranks[index] = candidate_rank
-                targets[index] = candidate
-                improved = True
-        if not improved:
-            break
-    for index, target in best_targets.items():
-        targets[index] = target
+    _repair_flagged_segments(
+        pending, targets, translator, glossary, project, config,
+        source_lang, target_lang, decisions, candidates_by_id=candidates_by_id,
+        table_targets=table_targets, cell_jobs=cell_jobs,
+    )
+    for index, enriched, _rows in table_pending:
+        _record_candidate(
+            candidates_by_id,
+            str(enriched.get("segment_id") or ""),
+            "Table Repair",
+            str(targets[index] or ""),
+        )
     return table_targets
 
 
@@ -520,6 +627,7 @@ def _escalate_ambiguous(
     changed = False
     fallback_decisions: dict[str, str] = {}
     if fallback_mode:
+        previous_texts: dict[int, str] = {}
         for (index, enriched, current, det_issues, _sem), raw_candidate in zip(jobs, results):
             candidate = str(raw_candidate or "").strip()
             if not candidate:
@@ -531,15 +639,22 @@ def _escalate_ambiguous(
             if _repair_rank(candidate_det) > _repair_rank(det_issues):
                 continue
             if candidate != current:
+                previous_texts[index] = current
                 translated[index]["target_text"] = candidate
                 changed = True
             fallback_decisions[str(translated[index].get("segment_id") or "")] = candidate
         final = _semantic(translated, decisions) if (changed or fallback_decisions) else initial
-        final_failed_ids = {
-            str(issue.get("id") or "")
-            for issue in final.get("issues", [])
-            if issue.get("id")
-        }
+        final_failed_ids: set[str] = set()
+        for issue in final.get("issues", []):
+            if issue.get("id"):
+                final_failed_ids.add(str(issue["id"]))
+            raw_ids = issue.get("ids")
+            if isinstance(raw_ids, list):
+                final_failed_ids.update(str(item) for item in raw_ids if item)
+        for index, old_text in previous_texts.items():
+            sid = str(translated[index].get("segment_id") or "")
+            if sid in final_failed_ids:
+                translated[index]["target_text"] = old_text
         verified_fallback = {
             sid: text for sid, text in fallback_decisions.items()
             if sid not in final_failed_ids
@@ -619,6 +734,47 @@ def _unresolved_flags(
     return flags
 
 
+def _run_escalation_rounds(
+    translated: list[dict[str, Any]],
+    pending: list[tuple[int, dict[str, Any]]],
+    glossary: dict[str, str],
+    base_decisions: dict[str, str],
+    project: Path,
+    config: dict[str, Any],
+    source_lang: str,
+    target_lang: str,
+    candidates_by_id: dict[str, list[dict[str, str]]],
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, list[str]], dict[str, str]]:
+    """Run semantic QA + optional strong-model escalation rounds."""
+    pending_ids = {str(enriched.get("segment_id") or "") for _index, enriched in pending}
+    enriched_by_id = {str(enriched.get("segment_id") or ""): enriched for _index, enriched in pending}
+    escalation_fn = config.get("escalation_translator") or config.get("strong_translator")
+    fallback_mode = str(config.get("human_review_fallback") or "human").strip().lower() == "strong"
+    max_rounds = 3 if fallback_mode else 1
+
+    semantic_qa: dict[str, Any] | None = None
+    flags: dict[str, list[str]] = {}
+    previous_flags: set[str] = set()
+    all_fallback_decisions: dict[str, str] = {}
+
+    for attempt in range(max_rounds):
+        translated, semantic_qa, fallback_round = _escalate_ambiguous(
+            translated, pending_ids, enriched_by_id, glossary, base_decisions, project, config,
+            source_lang, target_lang, escalation_fn, fallback_mode=fallback_mode,
+            extra_flag_ids=previous_flags, candidates_by_id=candidates_by_id,
+        )
+        if fallback_round:
+            all_fallback_decisions.update(fallback_round)
+        flags = _unresolved_flags(
+            translated, pending_ids, enriched_by_id, semantic_qa, glossary, base_decisions,
+            config, source_lang, target_lang,
+        )
+        if not flags or not fallback_mode or not fallback_round or attempt + 1 >= max_rounds:
+            break
+        previous_flags = set(flags)
+    return translated, semantic_qa, flags, all_fallback_decisions
+
+
 def _write_human_review(
     project: Path, translated: list[dict[str, Any]], flags: dict[str, list[str]],
 ) -> Path | None:
@@ -671,8 +827,10 @@ def _write_human_review_candidates(
 def _assemble_translated(
     items: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
     targets: list[str | None], table_targets: dict[int, dict[str, Any]],
+    decisions: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     translated: list[dict[str, Any]] = []
+    decision_map = decisions or {}
     for index, ((seg, seg_meta, _enriched), tgt) in enumerate(zip(items, targets)):
         entry = {
             **seg,
@@ -682,7 +840,7 @@ def _assemble_translated(
             "named_entities": seg_meta.get("named_entities", []),
             "glossary_hits": seg_meta.get("glossary_hits", {}),
         }
-        if index in table_targets:
+        if index in table_targets and str(seg.get("segment_id") or "") not in decision_map:
             entry["target_table"] = table_targets[index]
         translated.append(entry)
     return translated
@@ -750,34 +908,17 @@ def translate(project: Path, out_dir: Path, config: dict[str, Any]) -> dict[str,
         pending, table_pending, targets, translator, glossary, project, config,
         source_lang, target_lang, decisions, candidates_by_id=candidates_by_id,
     )
-    translated = _assemble_translated(items, targets, table_targets)
-    pending_ids = {str(enriched.get("segment_id") or "") for _index, enriched in pending}
-    enriched_by_id = {str(enriched.get("segment_id") or ""): enriched for _index, enriched in pending}
-    escalation_fn = config.get("escalation_translator") or config.get("strong_translator")
-    fallback_mode = str(config.get("human_review_fallback") or "human").strip().lower() == "strong"
-    max_rounds = 3 if fallback_mode else 1
-    semantic_qa: dict[str, Any] | None = None
-    flags: dict[str, list[str]] = {}
-    previous_flags: set[str] = set()
-    base_decisions = decisions
-    all_fallback_decisions: dict[str, str] = {}
-    for attempt in range(max_rounds):
-        translated, semantic_qa, fallback_round = _escalate_ambiguous(
-            translated, pending_ids, enriched_by_id, glossary, base_decisions, project, config,
-            source_lang, target_lang, escalation_fn, fallback_mode=fallback_mode,
-            extra_flag_ids=previous_flags, candidates_by_id=candidates_by_id,
-        )
-        if fallback_round:
-            all_fallback_decisions.update(fallback_round)
-        flags = _unresolved_flags(
-            translated, pending_ids, enriched_by_id, semantic_qa, glossary, base_decisions,
-            config, source_lang, target_lang,
-        )
-        if not flags or not fallback_mode or not fallback_round or attempt + 1 >= max_rounds:
-            break
-        previous_flags = set(flags)
+    translated = _assemble_translated(items, targets, table_targets, decisions=decisions)
+    all_translatable_pending = [
+        *pending,
+        *((index, enriched) for index, enriched, _rows in table_pending),
+    ]
+    translated, semantic_qa, flags, all_fallback_decisions = _run_escalation_rounds(
+        translated, all_translatable_pending, glossary, decisions, project, config,
+        source_lang, target_lang, candidates_by_id,
+    )
     if all_fallback_decisions and not flags:
-        decisions = {**base_decisions, **all_fallback_decisions}
+        decisions = {**decisions, **all_fallback_decisions}
     staged_decisions_path: Path | None = None
     if all_fallback_decisions and not flags:
         staged_decisions_path = out_dir / "decisions_fallback.json"

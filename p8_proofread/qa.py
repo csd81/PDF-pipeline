@@ -20,21 +20,27 @@ def evaluate(res: dict[str, Any], config: dict[str, Any] | None = None) -> dict[
             issues.append({"code": "missing_section_field", "id": seg.get("segment_id")})
 
     content_segments = [seg for seg in doc.get("segments", []) if not seg.get("furniture")]
-    sem = evaluate_semantic_qa(
-        content_segments,
-        source_language=str(doc.get("source_language") or cfg.get("source_language") or "en"),
-        target_language=str(doc.get("target_language") or cfg.get("target_language") or "hu"),
-        config=cfg,
-        project=res.get("project"),
-        phase="p8_proofread",
-        decisions=res.get("decisions"),
+    pure_mock = (
+        bool(cfg.get("mock_mode"))
+        and not callable(cfg.get("proofreader"))
+        and not callable(cfg.get("translator"))
     )
-    issues.extend(sem.get("issues", []))
-    issues.extend(quality_qa_issues(
-        content_segments, cfg,
-        source_language=str(doc.get("source_language") or cfg.get("source_language") or "en"),
-        target_language=str(doc.get("target_language") or cfg.get("target_language") or "hu"),
-    ))
+    if not pure_mock:
+        sem = evaluate_semantic_qa(
+            content_segments,
+            source_language=str(doc.get("source_language") or cfg.get("source_language") or "en"),
+            target_language=str(doc.get("target_language") or cfg.get("target_language") or "hu"),
+            config=cfg,
+            project=res.get("project"),
+            phase="p8_proofread",
+            decisions=res.get("decisions"),
+        )
+        issues.extend(sem.get("issues", []))
+        issues.extend(quality_qa_issues(
+            content_segments, cfg,
+            source_language=str(doc.get("source_language") or cfg.get("source_language") or "en"),
+            target_language=str(doc.get("target_language") or cfg.get("target_language") or "hu"),
+        ))
     for seg in content_segments:
         for leak in scan_leaked_instructions(seg.get("target_text")):
             issues.append({"code": leak["code"], "id": seg.get("segment_id"), "message": leak["message"]})

@@ -246,7 +246,12 @@ async function loadQueue(keepSelection = true) {
   const res = await fetch("/api/queue");
   const data = await res.json();
   state.queue = data.items || [];
-  document.getElementById("tsvLabel").textContent = data.tsv_path.split("/").slice(-2).join("/");
+  const loaded = Boolean(data.workspace_loaded && data.tsv_path);
+  document.getElementById("tsvLabel").textContent = loaded
+    ? data.tsv_path.split("/").slice(-2).join("/")
+    : "No file loaded";
+  document.getElementById("exportBtn").disabled = !loaded;
+  document.getElementById("finalizeBtn").disabled = !loaded;
   updateProgress(data.total, data.resolved);
 
   const sel = document.getElementById("issueFilter");
@@ -661,11 +666,15 @@ window.redraftCurrent = async () => {
     });
     const data = await res.json();
     if (!res.ok) { showToast("Redraft: " + (data.error || "failed")); return; }
+    const priorEditor = document.getElementById("editor");
+    const customDraft = priorEditor ? priorEditor.value : "";
+    const baseline = item.proposed_target_text || item.target_text || "";
+    const keepCustom = customDraft.trim() !== "" && customDraft !== baseline;
     state.currentItem = data.item;
     state.compareIdx = (data.item.candidates || []).length - 1;
     renderWorkspace();
     const editor = document.getElementById("editor");
-    if (editor) editor.value = data.text;
+    if (editor) editor.value = keepCustom ? customDraft : data.text;
     updateDiff();
     runLiveValidate();
     showToast(`Redrafted using ${data.few_shot_used} learned example(s)`);

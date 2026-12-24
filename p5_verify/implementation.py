@@ -18,7 +18,7 @@ from p0_core.phase_helpers import committed_artifact_path
 from p0_core.protocols import VisionProvider
 from p0_core.pre_translation import extract_protected_tokens
 from p0_core.schema import EQUATION_KINDS, kind_group
-from p0_core.text_utils import coverage_key, math_coverage_key
+from p0_core.text_utils import coverage_key, math_coverage_key, safe_filename_stem
 from p0_core.usage_tracker import invoke_tracked_mapping, run_bounded
 
 
@@ -276,24 +276,43 @@ def _decode_tex(rec_tex_text: str) -> str:
     return decoded
 
 
+def _vector_embedded_ids(rec_tex_text: str, objects: list[dict[str, Any]]) -> set[str]:
+    embedded: set[str] = set()
+    for obj in objects:
+        oid = str(obj.get("id") or "")
+        if not oid:
+            continue
+        safe_id = safe_filename_stem(oid)
+        if f"{safe_id}_vector.pdf" in rec_tex_text:
+            embedded.add(oid)
+    return embedded
+
+
 def _math_verification(
     rec_tex_text: str, objects: list[dict[str, Any]],
 ) -> tuple[set[str], list[str]]:
+    vector_ids = _vector_embedded_ids(rec_tex_text, objects)
     rec_tex_key = math_coverage_key(_decode_tex(rec_tex_text))
     missing_math = [
-        token["token"] for o in objects for token in extract_protected_tokens(o.get("text") or "")
+        token["token"]
+        for o in objects
+        if str(o.get("id") or "") not in vector_ids
+        for token in extract_protected_tokens(o.get("text") or "")
         if token["kind"].startswith("math") and token["token"] not in rec_tex_text
     ]
     math_symbols = frozenset("∂Σ∑∏∫√∞≈≠≤≥±∓→←↔")
     equation_ids: set[str] = set()
     for obj in objects:
+        oid = str(obj.get("id") or "")
         kind = str(obj.get("kind") or "").casefold()
         text = str(obj.get("text") or "")
         if kind in EQUATION_KINDS or (len(text.strip()) <= 120 and any(ch in math_symbols for ch in text)):
-            equation_ids.add(str(obj.get("id")))
+            equation_ids.add(oid)
+            if oid in vector_ids:
+                continue
             key = math_coverage_key(text)
             if key and key not in rec_tex_key:
-                missing_math.append(text or str(obj.get("id") or ""))
+                missing_math.append(text or oid)
     return equation_ids, missing_math
 
 

@@ -18,6 +18,7 @@ from p0_core.quality.terminology import (
     MorphologicalAnalyzer,
     MorphologicalToken,
     TerminologyKnowledgeBase,
+    _find_english_term_span,
     _find_exact_phrase_span,
     _find_lemma_sequence_span,
     _is_keep_english_inflection,
@@ -214,7 +215,7 @@ class ChapterConsistencyAnalyzer:
             source_text, target_text = segments[segment_id]
             target_tokens = self._analyzer.analyze(target_text)
             for source_term in tracked_terms:
-                src_span = _find_exact_phrase_span(source_text, source_term)
+                src_span = _find_english_term_span(source_text, source_term)
                 if src_span is None:
                     continue
                 matched = self._match_realization(

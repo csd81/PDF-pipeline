@@ -26,7 +26,7 @@ REQUIRED_PHASE_OUTPUTS: dict[str, tuple[str, ...]] = {
     "p6_translate": ("translation", "context", "page_gate"),
     "p7_figures": ("figures", "page_gate"),
     "p8_proofread": ("proofread_final", "final_tsv", "page_gate"),
-    "p9_export": ("target_document", "source_md", "target_md", "page_gate"),
+    "p9_export": ("target_document", "target_docx", "source_md", "target_md", "page_gate"),
 }
 
 

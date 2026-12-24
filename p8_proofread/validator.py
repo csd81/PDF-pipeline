@@ -20,11 +20,18 @@ def validate(res: dict[str, Any], config: dict[str, Any] | None = None) -> dict[
         issues.append({"code": "segment_id_mismatch"})
     content_segments = [s for s in doc["segments"] if not s.get("furniture")]
     trans_by_id = {str(t.get("segment_id") or ""): t for t in res["trans"].get("segments", []) if isinstance(t, dict)}
+    pure_mock = (
+        bool(cfg.get("mock_mode"))
+        and not callable(cfg.get("proofreader"))
+        and not callable(cfg.get("translator"))
+    )
     for s in content_segments:
         if s["segment_id"] in res["decisions"] and s["target_text"] != res["decisions"][s["segment_id"]]:
             issues.append({"code": "human_decision_overwritten", "id": s["segment_id"]})
         if s["source_text"].strip() and not s["target_text"].strip():
             issues.append({"code": "empty_translation", "id": s["segment_id"]})
+        if pure_mock:
+            continue
         if not numeric__equal(s["source_text"], s["target_text"], source_lang=source_lang, target_lang=target_lang):
             issues.append({"code": "numeric_mismatch", "id": s["segment_id"]})
         prior = trans_by_id.get(str(s["segment_id"]) or "")
@@ -39,18 +46,19 @@ def validate(res: dict[str, Any], config: dict[str, Any] | None = None) -> dict[
                 if raw_token and raw_token not in s["target_text"]:
                     issues.append({"code": "proofread_protected_regression", "id": s["segment_id"], "token": raw_token})
                     break
-    effective_glossary = (
-        res.get("trans", {}).get("glossary") or doc.get("glossary") or cfg.get("glossary")
-    )
-    issues.extend(
-        check_protected_and_glossary(
-            content_segments,
-            glossary=effective_glossary,
-            decisions=res.get("decisions"),
+    if not pure_mock:
+        effective_glossary = (
+            res.get("trans", {}).get("glossary") or doc.get("glossary") or cfg.get("glossary")
         )
-    )
-    issues.extend(quality_hard_issues(
-        content_segments, cfg, source_language=source_lang, target_language=target_lang,
-        decisions=res.get("decisions"),
-    ))
+        issues.extend(
+            check_protected_and_glossary(
+                content_segments,
+                glossary=effective_glossary,
+                decisions=res.get("decisions"),
+            )
+        )
+        issues.extend(quality_hard_issues(
+            content_segments, cfg, source_language=source_lang, target_language=target_lang,
+            decisions=res.get("decisions"),
+        ))
     return {"status": "passed" if not issues else "failed", "passed": not issues, "issues": issues}

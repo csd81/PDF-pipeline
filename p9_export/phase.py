@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 from p0_core.page_gate import PageReport, apply_page_gate
 from p0_core.phase_contract import PhaseRequest, PhaseResult
 from p0_core.phase_helpers import (
@@ -9,6 +10,7 @@ from p0_core.phase_helpers import (
     staging_phase_dir,
     upstream_failed_result,
 )
+
 from . import contracts, implementation, markdown_export, qa, validator
 
 
@@ -33,6 +35,8 @@ class ExportPhase:
         detail: dict = {}
         if res.get("passed"):
             outputs["target_document"] = build_res["path"]
+            if build_res.get("docx_path") is not None and build_res["docx_path"].is_file():
+                outputs["target_docx"] = build_res["docx_path"]
             if build_res.get("tex_path") is not None and build_res["tex_path"].is_file():
                 outputs["target_tex"] = build_res["tex_path"]
             if build_res.get("pdf_status") == "published" and build_res.get("pdf_path") is not None and build_res["pdf_path"].is_file():

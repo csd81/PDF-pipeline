@@ -38,10 +38,13 @@ def _crop_visual_asset(source_pdf: Path, page_number: int, bbox: list[float], ou
             index = int(page_number) - 1
             if index < 0 or index >= doc.page_count:
                 return False
-            clip = pymupdf.Rect(*bbox) & doc[index].rect
+            src_page = doc[index]
+            dx, dy = float(src_page.rect.x0), float(src_page.rect.y0)
+            bx0, by0, bx1, by1 = (float(v) for v in bbox[:4])
+            clip = pymupdf.Rect(bx0 + dx, by0 + dy, bx1 + dx, by1 + dy) & src_page.rect
             if clip.is_empty or clip.width < 1 or clip.height < 1:
                 return False
-            write_bytes_atomic(out_path, doc[index].get_pixmap(clip=clip, dpi=144).tobytes("png"))
+            write_bytes_atomic(out_path, src_page.get_pixmap(clip=clip, dpi=144).tobytes("png"))
             return out_path.is_file()
     except Exception:  # noqa: BLE001 - renderer boundary
         return False

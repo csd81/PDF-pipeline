@@ -8,20 +8,31 @@ import os
 import shutil
 import time
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 
 from p0_core.artifact_contract import REQUIRED_PHASE_OUTPUTS, validate_artifact_manifest
 from p0_core.gates import GateManifest
-from p0_core.io_utils import read_json, sha256_file, write_bytes_atomic, write_json, write_text_atomic
+from p0_core.io_utils import (
+    read_json,
+    sha256_file,
+    write_bytes_atomic,
+    write_json,
+    write_text_atomic,
+)
 from p0_core.phase_contract import CONTRACT_PHASES
 from p0_core.phase_helpers import committed_artifact_path
 from p0_core.review_tsv import REVIEW_TSV_COLUMNS
 from p0_core.tex_utils import UNSAFE_TEX_RE
 from p0_core.text_utils import (
-    FORBIDDEN_MARKDOWN_MARKERS, HEADING_RE, TOC_LINK_RE, slugify,
+    FORBIDDEN_MARKDOWN_MARKERS,
+    HEADING_RE,
+    TOC_LINK_RE,
+    slugify,
 )
 from p0_core.usage_tracker import aggregate_api_usage
+
 
 def _phase_timings(project: Path, run_id: str | None) -> dict[str, float]:
     log_path = project / "project" / "logs" / "run.jsonl"
@@ -145,6 +156,13 @@ def _check_deliverable(name: str, path: Path) -> list[dict[str, Any]]:
             issues.append({"code": "pdf_missing_eof", "name": name})
         if b"/Encrypt" in data:
             issues.append({"code": "pdf_encrypted_or_protected", "name": name})
+    elif name.endswith(".docx"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+                if "word/document.xml" not in zf.namelist():
+                    issues.append({"code": "invalid_docx_structure", "name": name})
+        except zipfile.BadZipFile:
+            issues.append({"code": "invalid_docx_zip", "name": name})
     return issues
 
 
@@ -174,7 +192,7 @@ def _validate_summary(summary: dict[str, Any], results_dir: Path, summary_md: Pa
         issues.append({"code": "published_pdf_missing_from_deliverables"})
     if summary.get("pdf_status") != "published" and "target.pdf" in deliverables:
         issues.append({"code": "unpublished_pdf_in_deliverables"})
-    required = ["source.md", "target.md", "final_approved.tsv"]
+    required = ["source.md", "target.md", "target.docx", "final_approved.tsv"]
     if tex_generated:
         required.append("target.tex")
     for name in required:
@@ -221,6 +239,7 @@ def publish_project(project: Path, config: dict[str, Any], run_id: str | None = 
     deliverables_src: dict[str, Path] = {
         "source.md": p9_dir / "source.md",
         "target.md": p9_dir / "target.md",
+        "target.docx": p9_dir / "target.docx",
         "final_approved.tsv": p8_dir / "final_approved.tsv",
     }
     images_dir = p9_dir / "images"

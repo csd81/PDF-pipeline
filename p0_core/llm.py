@@ -90,7 +90,7 @@ def _json_object(text: str) -> dict[str, Any]:
                 cleaned = cleaned[4:].strip()
     data = json.loads(cleaned)
     if not isinstance(data, dict):
-        raise RuntimeError("llm_json_response_invalid")
+        raise TypeError("llm_json_response_invalid")
     return data
 
 
@@ -150,7 +150,7 @@ def llm_vision_callable(config: Mapping[str, Any], project: Path | None = None) 
         parsed = _json_object(response["text"])
         regions = parsed.get("regions")
         if not isinstance(regions, list):
-            raise RuntimeError("vision_response_invalid")
+            raise TypeError("vision_response_invalid")
         return {"regions": regions, "usage": response["usage"]}
 
     return vision
@@ -218,7 +218,7 @@ def llm_glossary_callable(config: Mapping[str, Any], project: Path | None = None
         parsed = _json_object(response["text"])
         glossary = parsed.get("glossary")
         if not isinstance(glossary, dict):
-            raise RuntimeError("glossary_response_invalid")
+            raise TypeError("glossary_response_invalid")
         return {"glossary": glossary, "usage": response["usage"]}
 
     return mine
@@ -362,7 +362,7 @@ def build_provider_config(args: argparse.Namespace) -> dict[str, Any]:
 
     service_tier_arg = getattr(args, "service_tier", None)
     effort_arg = getattr(args, "effort", None)
-    if model:
+    if model or strong_model:
         config["llm_provider"] = provider
         if main_base_url:
             config["llm_base_url"] = main_base_url
@@ -400,10 +400,14 @@ def build_provider_callables(config: Mapping[str, Any], project: Path | None = N
     if not resolve_settings(config)["model"]:
         return {}
     provider = str(config.get("llm_provider") or "").strip().lower()
+    api_surface = str(config.get("llm_api") or "").strip().lower()
     text_config: Mapping[str, Any] = config
-    if provider in {"openrouter", "openai"} and str(config.get("llm_effort") or "").strip().lower() not in {"", "none"}:
-        # Text tasks do not need chain-of-thought; keep configured effort
-        # (e.g. low) for vision/layout calls only.
+    if (
+        (provider == "openrouter" or (provider == "openai" and api_surface == "chat"))
+        and str(config.get("llm_effort") or "").strip().lower() not in {"", "none"}
+    ):
+        # Text tasks do not need chain-of-thought on chat endpoints; keep configured effort
+        # (e.g. low) for vision/layout calls and OpenAI Responses reasoning models.
         text_config = {**dict(config), "llm_effort": "none"}
     strong_model = str(config.get("llm_strong_model") or "").strip()
     strong_config: dict[str, Any] | None = None

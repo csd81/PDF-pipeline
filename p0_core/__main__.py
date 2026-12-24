@@ -6,4 +6,4 @@ import sys
 from p0_core.cli import main
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(prog="python -m p0_core"))

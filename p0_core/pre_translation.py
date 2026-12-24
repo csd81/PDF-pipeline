@@ -5,10 +5,12 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from p0_core.text_utils import fold_accents
+
 # Protected token patterns (order matters: display math before inline math)
 _PROTECTED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("math_display", re.compile(r"\$\$[^$]+\$\$|\\\[.+?\\\]", re.DOTALL)),
-    ("math_inline", re.compile(r"(?<!\$)\$(?!\$)[^$\n]+\$(?!\$)|\\\(.+?\\\)")),
+    ("math_display", re.compile(r"\$\$(?:\\.|[^\\$]|(?<!\$)\$(?!\$))+?\$\$|\\\[.+?\\\]", re.DOTALL)),
+    ("math_inline", re.compile(r"(?<!\\)(?<!\$)\$(?!\$)(?:\\.|[^$\\])+?(?<!\\)\$|\\\(.+?\\\)")),
     ("url", re.compile(r"https?://[^\s\)\]>\"']+")),
     ("reference", re.compile(r"\\(?:cite[a-zA-Z]*|ref|eqref|pageref|autoref|label)\*?(?:\[[^\]]*\])?\{[^{}]*\}")),
     ("footnote_anchor", re.compile(r"\[\^[^\]\n]+\]")),
@@ -65,11 +67,16 @@ def extract_protected_tokens(text: str) -> list[dict[str, str]]:
     """Extract math, URLs, inline code, and citations that must survive translation verbatim."""
     found: list[dict[str, str]] = []
     seen: set[str] = set()
+    occupied: list[tuple[int, int]] = []
     for kind, pattern in _PROTECTED_PATTERNS:
         for match in pattern.finditer(text):
+            start, end = match.span()
+            if any(start < seen_end and end > seen_start for seen_start, seen_end in occupied):
+                continue
             token = match.group(0).strip()
             if token and token not in seen:
                 seen.add(token)
+                occupied.append((start, end))
                 found.append({"kind": kind, "token": token})
     return found
 
@@ -203,7 +210,13 @@ def _target_phrase_present(expected: str, target_text: str) -> bool:
     span = len(expected_words)
     for start in range(0, len(target_words) - span + 1):
         window = target_words[start:start + span]
-        if all(w == e or w.startswith(e) for w, e in zip(window, expected_words)):
+        if all(
+            w == e
+            or w.startswith(e)
+            or fold_accents(w) == fold_accents(e)
+            or fold_accents(w).startswith(fold_accents(e))
+            for w, e in zip(window, expected_words)
+        ):
             return True
     return False
 

@@ -10,6 +10,7 @@ from typing import Any
 
 from p0_core.io_utils import sha256_file, write_json
 from p0_core.phase_helpers import commit_phase_result, staging_phase_dir
+from p0_core.schema import flatten_table_rows
 
 SUPPORTED_EXTENSIONS = frozenset({".pdf", ".md", ".txt", ".docx"})
 DIGITAL_EXTENSIONS = frozenset({".md", ".txt", ".docx"})
@@ -20,6 +21,17 @@ _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\
 
 _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _MAX_DOCX_XML_BYTES = 25 * 1024 * 1024
+
+
+def _local_tag(tag: Any) -> str:
+    return str(tag or "").rsplit("}", 1)[-1]
+
+
+def _local_attr(element: ET.Element, name: str) -> str:
+    for key, value in element.attrib.items():
+        if _local_tag(key) == name:
+            return str(value or "")
+    return ""
 
 
 def _make_object(
@@ -135,7 +147,7 @@ def _parse_markdown(text: str) -> list[dict[str, Any]]:
             while i < n and lines[i].strip() and "|" in lines[i]:
                 rows.append(split_row(lines[i]))
                 i += 1
-            flat = " ".join(c for r in rows for c in r if c)
+            flat = flatten_table_rows(rows)
             add("table", flat, extra={"table": {"rows": rows}})
             continue
 
@@ -174,21 +186,24 @@ def _parse_txt(text: str) -> list[dict[str, Any]]:
 def _docx_paragraph_text(p_elem: ET.Element) -> str:
     parts: list[str] = []
     for node in p_elem.iter():
-        if node.tag == f"{_W_NS}t" and node.text:
+        local = _local_tag(node.tag)
+        if local == "t" and node.text:
             parts.append(node.text)
-        elif node.tag == f"{_W_NS}tab":
+        elif local == "tab":
             parts.append(" ")
-        elif node.tag == f"{_W_NS}br":
+        elif local == "br":
             parts.append("\n")
     return " ".join("".join(parts).split())
 
 
 def _docx_paragraph_kind(p_elem: ET.Element) -> str:
-    ppr = p_elem.find(f"{_W_NS}pPr")
-    if ppr is not None:
-        pstyle = ppr.find(f"{_W_NS}pStyle")
-        if pstyle is not None:
-            val = str(pstyle.attrib.get(f"{_W_NS}val") or "").casefold()
+    for child in p_elem:
+        if _local_tag(child.tag) != "pPr":
+            continue
+        for prop in child:
+            if _local_tag(prop.tag) != "pStyle":
+                continue
+            val = _local_attr(prop, "val").casefold()
             if "title" in val:
                 return "title"
             if "heading" in val:
@@ -209,14 +224,15 @@ def _parse_docx(path: Path) -> list[dict[str, Any]]:
         raise ValueError(f"DOCX XML DTD/entities are not allowed: {path.name}")
 
     root = ET.fromstring(xml_bytes)
-    body = root.find(f"{_W_NS}body")
+    body = next((child for child in root if _local_tag(child.tag) == "body"), None)
     if body is None:
         return []
 
     objects: list[dict[str, Any]] = []
     section = ""
     for child in body:
-        if child.tag == f"{_W_NS}p":
+        local = _local_tag(child.tag)
+        if local == "p":
             text = _docx_paragraph_text(child)
             if not text:
                 continue
@@ -226,20 +242,25 @@ def _parse_docx(path: Path) -> list[dict[str, Any]]:
             objects.append(
                 _make_object(len(objects) + 1, kind=kind, text=text, section=section)
             )
-        elif child.tag == f"{_W_NS}tbl":
+        elif local == "tbl":
             rows: list[list[str]] = []
-            for tr in child.findall(f"{_W_NS}tr"):
+            for tr in child:
+                if _local_tag(tr.tag) != "tr":
+                    continue
                 row_cells: list[str] = []
-                for tc in tr.findall(f"{_W_NS}tc"):
+                for tc in tr:
+                    if _local_tag(tc.tag) != "tc":
+                        continue
                     cell_parts = [
                         _docx_paragraph_text(p)
-                        for p in tc.findall(f"{_W_NS}p")
+                        for p in tc
+                        if _local_tag(p.tag) == "p"
                     ]
                     row_cells.append(" ".join(p for p in cell_parts if p))
                 if any(row_cells):
                     rows.append(row_cells)
             if rows:
-                flat = " ".join(c for r in rows for c in r if c)
+                flat = flatten_table_rows(rows)
                 objects.append(
                     _make_object(
                         len(objects) + 1,

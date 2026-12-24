@@ -90,6 +90,18 @@ def _normalize_trust_tier(tier: int) -> int:
     return val
 
 
+def _coerce_trust_tier(raw: Any, default: int) -> int:
+    """Validate a row-level trust tier, falling back to the batch default when absent/invalid."""
+    fallback = _normalize_trust_tier(default)
+    if raw is None or str(raw).strip() == "":
+        return fallback
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return fallback
+    return value if value in VALID_TRUST_TIERS else fallback
+
+
 def _fts_match_query(source_text: str, *, max_terms: int = 16) -> str:
     """Build a safe FTS5 OR query from alphanumeric tokens (no FTS5 syntax injection)."""
     seen: list[str] = []
@@ -337,7 +349,7 @@ class KnowledgeStore:
                     source_en=str(row.get("source_en") or ""),
                     approved_hu=str(row.get("approved_hu") or ""),
                     draft_hu=str(row.get("draft_hu") or ""),
-                    trust_tier=int(row.get("trust_tier") or default_trust_tier),
+                    trust_tier=_coerce_trust_tier(row.get("trust_tier"), default_trust_tier),
                     domain=str(row.get("domain") or default_domain),
                     project_id=str(row.get("project_id") or default_project_id),
                     alignment_id=str(row.get("alignment_id") or ""),
@@ -412,21 +424,15 @@ class KnowledgeStore:
         trust_tier: int = TRUST_TIER_HUMAN,
     ) -> int:
         """Migrate existing learned_v1.jsonl records into the centralized SQLite FTS5 store."""
-        path = Path(jsonl_path)
-        if not path.is_file():
+        from p0_core.io_utils import iter_jsonl_objects
+
+        tier = _normalize_trust_tier(trust_tier)
+        parsed_rows = [
+            {**row, "trust_tier": tier} for row in iter_jsonl_objects(jsonl_path)
+        ]
+        if not parsed_rows:
             return 0
-        parsed_rows: list[dict[str, Any]] = []
-        for raw_line in path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(row, Mapping):
-                parsed_rows.append(dict(row))
-        res = self.record_examples_batch(parsed_rows, default_trust_tier=trust_tier)
+        res = self.record_examples_batch(parsed_rows, default_trust_tier=tier)
         return res["added"] + res["updated"]
 
     def stats(self) -> dict[str, Any]:

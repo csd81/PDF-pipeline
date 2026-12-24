@@ -1,19 +1,42 @@
 from __future__ import annotations
+
 import re
 from pathlib import Path
 from typing import Any
+
 from p0_core.furniture import is_page_furniture
-from p0_core.schema import kind_group, table_rows
+from p0_core.schema import kind_group, ordered_page_objects, table_rows
 from p0_core.text_utils import (
-    FORBIDDEN_MARKDOWN_MARKERS, HEADING_RE, TOC_LINK_RE, math_coverage_key, slugify,
+    FORBIDDEN_MARKDOWN_MARKERS,
+    HEADING_RE,
+    TOC_LINK_RE,
+    math_coverage_key,
+    slugify,
 )
+
+from .markdown_export import _md_cell
 
 _TOC_LINK_RE = TOC_LINK_RE
 _IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _SAFE_SCHEMES = ("http://", "https://", "mailto:", "tel:")
+def _ordered_markdown_objects(objects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order single-page objects for validators invoked without pre-ordered objects."""
+    if not objects:
+        return []
+    max_x1 = 0.0
+    for obj in objects:
+        box = obj.get("bbox") if isinstance(obj, dict) else None
+        if isinstance(box, (list, tuple)) and len(box) == 4:
+            try:
+                max_x1 = max(max_x1, float(box[2]))
+            except (TypeError, ValueError):
+                continue
+    return ordered_page_objects({"width": max_x1, "objects": objects})
+
+
 def _validate_markdown(path: Path, text_key: str, objects: list[dict[str, Any]],
-                       out_dir: Path | None) -> list[dict[str, Any]]:
+                       out_dir: Path | None, *, _preordered: bool = False) -> list[dict[str, Any]]:
     issues: list[dict[str, Any]] = []
     try:
         text = path.read_text(encoding="utf-8")
@@ -21,13 +44,21 @@ def _validate_markdown(path: Path, text_key: str, objects: list[dict[str, Any]],
         return [{"code": f"missing_{path.name}"}]
     if not text.strip():
         return [{"code": f"empty_{path.name}"}]
+    ordered_objects = list(objects) if _preordered else _ordered_markdown_objects(objects)
     missing = []
-    for o in objects:
+    for o in ordered_objects:
         kind = str(o.get("kind") or "").strip().casefold()
         rows = (table_rows(o, "target_table") if text_key == "target_text" else table_rows(o)) if kind == "table" else []
-        if rows:
+        has_table_cells = any(str(cell).strip() for row in rows for cell in row)
+        if has_table_cells:
             cells = [c for r in rows for c in r]
-            if any(str(c).strip() and str(c) not in text for c in cells):
+            if any(
+                str(c).strip()
+                and str(c) not in text
+                and _md_cell(str(c)) not in text
+                and math_coverage_key(c) not in math_coverage_key(text)
+                for c in cells
+            ):
                 missing.append(o.get("id"))
             continue
         raw = str(o.get(text_key) or "").strip()
@@ -38,12 +69,13 @@ def _validate_markdown(path: Path, text_key: str, objects: list[dict[str, Any]],
     projected = math_coverage_key(text)
     cursor = 0
     ordered_ids: list[Any] = []
-    for o in objects:
+    for o in ordered_objects:
         kind = str(o.get("kind") or "").strip().casefold()
         table_rows_for_key = (
             table_rows(o, "target_table") if text_key == "target_text" else table_rows(o)
         ) if kind == "table" else []
-        if kind_group(kind) in {"heading", "table", "note"} or (kind == "table" and table_rows_for_key):
+        has_table_cells = any(str(cell).strip() for row in table_rows_for_key for cell in row)
+        if kind_group(kind) in {"heading", "note"} or (kind == "table" and has_table_cells):
             continue
         raw = str(o.get(text_key) or "").strip()
         if not raw:
@@ -122,15 +154,17 @@ def validate_page(res: dict[str, Any], page: dict[str, Any]) -> dict[str, Any]:
         kind = str(obj.get("kind") or "").casefold()
         src_rows = table_rows(obj) if kind == "table" else []
         tgt_rows = table_rows(obj, "target_table") if kind == "table" else []
+        src_has_cells = any(str(cell).strip() for row in src_rows for cell in row)
+        tgt_has_cells = any(str(cell).strip() for row in tgt_rows for cell in row)
         src = str(obj.get("text") or "").strip()
         tgt = str(obj.get("target_text") or "").strip()
-        if src_rows:
+        if src_has_cells:
             if any(str(cell).strip() and math_coverage_key(cell) not in source_key
                    for row in src_rows for cell in row):
                 issues.append({"code": "missing_source_object_in_markdown", "page": pno, "id": obj.get("id")})
         elif src and math_coverage_key(src) not in source_key:
             issues.append({"code": "missing_source_object_in_markdown", "page": pno, "id": obj.get("id")})
-        if tgt_rows:
+        if tgt_has_cells:
             if any(str(cell).strip() and math_coverage_key(cell) not in target_key
                    for row in tgt_rows for cell in row):
                 issues.append({"code": "missing_target_object_in_markdown", "page": pno, "id": obj.get("id")})
@@ -143,11 +177,13 @@ def validate(res: dict[str, Any]) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     pages = res["doc"].get("pages", [])
     objects = [
-        o for p in pages for o in p.get("objects", [])
+        o for p in pages for o in ordered_page_objects(p)
         if not (isinstance(o, dict) and is_page_furniture(o, p))
     ]
     for key, file_key, path_key in (("text", "source_md", "source.md"), ("target_text", "target_md", "target.md")):
-        issues.extend(_validate_markdown(res[file_key], key, objects, res.get("out_dir")))
+        issues.extend(_validate_markdown(
+            res[file_key], key, objects, res.get("out_dir"), _preordered=True,
+        ))
     for obj in objects:
         src = str(obj.get("text") or "").strip()
         tgt = str(obj.get("target_text") or "").strip()

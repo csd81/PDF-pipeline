@@ -116,9 +116,6 @@ def _snapshot_page(
         x0, y0, x1, y1, text, _number, btype = raw[:7]
         block_text = str(text or "")
         stripped = block_text.strip()
-        if stripped and len(stripped) <= 8 and not re.search(r"[A-Za-zÀ-ÿ]{3,}", stripped):
-            if len(stripped) <= 3 or _MATH_SYMBOL_RE.search(stripped) or not any(ch.isalpha() for ch in stripped):
-                continue
         obj = None
         figure_id = None
         if int(btype) == 1:
@@ -127,6 +124,18 @@ def _snapshot_page(
         else:
             obj = _match_layout_object(keyed, block_text, x0, y0, x1, y1)
             kind = _block_kind(obj)
+            if (
+                kind is not BlockKind.EQUATION
+                and stripped
+                and len(stripped) <= 8
+                and not re.search(r"[A-Za-zÀ-ÿ]{3,}", stripped)
+                and (
+                    len(stripped) <= 3
+                    or _MATH_SYMBOL_RE.search(stripped)
+                    or not any(ch.isalpha() for ch in stripped)
+                )
+            ):
+                continue
             segment_id = str(obj.get("id")) if obj is not None else None
             if kind is BlockKind.FIGURE and obj is not None:
                 figure_id = str(obj.get("id"))
