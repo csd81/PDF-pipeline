@@ -1,0 +1,14 @@
+# Python / tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.import_linter_cache/
+.coverage
+htmlcov/
+
+# Merged source dumps and release archives
+*.zip
+*.zip.txt
+PDF_pipeline_*.txt

@@ -1,0 +1,10 @@
+domain	source_term	preferred_hu	context_keywords
+ml	bias	eltolási paraméter	neural,layer,weight,neuron,linear,equation,parameter
+ml	bias	torzítás	estimator,variance,trade-off,tradeoff,statistical,unbiased
+general	bias	elfogultság	societal,social,fairness,human,historical,dataset,discrimination
+ml	feature	jellemző	vector,input,dataset,classifier,map,extraction,space,layer
+general	feature	funkció	software,tool,application,interface,product
+ml	training	tanítás	model,network,neural,loss,gradient,epoch,weights,dataset
+ml	loss	veszteség	function,minimize,gradient,training,cross-entropy,mse
+ml	attention	figyelem	mechanism,head,transformer,self-attention,query,key,value
+ml	kernel	kernel	convolution,convolutional,cnn,filter,stride,svm,rbf

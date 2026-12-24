@@ -1,0 +1,177 @@
+
+# Pipeline Contract
+
+A strict, modular, translation-first reconstruction and translation pipeline.
+
+## 1. Core Pipeline (`p1_extract` – `p9_export`)
+
+| Phase | Operations | Required Validation & QA |
+|---|---|---|
+| `p1_extract` | Archive immutable source PDF; build page inventory; extract native text, geometry, fonts, images, and embedded assets | Readability, page count, source SHA-256; schema, geometry, font/asset inventory, page coverage; fail cleanly on encrypted PDFs |
+| `p2_vision` | Render original page snapshots and run vision analysis | Schema, page correspondence, detected elements |
+| `p3_document` | Reconcile native extraction against vision; build canonical `DocumentModel` with stable object IDs and reading order | Complete content coverage; block unresolved discrepancies; unique IDs, ownership, bounds, lossless JSON round-trip |
+| `p4_reconstruct` | Generate original-language LaTeX/PDF reconstruction (single primary engine) | Source integrity, compilation, textual/structural fidelity |
+| `p5_verify` | Independently verify reconstruction against original; write `source_lock.json` and ID-tagged source rich text | Vision/OCR verification, then freeze source model and hashes; lossless ID, order, and protected-content round-trip |
+| `p6_translate` | Run pre-translation analysis (glossary/NER/context), then translate segments | Exact IDs, protected content, terminology, semantic QA |
+| `p7_figures` | Translate figure/diagram labels and render updated assets | Ownership, geometry/fit, protected values, visual/text QA |
+| `p8_proofread` | Proofread translated text for terminology, drift, grammar, and academic style | Terminology/no-drift gate, protected content, linguistic QA, proofreading regression check |
+| `p9_export` | Assemble target model; conditionally compile target LaTeX/PDF; export clean bilingual Markdown with images/links/TOC | Mandatory assembly/export QA; conditional PDF/layout/OCR gates if enabled; text completeness, stripped metadata, valid links/images |
+
+Publication is performed by the orchestrator after all required phase gates pass: it verifies gates and deliverables, writes `summary.json`/`summary.md`, and atomically publishes `results/` with rollback.
+
+---
+
+## 2. Architecture & Ownership
+
+### Independent Phase Packages
+Each phase is an independently executable package with **zero inter-phase Python imports**:
+
+```text
+p0_core/          # Shared schemas, Phase protocol, gates, storage, LLM adapters, logging
+p1_extract/ ... p9_export/
+    phase.py
+    contracts.py
+    implementation.py
+    validator.py
+    qa.py
+
+```
+
+* Phases communicate exclusively through versioned artifact contracts on disk.
+* Every phase implements the uniform `p0_core` interface:
+```python
+class Phase(Protocol):
+    def run(self, request: PhaseRequest) -> PhaseResult: ...
+
+```
+
+
+* Lifecycle per phase: `Read inputs → Validate inputs → Execute → Validate output → Run QA → Commit atomically → Record gate result`.
+* Phase `contracts.py` owns its configuration surface: `PHASE` plus `CONFIG_KEYS: tuple[str, ...]`, composed from shared key groups in `p0_core/config.py`. `p0_core/phase_contract.py` dynamically loads these declarations into `PHASE_CONFIG_KEYS` for config fingerprints and resume checks.
+* `REQUIRED_PHASE_OUTPUTS` in `p0_core/artifact_contract.py` defines mandatory per-phase manifest outputs (including `page_gate`); commit, resume, upstream validation, and publication enforce their presence and hashes.
+* The central orchestrator owns phase ordering, inter-phase barriers, concurrency limits, and final status. It never imports private phase internals or synthesizes passing gates.
+* **Dependency-driven concurrent schedule:** `PHASE_SPECS` is the source of truth for the phase DAG. After `p3_document`, the `p4_reconstruct -> p5_verify` branch runs concurrently with `p6_translate -> p8_proofread` (`p6_translate` reads `document_model.json` directly from `p3_document`, not `p5_verify/rich_text.json`); `p7_figures` waits for `p5_verify` and `p6_translate`, and `p9_export` explicitly requires `p5_verify`, `p7_figures`, and `p8_proofread`. The orchestrator uses a dependency-driven ready-queue scheduler (`ThreadPoolExecutor` + `FIRST_COMPLETED`): every phase whose dependencies are satisfied is submitted immediately, failed phases block only their own dependents, sibling branch commits remain atomic and resumable, and records/results are emitted in canonical `CONTRACT_PHASES` order with `failed_phase` chosen by phase order. A run-scoped global `provider_max_workers` semaphore caps total in-flight tracked provider calls across concurrent phases and is released at run end.
+* Keep dependencies minimal, explicit, and acyclic. Keep optional model/hardware backends behind service interfaces.
+
+### Single Source of Truth
+
+| Data | Authoritative Owner |
+| --- | --- |
+| Original document | Immutable source PDF (`p1_extract`) |
+| Original representation | Locked `DocumentModel` + `source_lock.json` (`p3_document` / `p5_verify`) |
+| Translation context & glossary | Versioned context artifact (`p6_translate`) |
+| Translated text | ID-keyed translation document (`p6_translate`) |
+| Translated figures | ID-keyed figure translation assets (`p7_figures`) |
+| Proofread content | Validated proofread document (`p8_proofread`) |
+| Human overrides | Versioned `decisions.json` / reviewed TSV |
+| Run state & gates | Authoritative gate manifest and run summary |
+
+Shared infrastructure ownership in `p0_core`: `artifact_contract.py` (manifest + `REQUIRED_PHASE_OUTPUTS`), `config.py` (typed config groups and key groups), `phase_contract.py` (`PhaseSpec`/`PHASE_SPECS` source of truth for versions, dependencies, and parallel wave groups plus dynamic `PHASE_CONFIG_KEYS`), `phase_helpers.py` (atomic commit, segment phase lifecycle), `budget.py`/`execution.py` (usage ledger, admission, retries, global concurrency, tracked provider calls), `llm_transport.py` (HTTP transport, wire payloads/parsers, provider profiles/pricing, `chat`) with `llm.py` (prompts and protocol-compliant adapters), `schema.py` (kinds + table/note metadata copy), `geometry.py`, `text_utils.py`, `tex_utils.py`/`tex_compiler.py`, `terminology_loader.py`, `quality_adapter.py` (quality gate/evaluator adaptation), and `publication.py`.
+
+---
+
+## 3. Translation-First Delivery & Conditional PDF
+
+* **Primary deliverables:** Independently verified, proofread translation, searchable bilingual sentence-aligned TSV, and clean bilingual Markdown with images and linked TOC.
+* **Conditional PDF (`p9_export`):** Target LaTeX/PDF rendering uses a single primary engine (e.g., Tectonic) and is selected based on layout feasibility, fonts, and budgets.
+* Record PDF status explicitly in the release manifest: `published`, `not_feasible`, `not_requested`, or `failed`.
+* If PDF rendering is infeasible and not strictly required, omit the PDF deliverable and complete the mandatory assembly, Markdown, and TSV release.
+* If a run explicitly requires PDF and PDF gates fail, the run fails (`validation_failed`), while verified Markdown and TSV remain preserved.
+
+
+* **Editable outputs:** Final user-facing Markdown, TSV, LaTeX, and PDF deliverables must remain editable, unlocked, and unencrypted.
+
+---
+
+## 4. Gates, Integrity & Execution
+
+### Fail-Closed Gates & Barriers
+- A `GateReport` contains `validator` and `qa` results. Only explicit `passed` passes; missing, failed, `needs_review`, `not_evaluated`, or exceptional results fail closed (`validation_failed`, exit code `1`).
+- **Inter-phase barrier:** downstream phases consume only committed, validated upstream manifests. No streaming or partial handoffs.
+- **Per-page hard gates:** page-oriented phases persist `page_NNN.json` with page status and object diagnostics. A failed or missing page blocks the phase; document averages cannot override page failures.
+- **Atomic commits:** stage outputs in a temporary workspace, validate, and atomically replace committed artifacts. Preserve the previous valid result on failure.
+- **Required outputs:** each phase manifest must contain its `REQUIRED_PHASE_OUTPUTS` descriptors with valid files and hashes; missing/tampered descriptors fail resume, upstream validation, commit, and publication.
+- **Explicit phase versions:** `PHASE_VERSIONS` and per-phase `CONFIG_KEYS` configuration fingerprints participate in resume decisions. Optional inputs track previous existence so deleted files invalidate resume. `PHASE_DEPENDENCIES` defines the declarative phase graph; `phase_ancestors()` supplies transitive closure and a phase resumes only when its own manifest/fingerprint and all transitive ancestors are current.
+- **Downstream invalidation:** once any phase re-runs, downstream resume is disabled for that orchestration run for phases depending on it. Independent parallel sibling branches (`p7_figures` / `p8_proofread`) may still resume or commit independently; a failed branch leaves the successful sibling committed for subsequent `--resume` runs.
+
+### Metadata, Hashing & Observability
+- Record minimal artifact metadata in manifests: `artifact_id`, `version`, `phase`, `schema_version`, `sha256`, `inputs`, `created_at` (UTC ISO 8601).
+- Hash immutable inputs, the source lock, committed phase outputs, and final deliverables. Do not hash transient temporary files.
+- Use append-only project JSONL logs for run state, timings, retries, API usage, and blocking diagnostics.
+- All log writes pass through centralized secret-value redaction at the logging boundary. Gate reports, exception records, CLI/returned diagnostics, and `run.jsonl` must never contain credentials.
+- Log provider, model name/version, prompt version, token usage, latency, estimated/actual cost, unknown-cost markers, and cache hits per API call.
+- Mock mode is strictly offline: no automatic provider callables are constructed when `mock_mode` is enabled (even if `LLM_MODEL` is present), and CLI mock mode skips provider construction.
+
+### Concurrency & Resource Safety
+- Bound CPU, GPU, and API concurrency via configuration with immutable per-worker inputs and deterministic result ordering. `cpu_max_workers` parallelizes independent page/figure/quality work (p1_extract, p2_vision, p5_verify, p4 OCR QA, p7 figure rendering, p9 reflow/PDF inspection/markdown export, and quality-adapter chunks); `provider_max_workers` bounds semantic judge/back-translation batches and phase provider calls. All tracked provider calls acquire a shared run-scoped `provider_max_workers` semaphore before budget admission so concurrent phases cannot exceed the global API cap; semaphore state is released when the orchestration run ends.
+- Enforce pre-call budget admission with estimated in-flight cost, a single first-call probe estimate (`strict_budget_admission` refuses calls when no conservative estimate is available; incomplete/empty pricing, invalid provider costs, and zero budgets reject admission), conservative request-size input estimation, retry-inclusive estimates, provider-reported-cost precedence, 12-decimal internal accounting, blocked unestimated probes, unknown-billing and uncertain-retry reservation retention, incremental persisted ledger accounting, bounded/streaming consumer submission, and shared cancellation when a budget is exhausted. Usage summaries report unknown-cost calls separately (`cost_unknown_calls`/`unknown_cost_calls`). `BudgetExceededError` must propagate rather than be swallowed.
+- Enforce disk-capacity preflight before archiving and before TeX compilation.
+- Enforce timeouts, transient-only retries with backoff, and cost/budget ceilings. On interruption or resource limits, stop scheduling new work, preserve committed results, and exit cleanly for resumption.
+
+---
+
+## 5. Content Fidelity & Quality Rules
+
+### Deterministic vs. Probabilistic QA
+
+**100% Exact (Hard Deterministic Gates):**
+- Object IDs, reading order, and content coverage (no silent truncation; check provider finish reasons and token limits).
+- Protected mathematics, citations, reference anchors, and cross-links.
+- Exact numerical values, signs, units, precision, and table/matrix associations (locale formatting permitted only when value and precision are unchanged).
+- Named entities (personal/author names, proper names, diacritics, initials; valid target-language inflection allowed on exact stems).
+
+**Probabilistic QA (Triaged Gates):**
+- Vision/OCR recognition, semantic equivalence, and linguistic fluency use independent evaluators where practical.
+- When native extraction and vision disagree on mathematics, **vision takes precedence**, subject to verification.
+- PDF verification applies page correspondence, per-page numeric multisets, context-aware numeric checks using explicit source/target locales (Hungarian decimal commas vs English separators, unique matching PDF blocks, ordered number sequence per page), one-to-one repeated-object text occurrence coverage, math-symbol/superscript checks, protected/math token checks, figure-reference checks, diacritic/glyph checks, and layout validation before fuzzy text acceptance (fuzzy threshold 0.95).
+- Independent semantic evaluation supports structured bilingual judging with adequacy/completeness/terminology/fluency and critical/major/minor issues. High-risk segments (polarity/relation/quantifier changes, protected-token issues, numeric/terminology risks) are prioritized; optional deterministic sampling is supported.
+- Documented visual layout edge cases permit at most 1% deviation on predefined metrics; never applies to text, math, or numbers.
+- Unresolved evaluator disagreements route to bounded repair or human review rather than silent acceptance.
+
+### Semantic Risk & Repair Policy
+- Opposite-meaning and relation risk cues (increase/decrease, greater/smaller, before/after, negation, quantifiers, etc.) are risk indicators, not rigid replacement rules; they route segments to independent evaluation.
+- Numeric/math/protected/terminology/human-decision constraints are deterministic and non-negotiable.
+- Automatic repair is bounded (default two attempts), monotonic (candidates must strictly improve issue criticality/count), deduplicated, and preserves the best valid candidate. Proofreading must not regress numbers, negation, or protected tokens relative to the translated draft.
+- Unresolved critical issues route to manual review or fail the gate; they never publish silently.
+
+### Bidirectional Language Support
+- Source and target languages (e.g., `en → hu`, `hu → en`) are explicit run configuration recorded in manifests, prompts, and cache keys. All NLP, typography, and QA checks adapt to the configured target language.
+
+---
+
+## 6. Translation, Proofreading & Human Overrides
+
+### Pre-Translation Analysis & Context (`p6_translate`)
+- Before translating segments, run a validated analysis pass to classify translatable vs. protected content, extract named entities, and build the authoritative document glossary and style context.
+- Terminology precedence: config glossary > terminology knowledge base > automatically mined document glossary. Automatic glossary mining is optional and bounded by character/term limits; malformed/unrelated entries are filtered.
+- Workers receive the read-only glossary/context and adjacent-page context (for cross-page sentences, continuations, tables, and notes).
+
+### Translation & Proofreading QA (`p6_translate` – `p8_proofread`)
+- `p6_translate` verifies exact ID mapping, protected content, glossary compliance, numeric/mathematical fidelity, and semantic fidelity. Before translation, contiguous prose segments are assembled into sentence/paragraph units (including cross-page continuation seams) with protected segment tags; the completed translation is mapped back to the original tagged segment IDs, falling back to per-segment translation if tags are not preserved. Prose is translated first against the prepared glossary, followed by remaining headings/captions/table cells. Reverse translation and structured semantic evaluation are available as targeted/configured checks. Selectively flagged/ambiguous segments (deterministic or semantic QA issues) may be escalated once to an optional stronger model (`escalation_translator` / `--strong-model`, with optional independent provider/base URL/API key/API surface via `--strong-provider`, `--strong-base-url`, `--strong-api-key-env`, `--strong-api`) with the validation issues attached; only candidates that improve the issue rank are accepted. Remaining unresolved flagged segments are emitted per aligned sentence to `project/review/p6_translate_human_review.tsv` (10-column review TSV, `needs_review` status/comment); humans provide corrected `proposed_target_text` via `--review-tsv` or `decisions.json`, and the phase remains fail-closed until resolved. With `--human-fallback strong` (testing mode) unresolved flagged segments fall back to the configured strong model, whose output is persisted as an authorized decision override; `--strong-model` also upgrades the semantic judge and reverse translator so the fast worker model only performs first-pass translation.
+- `p7_figures` translates figure labels using the same glossary, verifying containment, readability, and non-linguistic preservation. Missing native figure labels are derived from native text blocks inside figure regions. OCR/vision text inside an embedded figure image belongs either to the image layer (attached as figure labels and removed from standalone text objects) or to the text layer, never both; translated labels replace the original label regions when re-rendered. Source font sizes, font families (serif/sans/narrow/mono mapped to metric-compatible Liberation faces with DejaVu fallback), and bold/italic metadata are preserved where available in source reconstruction and target styling.
+- `p8_proofread` enforces terminology/no-drift compliance, grammar, academic register, and natural target-language flow without altering verified facts or protected tokens. It passes through protected segments and structured table translations unchanged; custom evaluator failures (`passed: false` even with empty issues) fail closed.
+- When both `p7_figures` and `p8_proofread` are required in the canonical contiguous phase window, they execute concurrently as an independent wave; records/results remain in canonical phase order, a failure in one branch does not cancel the sibling atomic commit, `failed_phase` is chosen by phase order, and `--resume` reuses the successful branch. All tracked provider invocations share a run-scoped `provider_max_workers` semaphore so total in-flight API calls never exceed the configured cap across concurrent phases.
+- Semantic evaluator scores must be finite and in `[0, 1]`; invalid/NaN scores fail closed. Evaluator verdicts are normalized strictly: when supplied, `passed` must be a real Boolean and `status` must be a passing string; malformed/contradictory verdicts such as `"passed": "false"` or `passed: true` with `status: needs_review` fail closed. An explicit evaluator rejection (`passed: false` / `status: failed`) is preserved by provider adapters and always produces `semantic_evaluator_failed`, even when its issue list contains only minor items.
+- Character-based length heuristics are used for omission/expansion screening, with very short segments exempt.
+
+### Bilingual Review TSV & Protected Human Decisions
+- Generate a searchable UTF-8 sentence-aligned bilingual TSV (`alignment_id`, `source_object_ids`, `page`, `section`, `source_text`, `target_text`, `stage`, `qa_status`, `review_comment`, `proposed_target_text`).
+- Authorized human edits (via `decisions.json` or edited TSV) take precedence over AI outputs in every phase.
+- Downstream workers and retries must treat approved human decisions as immutable constraints and never overwrite them. When a global terminology decision changes, invalidate and re-run affected segments and downstream exports.
+
+---
+
+## 7. Export & Publication (`p9_export` + orchestrator publication)
+
+- **Target Assembly (`p9_export`):** Assemble all approved text, protected math, notes (footnotes/sidenotes kept distinct from prose), structured tables, and translated figures by stable source ID. Preserve table row/cell metadata and note metadata through the model; apply cell-level translations.
+- **Conditional Target PDF (`p9_export`):** When enabled, generate safe target LaTeX (shell escape disabled), allow a default 25% text-expansion planning budget while preserving main layout, verify target font/diacritic coverage (e.g., Hungarian `ő`/`ű`) and table/label fit (no clipping/overlap), and run independent OCR/extraction verification on the compiled PDF. Complex/vector-ruled source equations may use cropped vector PDF fallback assets when target math is unchanged. Compiler injection resolves `target_pdf_compiler` first and falls back to `tex_compiler`, with both keys participating in p9 resume fingerprints.
+- **Clean Bilingual Markdown (`p9_export`):** Export original and target clean Markdown with all internal IDs/metadata stripped, relative image paths, linked TOC, and intact math/tables/notes. Verify paragraph and image alignment against the approved models.
+- **Publication (`p0_core/publication.py`, invoked by the orchestrator):** After all 9 phases pass, verify all required phase gates and deliverable hashes, generate `summary.json` and `summary.md` (document stats, timings, API usage/costs, discrepancies), and atomically publish editable deliverables into `results/` with rollback on failure. Publication exceptions are caught by the orchestrator, redacted, reported as structured `publication_exception` failures, and abandoned staging directories are discarded.
+
+---
+
+## 8. Testing & Scope Control
+
+- **Testing:** Maintain focused unit, architecture (behavioral `Phase.run()` interface, per-phase `CONFIG_KEYS` contract ownership, zero cross-phase imports, parallel-wave dependency independence), failure-injection (gate blocking, atomic rollback, truncation, credential redaction, human-override protection, deleted-optional-input invalidation, required-output removal), concurrency (parallel wave overlap, global provider cap, branch failure/resume), offline mock-mode, and golden regression tests. Keep offline tests independent of external TeX/network where possible; run real Tectonic compilation as a separate integration check.
+- **Engineering constraints:** Preserve KISS, SoC, SSOT, DRY, and minimal explicit abstractions. Keep production source under the 1 MB target; add complexity only when required by a failure mode or contract requirement.
+- **Out of Scope (Deferred):** GitHub release automation, external translation review/repair modes, PDF reverse engineering/restoration, scientific/math consistency or code debugging workflows, chart digitization, redaction, local GPU/COMET inference, vector databases, and batch orchestration.

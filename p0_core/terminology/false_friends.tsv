@@ -1,0 +1,15 @@
+source_term	forbidden_hu	preferred_hu	context_keywords	domain
+bias	elfogultság	eltolási paraméter	neural,layer,weight,parameter,neuron,linear,equation	ml
+bias parameter	elfogultsági paraméter	eltolási paraméter	neural,layer,weight,model,network	ml
+training	edzés	tanítás	model,network,neural,loss,gradient,epoch,dataset,weights	ml
+feature	funkció	jellemző	vector,input,dataset,classifier,extraction,map,space	ml
+pooling	medence	összevonás	layer,convolutional,max,average,cnn,stride	ml
+epoch	korszak	epoch	training,batch,gradient,loss,iteration,network	ml
+ground truth	földigazság	valódi célérték	label,target,dataset,loss,supervised	ml
+eventually	esetleg	végül		general
+actually	aktuálisan	valójában		general
+sensible	érzékeny	ésszerű		general
+billion	billió	milliárd	parameter,parameters,token,tokens,sample,samples,flop,flops	general
+trillion	trillió	billió	parameter,parameters,token,tokens,flop,flops	general
+silicon	szilikon	szilícium	chip,hardware,wafer,processor,semiconductor	general
+argument	vita	argumentum	function,parameter,input,log,exp,max,min	general

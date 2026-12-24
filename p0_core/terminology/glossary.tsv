@@ -1,0 +1,32 @@
+source_term	canonical_hu	domain
+bias parameter	eltolási paraméter	ml
+activation function	aktivációs függvény	ml
+loss function	veszteségfüggvény	ml
+gradient descent	gradiens módszer	ml
+stochastic gradient descent	sztochasztikus gradiens módszer	ml
+backpropagation	hibavisszaterjesztés	ml
+learning rate	tanulási ráta	ml
+weight matrix	súlymátrix	ml
+hidden layer	rejtett réteg	ml
+neural network	neurális hálózat	ml
+deep learning	mélytanulás	ml
+overfitting	túltanulás	ml
+underfitting	alultanulás	ml
+regularization	regularizáció	ml
+training set	tanító adathalmaz	ml
+validation set	validációs adathalmaz	ml
+test set	teszt adathalmaz	ml
+feature vector	jellemzővektor	ml
+decision boundary	döntési határ	ml
+cross-entropy	keresztentrópia	ml
+convolutional neural network	konvolúciós neurális hálózat	ml
+attention mechanism	figyelmi mechanizmus	ml
+latent space	látens tér	ml
+batch normalization	kötegnormalizálás	ml
+softmax	softmax	ml
+dropout	dropout	ml
+probability distribution	valószínűségi eloszlás	general
+expected value	várható érték	general
+variance	variancia	general
+eigenvalue	sajátérték	general
+eigenvector	sajátvektor	general

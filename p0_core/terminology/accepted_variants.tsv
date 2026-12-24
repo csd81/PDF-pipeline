@@ -1,0 +1,20 @@
+source_term	variant_hu	domain
+bias parameter	eltolás	ml
+activation function	átviteli függvény	ml
+loss function	célfüggvény	ml
+loss function	költségfüggvény	ml
+gradient descent	gradiens ereszkedés	ml
+backpropagation	visszaterjesztés	ml
+backpropagation	backpropagation	ml
+learning rate	tanulási együttható	ml
+learning rate	lépésköz	ml
+overfitting	túlilleszkedés	ml
+overfitting	túltanul	ml
+underfitting	alulilleszkedés	ml
+training set	tanítóhalmaz	ml
+validation set	validációs halmaz	ml
+test set	teszthalmaz	ml
+batch normalization	batch normalizálás	ml
+feature vector	jellemző vektor	ml
+latent space	rejtett tér	ml
+variance	szórásnégyzet	general

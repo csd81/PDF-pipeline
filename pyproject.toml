@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clean-pipeline"
+version = "0.2.0"
+description = "Strict modular, translation-first PDF reconstruction and translation pipeline"
+readme = "CONTRACT.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pymupdf>=1.24",
+    "pypdf>=4.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+pdf-pipeline = "p0_core.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["p0_core*", "p1_extract*", "p2_vision*", "p3_document*", "p4_reconstruct*", "p5_verify*", "p6_translate*", "p7_figures*", "p8_proofread*", "p9_export*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.setuptools.package-data]
+p0_core = ["terminology/*.tsv"]

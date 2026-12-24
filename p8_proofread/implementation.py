@@ -1,0 +1,89 @@
+from __future__ import annotations
+from pathlib import Path
+from typing import Any
+from p0_core.decisions import decisions_file, load_decisions
+from p0_core.io_utils import read_json, write_json
+from p0_core.phase_helpers import committed_artifact_path
+from p0_core.protocols import ProofreadingProvider
+from p0_core.usage_tracker import invoke_tracked_callable, run_bounded
+
+
+_load_decisions = load_decisions
+
+
+def proofread(project: Path, out_dir: Path, config: dict[str, Any]) -> dict[str, Any]:
+    trans = read_json(committed_artifact_path(project, "p6_translate", "translation.json"))
+    decisions = _load_decisions(project, config)
+    proofreader: ProofreadingProvider | None = config.get("proofreader")
+    source_lang = str(trans.get("source_language") or config.get("source_language") or "en")
+    target_lang = str(trans.get("target_language") or config.get("target_language") or "hu")
+    mock_mode = bool(config.get("mock_mode"))
+    provider_missing = False
+    targets: list[str | None] = []
+    pending: list[tuple[int, dict[str, Any]]] = []
+    for index, seg in enumerate(trans["segments"]):
+        sid = seg["segment_id"]
+        if sid in decisions:
+            targets.append(decisions[sid])
+        elif seg.get("furniture"):
+            targets.append(str(seg.get("target_text") or seg.get("source_text") or ""))
+        elif seg.get("classification") == "protected":
+            targets.append(str(seg.get("target_text") or seg.get("source_text") or ""))
+        elif isinstance(seg.get("target_table"), dict):
+            # Preserve structured cell translations; they were generated and
+            # checked cell-by-cell in p9.
+            targets.append(str(seg.get("target_text") or ""))
+        elif not str(seg.get("source_text") or "").strip() and not str(seg.get("target_text") or "").strip():
+            targets.append("")
+        elif callable(proofreader):
+            targets.append(None)
+            pending.append((index, seg))
+        elif mock_mode:
+            targets.append(seg["target_text"])
+        else:
+            provider_missing = True
+            targets.append("")
+    if provider_missing:
+        return {
+            "passed": False,
+            "error": "proofreader_missing",
+            "doc": {
+                "schema_version": 1, "lock_id": trans["lock_id"],
+                "page_count": trans.get("page_count") or 1,
+                "source_language": source_lang, "target_language": target_lang, "segments": [],
+            },
+            "trans": trans, "decisions": decisions,
+            "decisions_path": decisions_file(project, config),
+        }
+    if pending:
+        def _call(pair: tuple[int, dict[str, Any]]) -> str:
+            return invoke_tracked_callable(
+                proofreader, pair[1], project=project, phase="p8_proofread", config=config,
+                default_provider="proofreader", default_model="proofreader",
+            )
+        results = run_bounded(_call, pending, config.get("provider_max_workers"))
+        for (index, _seg), tgt in zip(pending, results):
+            targets[index] = tgt
+    segments = [{**seg, "target_text": str(tgt or "")} for seg, tgt in zip(trans["segments"], targets)]
+    out_path = out_dir / "proofread_final.json"
+    doc = {
+        "schema_version": 1,
+        "lock_id": trans["lock_id"],
+        "page_count": trans.get("page_count") or len({s.get("page") for s in trans["segments"]}) or 1,
+        "source_language": source_lang,
+        "target_language": target_lang,
+        "segments": segments,
+    }
+    write_json(out_path, doc)
+    return {
+        "passed": True,
+        "doc": doc,
+        "trans": trans,
+        "decisions": decisions,
+        "decisions_path": decisions_file(project, config),
+        "out_path": out_path,
+        "project": project,
+    }
+
+
+__all__ = ["proofread"]
