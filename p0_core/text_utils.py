@@ -25,7 +25,7 @@ NEG_EN_RE = re.compile(
     r"\b(?:not|no|never|none|neither|nor|nothing|nowhere|without|cannot|can['’]t|won['’]t|"
     r"wouldn['’]t|don['’]t|doesn['’]t|didn['’]t|isn['’]t|aren['’]t|wasn['’]t|"
     r"weren['’]t|shouldn['’]t|couldn['’]t|mustn['’]t|hardly|scarcely|barely|"
-    r"fail(?:s|ed|ing)?\s+to|unable|impossible)\b",
+    r"fail(?:s|ed|ing)?\s+to|unable|impossible|non[-\s][a-z]{2,})\b",
     re.IGNORECASE,
 )
 NEG_HU_RE = re.compile(

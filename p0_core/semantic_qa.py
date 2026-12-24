@@ -45,15 +45,17 @@ _UNTIL_HU_RE = re.compile(r"\b(?:amíg|míg)\b.{0,120}\bnem\b", re.IGNORECASE | 
 def negation_mismatch(source: Any, target: Any, source_language: str = "en",
                       target_language: str = "hu") -> bool:
     """Return True when one side has a negation cue and the other does not."""
-    src_re = _NEGATION_RES.get(str(source_language or "").strip().lower())
-    tgt_re = _NEGATION_RES.get(str(target_language or "").strip().lower())
+    src_lang = str(source_language or "").strip().lower()
+    tgt_lang = str(target_language or "").strip().lower()
+    src_re = _NEGATION_RES.get(src_lang)
+    tgt_re = _NEGATION_RES.get(tgt_lang)
     if src_re is None or tgt_re is None:
         return False
     source_text = _strip_protected(str(source or ""))
     target_text = _strip_protected(str(target or ""))
     src_has = bool(src_re.search(source_text))
     tgt_has = bool(tgt_re.search(target_text))
-    if src_has != tgt_has and source_language == "en" and target_language == "hu":
+    if src_has != tgt_has and src_lang == "en" and tgt_lang == "hu":
         if _UNTIL_EN_RE.search(source_text) and _UNTIL_HU_RE.search(target_text):
             return False
     return src_has != tgt_has
@@ -392,6 +394,7 @@ def evaluate_semantic_qa(
     if (
         not has_judge
         and settings.require_independent_semantic_qa
+        and not bool(config.get("mock_mode"))
         and high_risk_ids
         and not has_reverse
     ):

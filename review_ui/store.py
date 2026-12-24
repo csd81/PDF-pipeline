@@ -343,40 +343,49 @@ class ReviewStore:
             "total_decisions": len(merged),
         }
 
-    def revalidate_pending(self) -> dict[str, Any]:
+    def revalidate_pending(self, *, mark_clean_resolved: bool = False) -> dict[str, Any]:
         """Re-run deterministic checks on all pending rows against the updated Knowledge DB."""
-        rows = self.read_rows()
-        by_id, doc_meta = self._load_translation_meta()
-        checked = 0
-        now_clean_ids: list[str] = []
-        still_failing_ids: list[str] = []
-        term_dir = self.knowledge_db.terminology_dir
+        locked = locked_path(self.tsv_path)
+        with locked:
+            rows = self.read_rows()
+            by_id, doc_meta = self._load_translation_meta()
+            checked = 0
+            now_clean_ids: list[str] = []
+            still_failing_ids: list[str] = []
+            term_dir = self.knowledge_db.terminology_dir
+            modified = False
 
-        for row in rows:
-            if row["proposed_target_text"].strip():
-                continue
-            checked += 1
-            aid = row["alignment_id"]
-            primary_seg_id = (
-                row["source_object_ids"].split(",")[0].strip()
-                if row["source_object_ids"]
-                else aid.split(":")[0]
-            )
-            seg = by_id.get(primary_seg_id, {})
-            glossary_hits = seg.get("glossary_hits") or {}
-            rep = validate_candidate_text(
-                segment_id=primary_seg_id,
-                source_text=row["source_text"],
-                candidate_text=row["target_text"],
-                source_language=doc_meta["source_language"],
-                target_language=doc_meta["target_language"],
-                glossary=glossary_hits,
-                terminology_dir=term_dir,
-            )
-            if rep["passed"]:
-                now_clean_ids.append(aid)
-            else:
-                still_failing_ids.append(aid)
+            for row in rows:
+                if row["proposed_target_text"].strip():
+                    continue
+                checked += 1
+                aid = row["alignment_id"]
+                primary_seg_id = (
+                    row["source_object_ids"].split(",")[0].strip()
+                    if row["source_object_ids"]
+                    else aid.split(":")[0]
+                )
+                seg = by_id.get(primary_seg_id, {})
+                glossary_hits = seg.get("glossary_hits") or {}
+                rep = validate_candidate_text(
+                    segment_id=primary_seg_id,
+                    source_text=row["source_text"],
+                    candidate_text=row["target_text"],
+                    source_language=doc_meta["source_language"],
+                    target_language=doc_meta["target_language"],
+                    glossary=glossary_hits,
+                    terminology_dir=term_dir,
+                )
+                if rep["passed"]:
+                    now_clean_ids.append(aid)
+                    if mark_clean_resolved and str(row["target_text"]).strip():
+                        row["proposed_target_text"] = row["target_text"].strip()
+                        modified = True
+                else:
+                    still_failing_ids.append(aid)
+
+            if modified:
+                self.write_rows(rows)
 
         return {
             "checked": checked,

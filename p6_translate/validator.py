@@ -20,18 +20,23 @@ def validate(res: dict[str, Any], config: dict[str, Any] | None = None) -> dict[
     for s in content_segments:
         if s["source_text"].strip() and not s["target_text"].strip():
             issues.append({"code": "empty_translation", "id": s["segment_id"]})
-        if not numeric__equal(s["source_text"], s["target_text"], source_lang=source_lang, target_lang=target_lang):
-            issues.append({"code": "numeric_mismatch", "id": s["segment_id"]})
-    effective_glossary = res.get("glossary") or res.get("doc", {}).get("glossary") or cfg.get("glossary")
-    issues.extend(
-        check_protected_and_glossary(
-            content_segments,
-            glossary=effective_glossary,
-            decisions=res.get("decisions"),
+    # Pure offline mock skeleton (no translator callable) emits placeholder targets
+    # such as "[HU] <source>"; translation-fidelity gates are not meaningful for them.
+    pure_mock = bool(cfg.get("mock_mode")) and not callable(cfg.get("translator"))
+    if not pure_mock:
+        for s in content_segments:
+            if not numeric__equal(s["source_text"], s["target_text"], source_lang=source_lang, target_lang=target_lang):
+                issues.append({"code": "numeric_mismatch", "id": s["segment_id"]})
+        effective_glossary = res.get("glossary") or res.get("doc", {}).get("glossary") or cfg.get("glossary")
+        issues.extend(
+            check_protected_and_glossary(
+                content_segments,
+                glossary=effective_glossary,
+                decisions=res.get("decisions"),
+            )
         )
-    )
-    issues.extend(quality_hard_issues(
-        content_segments, cfg, source_language=source_lang, target_language=target_lang,
-        decisions=res.get("decisions"),
-    ))
+        issues.extend(quality_hard_issues(
+            content_segments, cfg, source_language=source_lang, target_language=target_lang,
+            decisions=res.get("decisions"),
+        ))
     return {"status": "passed" if not issues else "failed", "passed": not issues, "issues": issues}

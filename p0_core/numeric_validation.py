@@ -76,6 +76,7 @@ def _auto_canonical_spelling(text: str) -> str:
 
 def numeric__canonical(raw: Any, lang: str = "auto") -> str:
     text = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    lang_norm = str(lang or "auto").strip().lower()
     sign = ""
     if text.startswith(("-", "−")):
         sign = "-"
@@ -89,9 +90,9 @@ def numeric__canonical(raw: Any, lang: str = "auto") -> str:
         percent = "%"
         text = text[:-1].strip()
 
-    if lang == "hu":
+    if lang_norm == "hu":
         text = _HU_SPACES.sub("", text).replace(",", ".")
-    elif lang == "en":
+    elif lang_norm == "en":
         text = text.replace(",", "")
     else:
         text = _auto_canonical_spelling(text)
@@ -107,8 +108,9 @@ def numeric__canonical(raw: Any, lang: str = "auto") -> str:
 
 def numeric__values(text: Any, lang: str = "en") -> list[str]:
     source = NUMBER_CITATION.sub(" ", str(text or ""))
-    pattern = NUMBER_HU if lang == "hu" else NUMBER_EN
-    return [numeric__canonical(match.group(0), lang) for match in pattern.finditer(source)]
+    lang_norm = str(lang or "en").strip().lower()
+    pattern = NUMBER_HU if lang_norm == "hu" else NUMBER_EN
+    return [numeric__canonical(match.group(0), lang_norm) for match in pattern.finditer(source)]
 
 
 def numeric__counts(text: Any, lang: str = "en") -> Counter[str]:
@@ -128,9 +130,10 @@ def reconcile_numeric_deltas(
     """Apply spelled-out target numeral and repeated source-year tolerances."""
     missing = Counter(missing_counter)
     extra = Counter(extra_counter)
+    tgt_lang_norm = str(target_lang or "").strip().lower()
     if missing and allow_number_words:
-        words = HU_NUMBER_WORDS if target_lang == "hu" else (
-            EN_NUMBER_WORDS if target_lang == "en" else {}
+        words = HU_NUMBER_WORDS if tgt_lang_norm == "hu" else (
+            EN_NUMBER_WORDS if tgt_lang_norm == "en" else {}
         )
         tgt_words = numeric__number_words_count(target_text, words) if words else Counter()
         for key, count in list(missing.items()):
@@ -162,10 +165,12 @@ def numeric__compare(
     source_lang: str = "en",
     target_lang: str = "hu",
 ) -> dict[str, Any]:
-    src = numeric__counts(source, source_lang)
-    tgt = numeric__counts(target, target_lang)
+    src_lang_norm = str(source_lang or "en").strip().lower()
+    tgt_lang_norm = str(target_lang or "hu").strip().lower()
+    src = numeric__counts(source, src_lang_norm)
+    tgt = numeric__counts(target, tgt_lang_norm)
     missing_counter, extra_counter = reconcile_numeric_deltas(
-        src, src - tgt, tgt - src, target, target_lang=target_lang,
+        src, src - tgt, tgt - src, target, target_lang=tgt_lang_norm,
     )
     missing = sorted(missing_counter.elements())
     extra = sorted(extra_counter.elements())

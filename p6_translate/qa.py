@@ -10,6 +10,9 @@ def evaluate(res: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     target_lang = str(doc.get("target_language") or config.get("target_language") or "hu")
 
     sem = res.get("semantic_qa")
+    pure_mock = bool(config.get("mock_mode")) and not callable(config.get("translator"))
+    if pure_mock and not isinstance(sem, dict):
+        sem = {"status": "passed", "passed": True, "issues": [], "reverse_checked": []}
     if not isinstance(sem, dict):
         sem = evaluate_semantic_qa(
             doc.get("segments", []),

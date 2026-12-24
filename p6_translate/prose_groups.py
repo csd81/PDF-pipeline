@@ -165,6 +165,24 @@ def translate_prose_groups(
         protected = [token for seg in segments for token in seg.get("protected_tokens") or []]
         entities = [name for seg in segments for name in seg.get("named_entities") or []]
         hits = {key: value for seg in segments for key, value in (seg.get("glossary_hits") or {}).items()}
+        max_few_shot = max(0, int(config.get("few_shot_max_examples", 3) or 0))
+        few_shot_merged: list[dict[str, str]] = []
+        seen_few_shot: set[str] = set()
+        few_shot_limit = max_few_shot * len(segments)
+        if max_few_shot > 0:
+            for seg in segments:
+                for ex in seg.get("few_shot_examples") or ():
+                    if not isinstance(ex, dict):
+                        continue
+                    src_key = str(ex.get("source_text") or "").strip()
+                    if not src_key or src_key in seen_few_shot:
+                        continue
+                    seen_few_shot.add(src_key)
+                    few_shot_merged.append(dict(ex))
+                    if len(few_shot_merged) >= few_shot_limit:
+                        break
+                if len(few_shot_merged) >= few_shot_limit:
+                    break
         contexts = [seg.get("adjacent_context") or {} for seg in segments]
         context = {k: v for k, v in contexts[0].items() if k.startswith("prev_")}
         context.update({k: v for k, v in contexts[-1].items() if k.startswith("next_")})
@@ -176,6 +194,7 @@ def translate_prose_groups(
             "protected_tokens": protected + marker_tokens,
             "named_entities": list(dict.fromkeys(entities)),
             "glossary_hits": hits,
+            "few_shot_examples": few_shot_merged,
             "adjacent_context": context,
         }
         try:

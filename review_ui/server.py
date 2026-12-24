@@ -321,8 +321,18 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
-            reval = store.revalidate_pending()
-            self._send_json({**res, "stats": kb.stats(), "revalidation": reval})
+            reval = store.revalidate_pending(mark_clean_resolved=True)
+            queue = store.get_queue()
+            self._send_json({
+                **res,
+                "stats": kb.stats(),
+                "revalidation": reval,
+                "queue_stats": {
+                    "total": queue["total"],
+                    "resolved": queue["resolved"],
+                    "pending": queue["pending"],
+                },
+            })
             return
 
         if path == "/api/revalidate":

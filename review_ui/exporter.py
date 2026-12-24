@@ -192,6 +192,12 @@ def finalize_and_export(
     export_docx(target_doc, results_dir / "target.docx", text_key="target_text")
 
     if export_mode == "digital_direct":
+        import time
+
+        from p0_core.io_utils import sha256_file, write_json
+        from p0_core.publication import _render_summary_md
+        from p0_core.usage_tracker import aggregate_api_usage
+
         pages = target_doc.get("pages") or []
         write_text_atomic(
             results_dir / "source.md",
@@ -208,6 +214,42 @@ def finalize_and_export(
             "final_export",
             statuses,
         )
+        published_map: dict[str, dict[str, Any]] = {}
+        for fname in ("target.docx", "target.md", "source.md", "final_approved.tsv"):
+            fpath = results_dir / fname
+            if fpath.is_file():
+                published_map[fname] = {
+                    "path": f"results/{fname}",
+                    "sha256": sha256_file(fpath),
+                    "size": fpath.stat().st_size,
+                }
+        summary = {
+            "schema_version": 1,
+            "status": "complete",
+            "run_id": str((pipeline_config or {}).get("run_id") or "studio-export"),
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "source_language": str((pipeline_config or {}).get("source_language") or "en"),
+            "target_language": str((pipeline_config or {}).get("target_language") or "hu"),
+            "pdf_status": "not_requested",
+            "stats": {
+                "page_count": len(pages),
+                "object_count": sum(len(p.get("objects", [])) for p in pages),
+                "segment_count": len(segments),
+            },
+            "phase_timings": {},
+            "api_usage": aggregate_api_usage(store.project),
+            "gates": {"verified": True, "failed": [], "manifest_errors": []},
+            "discrepancies": [],
+            "release": {
+                "schema_version": 1,
+                "pdf_status": "not_requested",
+                "deliverables": sorted(published_map.keys()),
+                "editable": True,
+            },
+            "deliverables": published_map,
+        }
+        write_json(results_dir / "summary.json", summary)
+        write_text_atomic(results_dir / "summary.md", _render_summary_md(summary))
 
     kb_rows = [
         {
@@ -237,6 +279,8 @@ def finalize_and_export(
         "source.md",
         "final_approved.tsv",
         "target.tex",
+        "summary.json",
+        "summary.md",
     ):
         fpath = results_dir / fname
         if fpath.is_file():

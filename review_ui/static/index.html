@@ -280,7 +280,9 @@ function renderQueue() {
     const cls = "q-item" + (item.alignment_id === state.selectedId ? " selected" : "");
     const statusBadge = item.resolved
       ? `<span class="pill ok">saved</span>`
-      : `<span class="pill err">${item.issues.length || 1} issue</span>`;
+      : (item.issues.length
+        ? `<span class="pill err">${item.issues.length} issue</span>`
+        : `<span class="pill">pending</span>`);
     return `<div class="${cls}" data-id="${esc(item.alignment_id)}">
       <div class="q-top"><span>${esc(item.alignment_id)} · p.${item.page}</span>${statusBadge}</div>
       <div class="q-prev">${esc(item.source_preview)}</div>
@@ -639,6 +641,8 @@ window.submitPromo = async (kind) => {
   showToast(`Promoted ${kind} (${data.action}) · ${cleanCount} pending now clean`);
   closePromo();
   loadKbStats();
+  if (data.queue_stats) updateProgress(data.queue_stats.total, data.queue_stats.resolved);
+  loadQueue(true);
   runLiveValidate();
 };
 

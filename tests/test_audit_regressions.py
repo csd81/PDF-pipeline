@@ -2656,5 +2656,186 @@ class AuditRegressionTests(unittest.TestCase):
                 server.server_close()
 
 
+    def test_hungarian_ordinal_cross_refs_and_non_prefix_negation_do_not_false_flag(self):
+        from p0_core.quality.structural import StructuralValidator
+        from p0_core.semantic_qa import evaluate_semantic_qa, negation_mismatch
+
+        validator = StructuralValidator(source_locale="EN", target_locale="HU")
+        issues = validator.validate_segment(
+            "p1_b17",
+            "See Fig. 1 and equation (9) with 1,425 sweeps.",
+            "Lásd az 1. ábrát és a (9)-es egyenletet 1 425 futtatással.",
+        )
+        self.assertEqual(issues, ())
+        self.assertEqual(
+            validator.validate_segment(
+                "p1_b20",
+                "Using equations (1) and (2).",
+                "Az (1)-es és (2)-es egyenletet használva.",
+            ),
+            (),
+        )
+        self.assertEqual(
+            validator.validate_segment(
+                "p1_b21",
+                "Using equations (1) and (2).",
+                "Az 1. és a 2. egyenletet használva.",
+            ),
+            (),
+        )
+        self.assertEqual(
+            validator.validate_segment(
+                "p1_b35",
+                "We trained for 1,500 sweeps.",
+                "1.500 végigfutásra tanítottunk.",
+            ),
+            (),
+        )
+        self.assertFalse(
+            negation_mismatch(
+                "Non-linear units receive non-zero activations.",
+                "A nem lineáris egységek nem nulla aktivációkat kapnak.",
+            )
+        )
+        sem = evaluate_semantic_qa(
+            [{
+                "segment_id": "s1",
+                "source_text": "The error increases with non-zero inputs.",
+                "target_text": "A hiba növekszik nem nulla bemenetek esetén.",
+            }],
+            source_language="en",
+            target_language="hu",
+            config={"mock_mode": True},
+        )
+        self.assertTrue(sem["passed"], sem)
+
+    def test_prose_group_merges_few_shot_examples_across_members(self):
+        from p6_translate.prose_groups import translate_prose_groups
+
+        pending = [
+            (0, {
+                "segment_id": "s1", "page": 1, "kind": "paragraph",
+                "source_text": "First part of",
+                "few_shot_examples": [{"source_text": "Ex 1", "approved_target": "Példa 1"}],
+            }),
+            (1, {
+                "segment_id": "s2", "page": 1, "kind": "paragraph",
+                "source_text": "the sentence.",
+                "few_shot_examples": [{"source_text": "Ex 2", "approved_target": "Példa 2"}],
+            }),
+        ]
+        seen: list[list[dict[str, str]]] = []
+
+        def fake_translate(seg, glossary):
+            seen.append(list(seg.get("few_shot_examples") or []))
+            return "[[SEG0]]Első rész[[/SEG0]] [[SEG1]]a mondatból.[[/SEG1]]"
+
+        targets: list[str | None] = [None, None]
+        with tempfile.TemporaryDirectory() as td:
+            translate_prose_groups(
+                pending, targets, fake_translate, {}, Path(td), {"few_shot_max_examples": 3},
+            )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual([e["source_text"] for e in seen[0]], ["Ex 1", "Ex 2"])
+
+    def test_promote_auto_resolves_clean_pending_row_for_finalize_export(self):
+        from p0_core.io_utils import write_json
+        from p0_core.review_tsv import write_review_tsv
+        from review_ui.knowledge_db import KnowledgeDB
+        from review_ui.store import ReviewStore
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            p3_dir = project / "project" / "artifacts" / "p3_document"
+            p6_dir = project / "project" / "artifacts" / "p6_translate"
+            for d in (review_dir, p3_dir, p6_dir):
+                d.mkdir(parents=True)
+            write_json(p3_dir / "document_model.json", {
+                "schema_version": 1,
+                "pages": [{
+                    "page": 1, "width": 595.0, "height": 842.0,
+                    "objects": [{"id": "p1_b1", "kind": "paragraph", "text": "The learning rate is 0.01."}],
+                }],
+            })
+            seg = {
+                "segment_id": "p1_b1", "page": 1, "section": "S",
+                "source_text": "The learning rate is 0.01.",
+                "target_text": "A tanulási sebesség 0,01.",
+                "glossary_hits": {},
+            }
+            write_json(p6_dir / "translation.json", {
+                "source_language": "en", "target_language": "hu", "glossary": {}, "segments": [seg],
+            })
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            write_review_tsv(tsv, [seg], "p6_translate", {"p1_b1": ("needs_review", "TERM_GLOSSARY_MISS")})
+
+            kb = KnowledgeDB(kb_dir=tmp / "kb")
+            store = ReviewStore(project, tsv_path=tsv, knowledge_db=kb)
+            kb.promote_variant("learning rate", "tanulási sebesség", domain="ml")
+            reval = store.revalidate_pending(mark_clean_resolved=True)
+            self.assertEqual(reval["now_clean_ids"], ["p1_b1:s1"])
+
+            exp = store.finalize_and_export()
+            self.assertTrue(exp["exported"])
+            self.assertTrue((project / "results" / "summary.json").is_file())
+            self.assertTrue((project / "results" / "summary.md").is_file())
+            self.assertIn("summary.json", {f["name"] for f in exp["files"]})
+
+    def test_mock_studio_upload_ignores_placeholder_translation_fidelity_issues(self):
+        import threading
+
+        from review_ui.server import create_server
+
+        source = (
+            "# Draft\n\n"
+            "See Fig. 1 and equation (9). Non-linear units are not zero.\n"
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            project.mkdir()
+            server = create_server(
+                project,
+                kb_dir=tmp / "kb",
+                workspaces_dir=tmp / "workspaces",
+                host="127.0.0.1",
+                port=0,
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                import base64
+                from urllib import request as urlrequest
+
+                req = urlrequest.Request(
+                    f"{base}/api/upload",
+                    data=json.dumps({
+                        "filename": "draft.md",
+                        "content_base64": base64.b64encode(source).decode("ascii"),
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlrequest.urlopen(req) as resp:
+                    job = json.loads(resp.read().decode("utf-8"))
+                deadline = time.monotonic() + 10.0
+                final = job
+                while time.monotonic() < deadline:
+                    with urlrequest.urlopen(f"{base}/api/job/{job['job_id']}") as resp:
+                        final = json.loads(resp.read().decode("utf-8"))
+                    if final["status"] in {"ready_for_review", "failed"}:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(final["status"], "ready_for_review", final)
+                self.assertTrue(Path(final["tsv_path"]).is_file())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+
 if __name__ == "__main__":
     unittest.main()

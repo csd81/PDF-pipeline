@@ -42,7 +42,8 @@ _LATEX_REF_RE = re.compile(r"\\(?:eq|auto|c|C|name|page)?ref\{([^}]+)\}")
 # Prose cross-references (English and Hungarian), including plural/list forms
 _REF_ID = r"[A-Z]?\d+(?:\.\d+)*(?:\.?[a-z])?"
 _REF_LIST_SEP = r"(?:,|and|&|or|és|vagy|illetve|–|—|-)(?:\s+(?:a|az|the))?"
-_REF_ITEM = rf"\(?{_REF_ID}\)?\.?"
+_HU_ORDINAL_SUFFIX = r"(?:-[a-záéíóöőúüű]{1,4})?"
+_REF_ITEM = rf"\(?{_REF_ID}\)?\.?{_HU_ORDINAL_SUFFIX}"
 _REF_IDS = (
     rf"{_REF_ITEM}"
     rf"(?:\s*{_REF_LIST_SEP}\s*{_REF_ITEM})*"
@@ -60,8 +61,8 @@ _EN_PRE_REF_RE = re.compile(
 )
 _HU_KIND = r"(?:ábr\w*|táblázat\w*|egyenlet\w*|szakasz\w*|fejezet\w*|függelék\w*|algoritmus\w*|tétel\w*|lemma\w*)"
 _HU_PROSE_REF_RE = re.compile(
-    rf"(?:\(?(?P<ids_pre>{_REF_IDS})\.?\s+(?P<kind_post>{_HU_KIND})\b"
-    rf"|\b(?P<kind_pre>{_HU_KIND})\s*\(?(?P<id_post>{_REF_ID})\)?\.?)",
+    rf"(?:(?P<ids_pre>{_REF_IDS})\s+(?P<kind_post>{_HU_KIND})\b"
+    rf"|\b(?P<kind_pre>{_HU_KIND})\s*\(?(?P<id_post>{_REF_ID})\)?\.?{_HU_ORDINAL_SUFFIX})",
     re.IGNORECASE,
 )
 _REF_KIND_PREFIXES: tuple[tuple[str, str], ...] = (
@@ -145,13 +146,14 @@ _REF_KIND_CANONICAL: dict[str, str] = {
 
 def _normalize_number(raw: str, *, locale: str) -> str:
     """Normalize EN/HU numeric strings into a canonical comparable form."""
+    loc = str(locale or "en").strip().lower()
     cleaned = (
         raw.translate(_SIGN_TRANSLATION)
         .replace("\u00a0", "")
         .replace("\u202f", "")
         .replace(" ", "")
     )
-    if locale == "hu":
+    if loc == "hu":
         # Hungarian: '.' is thousands separator (e.g., 1.000), ',' is decimal separator (e.g., 3,14).
         if "," in cleaned and "." in cleaned:
             cleaned = cleaned.replace(".", "").replace(",", ".")
@@ -189,6 +191,7 @@ def _normalize_unit(unit: str | None) -> str:
 def _extract_prose_numbers_and_units(
     text: str, *, locale: str
 ) -> Counter[tuple[str, str]]:
+    loc = str(locale or "en").strip().lower()
     masked = mask_math_spans(text)
     # Remove protected material and references so "Figure 3.2" or "[1]" is not a quantity.
     masked = _PLACEHOLDER_RE.sub(" ", masked)
@@ -200,7 +203,7 @@ def _extract_prose_numbers_and_units(
     masked = _HU_PROSE_REF_RE.sub(" ", masked)
     items: Counter[tuple[str, str]] = Counter()
     for match in _NUMBER_UNIT_RE.finditer(masked):
-        num = _normalize_number(match.group("num"), locale=locale)
+        num = _normalize_number(match.group("num"), locale=loc)
         unit = _normalize_unit(match.group("unit"))
         items[(num, unit)] += 1
     return items
@@ -233,11 +236,12 @@ def _canonical_ref_kind(raw: str) -> str:
 
 
 def _extract_cross_refs(text: str, *, locale: str) -> Counter[tuple[str, str]]:
+    loc = str(locale or "en").strip().lower()
     refs: Counter[tuple[str, str]] = Counter()
     for match in _LATEX_REF_RE.finditer(text):
         refs[("latex_ref", match.group(1).strip())] += 1
     masked = mask_math_spans(text)
-    if locale == "en":
+    if loc == "en":
         for pattern in (_EN_PROSE_REF_RE, _EN_PRE_REF_RE):
             for match in pattern.finditer(masked):
                 kind = _canonical_ref_kind(match.group("kind"))
@@ -560,6 +564,8 @@ class StructuralValidator:
     ) -> tuple[QualityIssue, ...]:
         """Run all deterministic segment-level structural checks."""
         issues: list[QualityIssue] = []
+        src_loc = str(self.source_locale or "en").strip().lower()
+        tgt_loc = str(self.target_locale or "hu").strip().lower()
         if self.check_placeholders:
             src_ph = _extract_placeholders(source_text)
             tgt_ph = _extract_placeholders(target_text)
@@ -608,9 +614,9 @@ class StructuralValidator:
                 )
         elided_ref_id: str | None = None
         if self.check_cross_references:
-            src_refs = _extract_cross_refs(source_text, locale=self.source_locale)
-            tgt_refs = _extract_cross_refs(target_text, locale=self.target_locale)
-            if (self.source_locale == "en" and self.target_locale == "hu"
+            src_refs = _extract_cross_refs(source_text, locale=src_loc)
+            tgt_refs = _extract_cross_refs(target_text, locale=tgt_loc)
+            if (src_loc == "en" and tgt_loc == "hu"
                     and src_refs != tgt_refs and not src_refs and sum(tgt_refs.values()) == 1):
                 (ref_kind, ref_id), _count = next(iter(tgt_refs.items()))
                 if ref_kind in {"table", "figure", "section", "equation"} and re.match(
@@ -645,15 +651,15 @@ class StructuralValidator:
                 number_source = re.sub(
                     rf"^\s*{re.escape(elided_ref_id)}(?=\s|$)", " ", source_text, count=1
                 )
-            src_nums = _extract_prose_numbers_and_units(number_source, locale=self.source_locale)
-            tgt_nums = _extract_prose_numbers_and_units(target_text, locale=self.target_locale)
+            src_nums = _extract_prose_numbers_and_units(number_source, locale=src_loc)
+            tgt_nums = _extract_prose_numbers_and_units(target_text, locale=tgt_loc)
             missing_counter, extra_counter = reconcile_numeric_deltas(
                 src_nums,
                 src_nums - tgt_nums,
                 tgt_nums - src_nums,
                 target_text,
-                target_lang=self.target_locale,
-                allow_number_words=(self.source_locale == "en" and self.target_locale == "hu"),
+                target_lang=tgt_loc,
+                allow_number_words=(src_loc == "en" and tgt_loc == "hu"),
                 number_of_key=lambda key: key[0] if key[1] == "" else None,
             )
             if missing_counter or extra_counter:
