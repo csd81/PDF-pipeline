@@ -4,7 +4,7 @@
 
 ## Current Architecture
 
-The pipeline uses **9 sequential phases** plus orchestrator-driven publication:
+The pipeline uses **9 dependency-scheduled phases** plus orchestrator-driven publication:
 
 | Phase | Responsibility | Main outputs |
 |---|---|---|
@@ -74,10 +74,10 @@ Publication lives in `p0_core/publication.py` and is invoked by `PhaseOrchestrat
 
 ## Verification Status
 
-- Test suite: **142 passed** (`python3 -m pytest -q`, ~28s).
+- Test suite: **180 passed** (`python3 -m pytest -q`, ~42s; benchmark tests load HuSpaCy when an available model is installed).
 - `tests/_fixtures.py` provides `fake_tex_compiler` for non-typesetting pipeline tests; tests asserting real LaTeX/PDF output still use Tectonic.
 - Minimal mock end-to-end run completes all 9 phases plus publication and writes `results/`.
-- Production Python source: ~860.7 KB across 132 files (under the 1 MB target).
+- Production Python source: ~976 KB across 136 files (under the 1 MB target); `benchmarks/` (~54 KB Python + 100 JSONL cases) and `review_ui/` (~77 KB Python + 33 KB HTML) are separate development tooling, not imported by production phases.
 
 ## Final Localized Fixes (2026-12-24)
 
@@ -166,7 +166,9 @@ Publication lives in `p0_core/publication.py` and is invoked by `PhaseOrchestrat
 - Default budget admission still permits one probe call when no cost estimate is configured; set `strict_budget_admission: true` or configure `estimated_call_cost_usd` / pricing + `llm_max_output_tokens` for strict pre-request admission.
 - Cross-branch concurrency now runs `p4_reconstruct -> p5_verify` concurrently with `p6_translate -> p8_proofread` via the dependency-driven ready-queue scheduler; `p7_figures` waits on p5+p6 and `p9_export` waits on p5+p7+p8. External LLM/vision calls inside phases remain bounded by the global `provider_max_workers` semaphore.
 - Real Tectonic integration tests are not yet separated into their own directory/suite; `tests/_fixtures.py` covers offline non-typesetting paths, but a few tests intentionally invoke the real engine.
-- No permanent EN–HU semantic regression corpus yet (meaning reversals, omissions, hallucinations, numeric/math corruption, terminology, style); current coverage is 142 pytest tests plus targeted smoke checks.
+- `benchmarks/dataset/` now provides a 100-case curated EN→HU QA benchmark (`gold_clean`, `semantic_defects`, `math_structure`, `terminology_hu`, `repair_traps`) for routing/calibration; it is not yet a full semantic corpus (meaning reversals, omissions, hallucinations, numeric/math corruption, terminology, style are covered in starter form only).
+- Deterministic baseline (100 cases, `--mode deterministic`, `--analyzer auto` with HuSpaCy available): routing accuracy 38.0%, critical miss rate 37.1% (26), over-flag rate 0.0% (0/30 gold), deterministic catch rate 95.7% (44/46), human review volume 36.0%. With the offline `--analyzer deterministic` fallback: routing accuracy 36.0%, critical miss rate 34.3% (24), over-flag rate 6.7% (2/30 gold), human review volume 40.0% — the two gold false positives expose suffix-stripper over-stripping/vowel-lengthening misses (`varianciáját`, `várható értékét` → `TERM_GLOSSARY_MISS`). HuSpaCy removes those false positives; single-segment `MQM_1000` still over-rejects repairable defects into review under the default chapter-oriented `QualityPolicy`. Production `p0_core/quality_adapter.py` still constructs the deterministic analyzer; wiring the shared auto resolver into production is pending.
+- `benchmarks/runner.py --mode full` wires `p0_core.semantic_qa` via `SemanticQAHook`; offline tests inject a fake judge, and CLI network runs are never used in tests.
 - Translation semantic evaluation is not cached/reused between p6 and p8 for unchanged segments.
 - Factual substitution detection remains heuristic; recommend `semantic_evaluate_all` or high sampling for scientific books.
 - Optional legacy/dead-code items in the reused quality package (`policy_digest`, optional spaCy backend, unused exports) and remaining large quality functions were intentionally left untouched.
@@ -292,4 +294,106 @@ Publication lives in `p0_core/publication.py` and is invoked by `PhaseOrchestrat
 - **Additional concurrency (latest):** semantic QA runs judge and reverse-translation pools concurrently; p2_vision streams each page's verifier call as its primary vision result completes; orchestrator uses dependency-driven ready-queue scheduling with `p6_translate` decoupled from `p5_verify` (`p6` reads `p3_document/document_model.json`); cross-branch failure preserves successful sibling commits for `--resume`.
 - **Sentence/paragraph assembly layer:** p6 now assembles contiguous prose segments into sentences/paragraphs before translation, fixing cross-page seams and line-fragment splits; assembled units carry `[[SEG#]]...[[/SEG#]]` segment markers (also protected in the payload) so translated prose maps back deterministically to original tagged segment IDs, with per-segment fallback when a provider drops markers. Prose is translated first against the prepared glossary, then remaining headings/captions/table cells are sent after prose. Translation segments retain `bbox`/`reading_order` for seam detection.
 - **Latest bug fixes:** CLI strong-provider initialization order fixed (no `UnboundLocalError`); p2 abort pools non-blocking; budget request estimate masks base64 image payloads; fallback verification records fallback decisions only when semantic QA passes; PDF diacritic check uses NFC normalization; structural cross-reference regex supports Hungarian subfigure forms (`1.a ábra`) without consuming trailing caption punctuation.
-- **Tests:** added unified p6 queue, batched p7, CPU worker, image-layer ownership, source font metadata, narrow font-family, parallel-pool parity/overlap, selective escalation, human review queue, CLI flag, streaming vision, concurrent semantic pools, cross-branch DAG overlap, branch failure/resume, and sentence-assembly mapping/fallback regressions (**142 tests total**).
+- **Tests:** added unified p6 queue, batched p7, CPU worker, image-layer ownership, source font metadata, narrow font-family, parallel-pool parity/overlap, selective escalation, human review queue, CLI flag, streaming vision, concurrent semantic pools, cross-branch DAG overlap, branch failure/resume, and sentence-assembly mapping/fallback regressions (**145 tests total**).
+
+## Translation batch fixes (2026-12-24)
+
+- Bumped p6 to version 7 so resume recomputes affected translations. Gaps in source indices separate groups, including when a table or human decision bypasses the prose queue.
+- Retained all group members' glossary hits, named entities and protected tokens. Context now points outside the group. Malformed or empty tagged responses trigger per-segment fallback.
+- Added three regression tests (`tests/test_prose_groups.py`); total suite **145 passed**. Provider, target-engine failure and CLI resume tests now isolate source compilation with the existing offline fixture. Real TeX integration tests still require Tectonic.
+
+## QA Benchmark Suite Integration (2026-12-24)
+
+- Imported `benchmarks_suite (2).zip` as `benchmarks/` (schema, cache, adapter, semantic hook, metrics, sweep, runner, five JSONL datasets) plus `tests/test_benchmarks.py`.
+- **Portability fix:** `benchmarks/metrics.py` escaped `\\` in the Markdown confusion-matrix header (Python 3.14 treats the previous `\ ` escape as a `SyntaxError`).
+- **Full-mode wiring fix:** `benchmarks/runner.py` now builds provider callables when `--strong-model` is supplied without `--model` (using it as the base model too) and hashes `SEMANTIC_JUDGE_SYSTEM` into the cache key; import ordering, unused imports, and remaining Ruff findings were cleaned.
+- **Offline safety:** tests use an injected fake judge; no test performs network calls. Generated benchmark cache/report outputs are git-ignored.
+- **Verification:** `python3 -m unittest -v tests/test_benchmarks.py` 9/9 pass; full suite **154 passed**; deterministic 100-case baseline with auto analyzer: routing accuracy 38.0%, critical miss rate 37.1% (26), over-flag rate 0.0% (0/30 gold), deterministic catch rate 95.7% (44/46); offline fallback: routing accuracy 36.0%, critical miss rate 34.3% (24), over-flag rate 6.7% (2/30 gold).
+
+### Analyzer Backend Integration (`benchmarks_suite (3).zip`)
+
+- **`benchmarks/adapter.py`:** added cached `resolve_hungarian_analyzer(backend="auto", model_name="hu_core_news_lg")`; `auto` reuses `HuSpaCyAnalyzer` when available and falls back to `DeterministicHungarianAnalyzer`; `huspacy` fails fast when unavailable; `deterministic` forces the offline stripper. The resolved analyzer instance is reused across evaluator calls.
+- **Cache isolation:** `compute_cache_key()` now includes `analyzer_id` (`huspacy:<model>` vs `deterministic`); `QualityEngineAdapter` exposes `analyzer_id`.
+- **CLI:** `benchmarks.runner eval` accepts `--analyzer auto|huspacy|deterministic` and `--huspacy-model` (default `hu_core_news_lg`).
+- **Tests:** added `test_analyzer_resolution_and_cache_key_isolation`; kept Python 3.14 escape fix, lint cleanup, and strong-model full-mode provider wiring from the prior integration.
+
+## Human Review Workbench Integration (2026-12-24)
+
+- Imported `review_ui_suite (1).zip`: `review_ui/` (`store.py`, `validator_api.py`, `server.py`, self-contained `static/index.html`) plus `tests/test_review_ui.py`.
+- **Workbench:** zero-dependency stdlib `ThreadingHTTPServer` (`python -m review_ui.server --project <workspace>`) with queue filters/search, aligned source/target view, protected-token and glossary badges, candidate word-level diff, live deterministic validation, PDF page snapshots, keyboard triage, atomic locked TSV saves, and optional `decisions.json` export.
+- **p6 candidate recording (cherry-picked onto current p6 v7):** `p6_translate/implementation.py` records `Worker Draft`, each `Repair #<n>`, and `Strong Model` candidates per flagged segment into `project/review/p6_translate_candidates.json`; the zip's stale copy of `p6_translate/implementation.py` was not used so the v7 grouping/parser fixes remain intact.
+- **Sentence-aligned TSV fix:** `p0_core/decisions.py:load_decisions` now groups reviewed-TSV rows per `source_object_ids`, joins proposals in row order only when every sentence row for that segment has a proposal, and skips partial segments fail-closed. Added `test_review_tsv_joins_all_sentence_proposals_per_segment` to `tests/test_audit_regressions.py`.
+- **Tooling hygiene:** removed unused lint suppressions and converted non-object JSON bodies to a caught `TypeError` in `review_ui/server.py`; verified embedded JavaScript with `node --check`.
+- **Verification:** `tests/test_review_ui.py` 4/4 pass, `tests/test_prose_groups.py` 3/3 pass, full suite **159 passed**.
+
+## Knowledge DB Promotion & Learned Few-Shot Wiring (2026-12-24)
+
+- Imported `review_ui_suite (2).zip`: added `review_ui/knowledge_db.py` (`KnowledgeDB`) with atomic locked writers for `glossary.tsv`, `accepted_variants.tsv`, `false_friends.tsv`, and deduplicated `learned_v1.jsonl`; wired into `ReviewStore.save_proposal()` (auto-log on save), `/api/knowledge-stats`, `/api/promote`, `--terminology-dir`/`--learned-jsonl`, and the in-page promotion bar/header KB counter.
+- Imported `learned_memory_wiring.zip`: added `p0_core/learned_memory.py` (token-overlap Jaccard retrieval over `learned_v1.jsonl`, exact-match/edited tie-breaks) and wired `few_shot_examples` injection through `p6_translate` (`_build_segments` + `translate`) into `p0_core/llm.py` `TRANSLATE_SYSTEM`/payload. Cherry-picked onto current p6 v7 so consecutive-index grouping, strict tagged parsing, group constraint aggregation, and candidate recording remain intact. Added `learned_jsonl`/`few_shot_max_examples` to p6 `CONFIG_KEYS`.
+- **Isolation fixes:** review UI tests now inject temp KnowledgeDB paths so tests never write into repository TSVs/`learned_v1.jsonl`; removed the test-generated learned file/lock; `benchmarks/schema.py` excludes `learned_*.jsonl` from benchmark-case validation (with regression test); added `*.lock` to `.gitignore`.
+- **Tests/docs:** `tests/test_learned_memory.py` (2), `tests/test_review_ui.py` (5), `tests/test_benchmarks.py` (10), `tests/test_architecture.py` (4) pass; full suite **163 passed**; `node --check` passes on the updated UI JavaScript. Updated `CONTRACT.md`.
+
+## Live Pending Re-validation & KB Redraft (2026-12-24)
+
+- Imported `review_ui_suite (3).zip`: `review_ui/validator_api.py` accepts `terminology_dir`; `ReviewStore` adds `revalidate_pending()` (re-checks unresolved TSV rows against promoted terminology) and `redraft_item()` (on-demand translation with latest KB glossary + `learned_v1.jsonl` few-shot examples, saves `Live Redraft (KB)` candidate, returns validation). `server.py` adds `POST /api/revalidate`, `POST /api/redraft`, revalidation summary on `/api/promote`, and optional `--model`/`--provider`/`--base-url`; the UI adds **Re-draft with KB** and promoted-rule clean-count toast.
+- Preserved earlier fixes during merge: kept temp KnowledgeDB paths in existing review UI tests (the archive reverted them and would pollute repository TSVs/learned JSONL), kept `TypeError` handling/lint cleanup in `server.py`, and kept all prior p6/benchmark/learned-memory integrations.
+- **Verification:** `tests/test_review_ui.py` 6/6 pass; full suite **164 passed**; `review_ui` Ruff clean; `node --check` passes on embedded UI JavaScript; no generated `.lock`/learned files left in the repository.
+
+## Page Stepper & Forward Propagation (2026-12-24)
+
+- Imported `page_stepper_suite.zip` and `review_ui_suite (4).zip`: added `review_ui/page_stepper.py` (`step_pages`, `lock_page_translations`, `interactive_review_barrier`) and its offline integration test `tests/test_page_stepper.py`; added `ReviewStore.propagate_fixes()`, `POST /api/propagate`, and the UI **Propagate Fix** action. `Propagated Fix (KB)` candidates can optionally auto-apply only when deterministic validation passes (`auto_apply_clean`).
+- **Strict barrier semantics:** `step_pages` translates the growing page window one page at a time, invokes the review handler on p6 flags, exports reviewed proposals into `decisions.json`, and locks each approved page's translations into `decisions.json` + `learned_v1.jsonl` before starting the next page; locked pages are reused verbatim while later pages receive updated terminology rules and few-shot memory. Final `p7`–`p9` publication runs unless `--skip-export` is passed.
+- **Merge hygiene:** preserved temp-KnowledgeDB isolation in `tests/test_page_stepper.py` and existing review UI tests (the archive's handler used the default repo KnowledgeDB and would pollute `learned_v1.jsonl`), kept the `TypeError`/lint fixes in `review_ui/server.py`, and removed unused imports plus fixed a loop-variable lambda binding in `page_stepper.py`.
+- **Verification:** `tests/test_review_ui.py` 7/7, `tests/test_page_stepper.py` 1/1, full suite **166 passed**; `review_ui` Ruff clean; embedded UI JavaScript passes `node --check`; no generated learned/lock files left in the repository. Chapter-wide cold draft followed by page review is not a separate driver mode yet (current stepper is strictly per-page).
+
+## Central Knowledge Home, Bulk Bitext & Multi-Format Studio (2026-12-24)
+
+- Imported `centralized_kb_suite.zip`: added `p0_core/knowledge_home.py` (central `<repo>/kb` with seeded `terminology/`, WAL SQLite + FTS5 BM25 memory, JSONL import, stats), updated `terminology_loader.kb_dir()` resolution, added `retrieve_central_few_shot()` with JSONL fallback, wired central FTS into `p6_translate` (`kb_dir`/`knowledge_db_path` keys), and routed `review_ui` KnowledgeDB promotions/saves into the central TSVs + `knowledge.sqlite3` tagged with `project_id`. Added `tests/test_knowledge_home.py`.
+- Imported `kb_ingest_suite.zip`: `p0_core/knowledge_home.py` now supports `trust_tier` (1 human, 2 curated, 3 bulk) with in-place migration, overwrite protection, batch upserts, trust-aware BM25 ordering, and tier stats; added `p0_core/kb_ingest.py` + CLI for `.tsv`/`.jsonl`/streaming `.tmx` with deterministic admission filters (math checked before numeric so math mismatches classify correctly) and `tests/test_kb_ingest.py`.
+- Imported `multiformat_studio_suite.zip`: added `p0_core/multiformat_ingest.py` (Markdown/TXT/DOCX → DocumentModel, direct `p3_document` seed, DOCX XML size/DTD guards), `review_ui/job_runner.py` (`UploadJobRunner` background draft + auto workspace switch), server `/api/upload` + `/api/job/<id>` + `--kb-dir` + optional `--project`, and UI drag/drop overlay/upload button/job banner; added `tests/test_multiformat_upload.py` plus a protected code/equation passthrough regression.
+- **Integration fixes:** made `resolve_knowledge_db_path()` side-effect free so read-only few-shot lookups do not seed `kb/` during tests; added temp `kb_dir` isolation to review/page-stepper tests; fixed p6 dispatch so protected segments (code/equations) are never sent to the translator; built full provider callables in `review_ui.server --model` so PDF uploads use vision/translation providers, not only digital formats; added `*-wal`/`*-shm` to `.gitignore`.
+- **Verification:** `tests/test_knowledge_home.py` 2/2, `tests/test_kb_ingest.py` 2/2, `tests/test_multiformat_upload.py` 3/3, `tests/test_review_ui.py` 7/7, full suite **173 passed**; no repo `kb/`, `.lock`, or generated learned files left behind; embedded UI JavaScript passes `node --check`.
+
+## Review UI / Knowledge Store Audit Fixes (2026-12-24)
+
+- **Server store race:** `ReviewHTTPServer.store` is lock-protected and `switch_workspace` swaps it under the same lock; each GET/POST request captures the active store once so saves/promotions/validation cannot mix old/new workspaces mid-request. Added regression `test_review_server_request_snapshots_store_across_workspace_switch`.
+- **Upload failure reporting:** `UploadJobRunner` now inspects `p6_translate_phase.run()` and `PhaseOrchestrator.run()` results, clears stale review TSVs before drafting, and reports `failed_phase` plus validator/QA/detail issue codes instead of a generic missing-provider error. Added regression `test_upload_job_reports_phase_failure_detail_and_discards_stale_tsv`.
+- **Central FTS in redraft:** `ReviewStore.redraft_item()` now calls `retrieve_central_few_shot()` with the Knowledge Home SQLite path and JSONL fallback, so bulk-imported/cross-project memories reach **Re-draft with KB** and **Propagate Fix**. Added regression `test_review_redraft_uses_central_sqlite_fts_examples`.
+- **Deterministic decisions export:** `export_decisions_json()` groups all comma-separated `source_object_ids` and sorts multi-sentence rows by numeric `:s<N>` suffix before joining. Added regression `test_review_export_decisions_sort_sentences_and_map_multi_source_ids`.
+- **SQLite connection lifetime:** `KnowledgeStore._connect()` is now a context manager that commits/rolls back and always closes the connection, preventing descriptor leaks during bulk ingest and per-segment lookups. Added regression `test_knowledge_store_closes_connection_after_context`.
+- **Verification:** full suite **178 passed**; `review_ui` and `knowledge_home.py` Ruff clean; no generated `kb/`/lock/learned files left in the repository.
+
+### Audit Fixes Patch Integration (`audit_fixes_patch.zip`)
+
+- **Pre-opened KnowledgeStore reuse:** `retrieve_central_few_shot(..., store=...)` accepts a pre-opened `KnowledgeStore`; `p6_translate.translate()` opens it once per run when `kb_dir/knowledge.sqlite3` exists instead of re-instantiating and re-running schema DDL per segment. `ReviewStore.redraft_item()` passes its existing `knowledge_db.sqlite_store`.
+- **Contracts:** added `kb_dir` to `p7_figures` and `p8_proofread` `CONFIG_KEYS` for consistent resume fingerprints.
+- **Benchmark cache lifetime:** `BenchmarkCache._connect()` is a context manager that commits/rolls back and always closes the SQLite connection.
+- **Review server:** kept lock-protected `store` property and per-request snapshot, plus added the `get_store()` accessor for compatibility.
+- **Preserved prior fixes:** kept multi-sentence sorted/multi-ID decisions export and central FTS redraft behavior (the archive's older `store.py` was not copied verbatim).
+- **Tests:** added `test_benchmark_cache_closes_connection_after_context` and `test_p6_translate_opens_knowledge_store_once_per_run`; full suite **180 passed**.
+
+## Studio Finalize/Export & Production HuSpaCy QA Integration (2026-12-24)
+
+- Imported the new functionality from `studio_export_and_huspacy.zip` without copying its stale snapshots of `review_ui/server.py` and `review_ui/store.py` (which would have reverted the locked store property/per-request snapshot, sorted multi-ID decisions export, and central FTS redraft reuse).
+- **DOCX export:** added `p0_core/docx_export.py` (`render_docx_bytes`, `export_docx`, zero-dependency OOXML via stdlib `zipfile`), with XML-illegal character stripping for PDF/OCR text and round-trip coverage through `multiformat_ingest`.
+- **Finalize & Export:** added `ReviewStore.finalize_and_export()` + `_assemble_export_document()`, `POST /api/export`, `GET /api/download/<filename>` (strict safe-basename allowlist; files must resolve directly inside `results/`), `pipeline_config` on `ReviewHTTPServer`, and the UI header button/export banner/download links. Hardening beyond the archive: unresolved flagged rows block finalization (400); only approved segments are locked into central SQLite KB Tier 1; full-pipeline runs fail closed with phase/issue detail instead of silently exporting drafts when orchestration fails; deliverable download names are regex-validated against quotes/control characters/path separators.
+- **Production HuSpaCy QA:** added `lru_cache`d `resolve_hungarian_analyzer()` in `p0_core/quality_adapter.py` (`auto|huspacy|deterministic`, shared with `benchmarks/adapter.py`) and wired it into both `TerminologyValidator`, `ChapterConsistencyAnalyzer`, and the chunked consistency path. Added `hungarian_analyzer`/`huspacy_model` to `p6_translate` and `p8_proofread` `CONFIG_KEYS`.
+- **Tests:** imported `tests/test_studio_export_and_analyzer.py` and added two hardening regressions (pending-review finalize block + approved-only KB lock; full-pipeline failure fails closed without deliverables or KB lock). `tests/test_studio_export_and_analyzer.py` 5/5 pass; full suite **185 passed**; changed files Ruff clean; embedded UI JavaScript passes `node --check`; no repo `kb/`, `.lock`, or generated learned files left behind.
+
+## Review/Studio/CLI Audit Fixes (2026-12-24)
+
+- **Contrastive draft preservation (findings 1 & 4):** `KnowledgeStore._upsert_one_conn()` now selects `draft_hu`/`approved_hu`/`was_edited` and preserves a prior edited draft when a Tier-1 re-lock supplies an empty draft; `ReviewStore.finalize_and_export()` passes the original machine draft from `translation.json` as `draft_hu` for approved segments. Regression tests: `test_knowledge_store_relock_preserves_contrastive_draft`, `test_review_finalize_preserves_contrastive_draft_in_kb`.
+- **Studio CLI propagation (finding 2):** extracted `p0_core.cli.build_llm_config()` and added `--strong-model`, `--strong-provider`, `--strong-base-url`, `--strong-api-key-env`, `--strong-api`, `--api-key-env`, `--api`, `--service-tier`, `--effort` to `review_ui.server`; verified `kb_dir` and strong-model callables reach both `server.pipeline_config` and `UploadJobRunner`. Regression: `test_review_server_cli_exposes_strong_and_provider_options`.
+- **Tracked redraft/propagate calls (finding 3):** `ReviewStore.redraft_item()` now uses `invoke_tracked_callable` (`phase="review_redraft"`) with a merged config (`run_id` default `review-ui`); `propagate_fixes()` forwards the server config to each worker; `/api/redraft` and `/api/propagate` pass `self.server.pipeline_config`. Regression: `test_review_redraft_and_propagate_use_tracked_callable_logging` verifies usage events and token/cost logging.
+- **Strong-model endpoint inheritance (finding 6):** when `--strong-model`/`--strong-*` resolves to the same provider as the main model, the shared config builder inherits the main custom `base_url`, `api_key_env`, and `api` instead of overwriting them with profile defaults; `--strong-api` works independently. Regression: `test_cli_strong_config_inherits_main_custom_endpoint_when_same_provider`.
+- **Finding 5 verification:** confirmed `_translate_prose_groups()` sets `targets[index]` for every prose segment (including tag-parse fallback), so `_translate_unified_and_repair()` skips them; non-paragraph segments keep `few_shot_examples` from `_build_segments()`; `_write_human_review()` delegates to `write_review_tsv()`/`align_sentences()` (sentence-aligned rows); `KnowledgeStore` holds no persistent connection (`_connect()` closes per operation). No code change required.
+- **Verification:** full suite **190 passed**; changed production/review files pass Ruff diagnostics introduced by this round; no generated `kb/`/lock/learned files left in the repository.
+
+## Modularization Refactor (2026-12-24)
+
+- **Review UI split:** `review_ui/store.py` now owns TSV/queue/candidate/decision storage and exposes public `read_rows`/`write_rows`/`save_candidate`; live redrafting and propagation moved to `review_ui/redraft.py`, finalize/export to `review_ui/exporter.py`. Kept the audit fixes during extraction (`config` forwarding through `redraft_item`/`propagate_fixes` into `invoke_tracked_callable`, original `draft_hu` preservation via `drafts_by_id`).
+- **TSV row SSOT:** added `row_segment_ids()` and `sentence_order()` to `p0_core/review_tsv.py`; `p0_core/decisions.py` now sorts multi-sentence proposals by `:s<N>`, and `review_ui/store.py`/`exporter.py` reuse the same helpers. Added regression `test_review_tsv_out_of_order_sentence_rows_join_in_sentence_order`.
+- **Shared provider CLI:** added `add_provider_args()` and `build_provider_config()` to `p0_core/llm.py` (including the same-provider strong-model endpoint/key inheritance fix); both `p0_core/cli.py` and `review_ui/server.py` use them. Studio server promotes a strong-only model to main model when `--model` is omitted.
+- **p6 prose split:** extracted `_SEG_TAG_RE`/`_assemble_prose_groups`/`_parse_tagged_translation`/`_translate_prose_groups` into `p6_translate/prose_groups.py` with backward-compatible aliases in `implementation.py`; bound the `attempt` loop variable in the repair closure.
+- **Terminology split:** moved KB dataclasses/loaders to `p0_core/quality/terminology_kb.py` and analyzers/suffix helpers to `p0_core/quality/morphology.py`; `terminology.py` keeps the validator and re-exports all old public/private names for compatibility.
+- **Verification:** full suite **191 passed**; refactored files pass Ruff except three pre-existing `TRY004` diagnostics in `p0_core/llm.py`; no generated `kb/`/lock/learned files left in the repository.

@@ -16,7 +16,17 @@ DEFAULT_KB_DIR = Path(__file__).resolve().parent / "terminology"
 
 def kb_dir(config: Mapping[str, Any]) -> Path:
     raw_dir = config.get("terminology_dir")
-    return Path(str(raw_dir)) if raw_dir else DEFAULT_KB_DIR
+    if raw_dir:
+        return Path(str(raw_dir))
+    import os
+
+    from p0_core.knowledge_home import DEFAULT_KB_HOME, resolve_central_terminology_dir
+    if config.get("kb_dir") or os.environ.get("PIPELINE_KB_DIR", "").strip():
+        return resolve_central_terminology_dir(config)
+    central_term = DEFAULT_KB_HOME / "terminology"
+    if central_term.is_dir():
+        return central_term
+    return DEFAULT_KB_DIR
 
 
 def terminology_input_files(config: Mapping[str, Any]) -> list[Path]:

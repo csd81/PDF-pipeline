@@ -16,6 +16,7 @@ CONFIG_KEYS: tuple[str, ...] = (
     "mock_mode",
     "min_readable_font_size",
     "terminology_dir",
+    "kb_dir",
     "terminology_domain",
     "cpu_max_workers",
     "pages",

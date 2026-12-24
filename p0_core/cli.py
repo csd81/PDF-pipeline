@@ -8,9 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from p0_core.io_utils import read_json
-from p0_core.llm import build_provider_callables, provider_profile
-from p0_core.page_selection import parse_page_selection
+from p0_core.llm import (
+    add_provider_args,
+    build_provider_callables,
+    build_provider_config,
+)
 from p0_core.orchestrator import PhaseOrchestrator
+from p0_core.page_selection import parse_page_selection
 from p0_core.usage_tracker import DEFAULT_MAX_WORKERS
 
 
@@ -51,27 +55,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--first-page", action="store_true",
         help="Process only the first page of the PDF (same as --pages 1)",
     )
-    parser.add_argument("--model", default=None, help="LLM model name for provider-backed translation/vision/proofreading")
     parser.add_argument("--human-fallback", choices=["human", "strong"], default=None,
                         help="Where unresolved flagged sentences go: human review queue (default) or strong-model fallback")
-    parser.add_argument("--strong-model", default=None,
-                        help="Optional stronger model for selectively escalating ambiguous/flagged translation blocks")
-    parser.add_argument("--strong-provider", choices=["openai", "openrouter"], default=None,
-                        help="Provider backend for the strong escalation model (default: same as main provider)")
-    parser.add_argument("--strong-base-url", default=None, help="Base URL for the strong escalation model")
-    parser.add_argument("--strong-api-key-env", default=None,
-                        help="Environment variable holding the strong model API key")
-    parser.add_argument("--strong-api", choices=["responses", "chat"], default=None,
-                        help="API surface for the strong escalation model")
-    parser.add_argument("--base-url", default=None, help="OpenAI-compatible API base URL")
-    parser.add_argument(
-        "--provider", choices=["openai", "openrouter"], default=None,
-        help="LLM provider backend (default: openai unless --base-url is set)",
-    )
-    parser.add_argument("--api-key-env", default=None, help="Environment variable holding the API key")
-    parser.add_argument("--api", choices=["responses", "chat"], default=None, help="API surface (default: responses for openai, chat for openrouter)")
-    parser.add_argument("--service-tier", default=None, help="Provider service tier (default: flex for openai; unused for openrouter)")
-    parser.add_argument("--effort", default=None, help="Reasoning effort (default: low for openai; optional for openrouter)")
+    add_provider_args(parser)
     parser.add_argument("--provider-max-workers", type=int, default=DEFAULT_MAX_WORKERS,
                         help=f"Max concurrent provider calls within a phase (default: {DEFAULT_MAX_WORKERS})")
     parser.add_argument("--budget-usd", type=float, default=None, help="Optional hard API budget ceiling in USD")
@@ -83,8 +69,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-price-per-million", type=float, default=None, help="LLM output price per million tokens (USD)")
     parser.add_argument("--cached-input-price-per-million", type=float, default=None,
                         help="LLM cached-input price per million tokens (USD)")
-    parser.add_argument("--max-output-tokens", "--llm-max-output-tokens", dest="llm_max_output_tokens",
-                        type=int, default=None, help="Maximum output tokens per LLM call")
     parser.add_argument("--mock-mode", action="store_true", help="Offline skeleton mode (placeholder translation, pass-through proofreading, native vision fallback)")
     parser.add_argument("--reverse-translation", action="store_true", help="Enable targeted reverse-translation QA with the configured model")
     parser.add_argument("--no-glossary-mining", action="store_true", help="Disable automatic document glossary mining")
@@ -124,64 +108,13 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
             raise SystemExit(str(exc)) from exc
     if args.mock_mode:
         config["mock_mode"] = True
-    if args.base_url:
-        config["llm_base_url"] = args.base_url
-    provider = args.provider or ("openai-compatible" if args.base_url else "openai")
-    profile = provider_profile(provider)
-    if args.model and not args.mock_mode:
-        config["llm_model"] = args.model
-    if getattr(args, "strong_model", None) and not args.mock_mode:
-        config["llm_strong_model"] = args.strong_model
-        if (getattr(args, "strong_provider", None) or getattr(args, "strong_base_url", None)
-                or getattr(args, "strong_api_key_env", None) or getattr(args, "strong_api", None)):
-            strong_provider = args.strong_provider or provider
-            strong_profile = provider_profile(strong_provider)
-            config["llm_strong_provider"] = strong_provider
-            if args.strong_base_url:
-                config["llm_strong_base_url"] = args.strong_base_url
-            elif strong_profile.get("base_url"):
-                config["llm_strong_base_url"] = strong_profile["base_url"]
-            if args.strong_api_key_env:
-                config["llm_strong_api_key_env"] = args.strong_api_key_env
-            elif strong_profile.get("api_key_env"):
-                config["llm_strong_api_key_env"] = strong_profile["api_key_env"]
-            config["llm_strong_api"] = args.strong_api or strong_profile.get("api") or "chat"
-    if args.model and not args.mock_mode:
-        config["llm_provider"] = provider
-        if args.base_url:
-            config["llm_base_url"] = args.base_url
-        elif profile.get("base_url"):
-            config["llm_base_url"] = profile["base_url"]
-        if args.api_key_env:
-            config["llm_api_key_env"] = args.api_key_env
-        elif profile.get("api_key_env"):
-            config["llm_api_key_env"] = profile["api_key_env"]
-        api = args.api or profile.get("api") or "chat"
-        config["llm_api"] = api
-        if args.service_tier is not None:
-            service_tier = args.service_tier
-        elif api == "responses":
-            service_tier = profile.get("service_tier")
-        else:
-            service_tier = ""
-        if service_tier:
-            config["llm_service_tier"] = service_tier
-        effort = args.effort if args.effort is not None else profile.get("effort")
-        if effort:
-            config["llm_effort"] = effort
-    else:
-        if args.service_tier is not None:
-            config["llm_service_tier"] = args.service_tier
-        if args.effort is not None:
-            config["llm_effort"] = args.effort
+    config.update(build_provider_config(args))
     if args.budget_usd is not None:
         config["budget_usd"] = args.budget_usd
     if args.estimated_call_cost_usd is not None:
         config["estimated_call_cost_usd"] = args.estimated_call_cost_usd
     if args.strict_budget_admission:
         config["strict_budget_admission"] = True
-    if args.llm_max_output_tokens is not None:
-        config["llm_max_output_tokens"] = args.llm_max_output_tokens
     pricing: dict[str, float] = {}
     if args.input_price_per_million is not None:
         pricing["input"] = args.input_price_per_million

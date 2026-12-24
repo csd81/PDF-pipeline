@@ -2064,5 +2064,597 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(list(project.glob(".results.staging-*")), [])
 
 
+    def test_review_tsv_joins_all_sentence_proposals_per_segment(self):
+        from p0_core.decisions import load_decisions
+        from p0_core.review_tsv import REVIEW_TSV_COLUMNS
+
+        header = "\t".join(REVIEW_TSV_COLUMNS)
+        rows = [
+            ["p1_b1:s1", "p1_b1", "1", "Methods", "First sentence.", "Első mondat.",
+             "p6_translate", "needs_review", "semantic_evaluator_issue", "Első mondat javítva."],
+            ["p1_b1:s2", "p1_b1", "1", "Methods", "Second sentence.", "Második mondat.",
+             "p6_translate", "needs_review", "semantic_evaluator_issue", "Második mondat javítva."],
+            ["p2_b1:s1", "p2_b1", "2", "Methods", "Partial.", "Részleges.",
+             "p6_translate", "needs_review", "semantic_evaluator_issue", "Részleges javítás."],
+            ["p2_b1:s2", "p2_b1", "2", "Methods", "Unedited.", "Szerkesztetlen.",
+             "p6_translate", "needs_review", "semantic_evaluator_issue", ""],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            project = Path(td)
+            tsv = project / "reviewed.tsv"
+            tsv.write_text(
+                "\n".join("\t".join(row) for row in [header.split("\t"), *rows]) + "\n",
+                encoding="utf-8",
+            )
+            (project / "decisions.json").write_text(
+                json.dumps({"p1_b1": "Első mondat. Második mondat."}),
+                encoding="utf-8",
+            )
+            decisions = load_decisions(project, {"review_tsv_path": str(tsv)})
+        self.assertEqual(
+            decisions["p1_b1"],
+            "Első mondat javítva. Második mondat javítva.",
+        )
+        self.assertNotIn("p2_b1", decisions)
+
+    def test_review_tsv_out_of_order_sentence_rows_join_in_sentence_order(self):
+        from p0_core.decisions import load_decisions
+        from p0_core.review_tsv import REVIEW_TSV_COLUMNS
+
+        header = "\t".join(REVIEW_TSV_COLUMNS)
+        rows = [
+            ["p1_b1:s2", "p1_b1", "1", "Methods", "Second sentence.", "Második mondat.",
+             "p6_translate", "needs_review", "semantic_evaluator_issue", "Második mondat javítva."],
+            ["p1_b1:s1", "p1_b1", "1", "Methods", "First sentence.", "Első mondat.",
+             "p6_translate", "needs_review", "semantic_evaluator_issue", "Első mondat javítva."],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            project = Path(td)
+            tsv = project / "reviewed.tsv"
+            tsv.write_text(
+                "\n".join("\t".join(row) for row in [header.split("\t"), *rows]) + "\n",
+                encoding="utf-8",
+            )
+            decisions = load_decisions(project, {"review_tsv_path": str(tsv)})
+        self.assertEqual(
+            decisions["p1_b1"],
+            "Első mondat javítva. Második mondat javítva.",
+        )
+
+    def test_review_server_request_snapshots_store_across_workspace_switch(self) -> None:
+        from urllib import request as urlrequest
+
+        from review_ui.server import create_server
+
+        def make_project(name: str, count: int) -> tuple[Path, Path]:
+            project = tmp / name
+            review_dir = project / "project" / "review"
+            review_dir.mkdir(parents=True, exist_ok=True)
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            header = (
+                "alignment_id\tsource_object_ids\tpage\tsection\tsource_text\ttarget_text\t"
+                "stage\tqa_status\treview_comment\tproposed_target_text"
+            )
+            rows = [
+                header,
+                *[
+                    f"s{i}:s1\ts{i}\t1\t\tSource {i}\tTarget {i}\tp6_translate\tneeds_review\tcheck\t"
+                    for i in range(1, count + 1)
+                ],
+            ]
+            tsv.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            return project, tsv
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            proj_a, tsv_a = make_project("a", 2)
+            proj_b, tsv_b = make_project("b", 1)
+            server = create_server(
+                proj_a,
+                tsv_path=tsv_a,
+                kb_dir=tmp / "kb",
+                workspaces_dir=tmp / "workspaces",
+                host="127.0.0.1",
+                port=0,
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                old_store = server.store
+                original_save = old_store.save_proposal
+                switched = {"done": False}
+
+                def save_and_switch(alignment_id: str, proposed: str) -> dict[str, object]:
+                    result = original_save(alignment_id, proposed)
+                    if not switched["done"]:
+                        switched["done"] = True
+                        server.switch_workspace(proj_b, tsv_b)
+                    return result
+
+                old_store.save_proposal = save_and_switch  # type: ignore[method-assign]
+                req = urlrequest.Request(
+                    f"{base}/api/save",
+                    data=json.dumps(
+                        {"alignment_id": "s1:s1", "proposed_target_text": "Javított."}
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlrequest.urlopen(req) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(switched["done"])
+                # The in-flight request must finish against the store it started with.
+                self.assertEqual(payload["stats"]["total"], 2)
+                self.assertEqual(server.store.project, proj_b.resolve())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_upload_job_reports_phase_failure_detail_and_discards_stale_tsv(self) -> None:
+        from types import SimpleNamespace
+
+        from p0_core.gates import GateReport
+        from p0_core.phase_contract import PhaseResult
+        from review_ui.job_runner import UploadJobRunner
+
+        class FakeUuid:
+            hex = "jobfixed01"
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            workspaces = tmp / "workspaces"
+            runner = UploadJobRunner(workspaces, base_config={"mock_mode": True})
+            stale_tsv = workspaces / "doc_jobfixed01" / "project" / "review" / "p6_translate_human_review.tsv"
+            stale_tsv.parent.mkdir(parents=True, exist_ok=True)
+            stale_tsv.write_text("stale\n", encoding="utf-8")
+            gate = GateReport.from_reports(
+                "p6_translate",
+                {"status": "failed", "passed": False,
+                 "issues": [{"code": "translation_provider_missing"}]},
+                {"status": "passed", "passed": True, "issues": []},
+            )
+            failed = PhaseResult(phase="p6_translate", passed=False, gate=gate)
+            with patch("review_ui.job_runner.uuid.uuid4", return_value=FakeUuid()), patch(
+                "review_ui.job_runner.p6_translate_phase.run", return_value=failed
+            ):
+                job = runner.submit_upload("doc.md", b"# Title\n\nHello world.")
+                deadline = time.monotonic() + 5.0
+                final = runner.get_job(job["job_id"])
+                while time.monotonic() < deadline and final is not None and final["status"] in {
+                    "queued", "ingesting", "translating"
+                }:
+                    time.sleep(0.02)
+                    final = runner.get_job(job["job_id"])
+            self.assertIsNotNone(final)
+            assert final is not None
+            self.assertEqual(final["status"], "failed")
+            self.assertEqual(final["stage"], "Translation failed")
+            self.assertIn("translation_provider_missing", final["error"])
+            self.assertFalse(stale_tsv.exists())
+
+            class FakeOrchestrator:
+                def __init__(self, *args: object, **kwargs: object) -> None:
+                    pass
+
+                def run(self) -> object:
+                    return SimpleNamespace(
+                        passed=False,
+                        failed_phase="p1_extract",
+                        status="validation_failed",
+                        records=[
+                            SimpleNamespace(
+                                phase="p1_extract",
+                                issues=[{"code": "PDF_ENCRYPTED"}],
+                            )
+                        ],
+                        results=[],
+                    )
+
+            class FakePdfUuid:
+                hex = "jobfixed02"
+
+            pdf_runner = UploadJobRunner(tmp / "pdf_workspaces", base_config={"mock_mode": True})
+            with patch("review_ui.job_runner.uuid.uuid4", return_value=FakePdfUuid()), patch(
+                "review_ui.job_runner.PhaseOrchestrator", FakeOrchestrator
+            ):
+                pdf_job = pdf_runner.submit_upload("doc.pdf", b"%PDF-1.4\n")
+                deadline = time.monotonic() + 5.0
+                pdf_final = pdf_runner.get_job(pdf_job["job_id"])
+                while time.monotonic() < deadline and pdf_final is not None and pdf_final["status"] in {
+                    "queued", "ingesting", "translating"
+                }:
+                    time.sleep(0.02)
+                    pdf_final = pdf_runner.get_job(pdf_job["job_id"])
+            self.assertIsNotNone(pdf_final)
+            assert pdf_final is not None
+            self.assertEqual(pdf_final["status"], "failed")
+            self.assertEqual(pdf_final["stage"], "Failed at p1_extract")
+            self.assertIn("PDF_ENCRYPTED", pdf_final["error"])
+
+    def test_review_redraft_uses_central_sqlite_fts_examples(self) -> None:
+        from p0_core.review_tsv import REVIEW_TSV_COLUMNS
+        from review_ui.knowledge_db import KnowledgeDB
+        from review_ui.store import ReviewStore
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            review_dir.mkdir(parents=True)
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            header = "\t".join(REVIEW_TSV_COLUMNS)
+            row = [
+                "p1_b1:s1", "p1_b1", "1", "Methods",
+                "Regularization reduces variance at the cost of a small bias.",
+                "A regularizáció kis elfogultsággal csökkenti a varianciát.",
+                "p6_translate", "needs_review", "false_friend", "",
+            ]
+            tsv.write_text(header + "\n" + "\t".join(row) + "\n", encoding="utf-8")
+            kb = KnowledgeDB(
+                kb_dir=tmp / "kb",
+                learned_jsonl=tmp / "kb" / "learned_v1.jsonl",
+            )
+            kb.sqlite_store.record_example(
+                source_en="Regularization reduces variance at the cost of a small bias.",
+                draft_hu="A regularizáció kis elfogultsággal csökkenti a varianciát.",
+                approved_hu="A regularizáció kis torzítás árán csökkenti a varianciát.",
+                domain="ml",
+            )
+            store = ReviewStore(project, tsv_path=tsv, knowledge_db=kb)
+            captured: dict[str, object] = {}
+
+            def fake_translator(segment: dict[str, object], glossary: object = None) -> str:
+                captured["few_shot"] = segment.get("few_shot_examples")
+                return "A regularizáció kis torzítás árán csökkenti a varianciát."
+
+            store.redraft_item("p1_b1:s1", fake_translator)
+            few_shot = captured.get("few_shot")
+            self.assertIsInstance(few_shot, list)
+            assert isinstance(few_shot, list)
+            self.assertGreaterEqual(len(few_shot), 1)
+            self.assertIn("torzítás", few_shot[0]["approved_target"])
+            self.assertIn("elfogultsággal", few_shot[0]["rejected_draft"])
+
+    def test_review_export_decisions_sort_sentences_and_map_multi_source_ids(self) -> None:
+        from p0_core.review_tsv import REVIEW_TSV_COLUMNS
+        from review_ui.knowledge_db import KnowledgeDB
+        from review_ui.store import ReviewStore
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            review_dir.mkdir(parents=True)
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            rows = [
+                ["p1_b1:s2", "p1_b1", "1", "", "Second.", "Második.", "p6_translate",
+                 "needs_review", "check", "Második javítva."],
+                ["p1_b1:s1", "p1_b1", "1", "", "First.", "Első.", "p6_translate",
+                 "needs_review", "check", "Első javítva."],
+                ["p2_b1:s1", "p2_b1,p2_b2", "2", "", "Shared.", "Közös.", "p6_translate",
+                 "needs_review", "check", "Közös javítva."],
+            ]
+            tsv.write_text(
+                "\t".join(REVIEW_TSV_COLUMNS) + "\n"
+                + "\n".join("\t".join(r) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+            store = ReviewStore(
+                project,
+                tsv_path=tsv,
+                knowledge_db=KnowledgeDB(kb_dir=tmp / "kb"),
+            )
+            store.export_decisions_json()
+            decisions = json.loads((project / "decisions.json").read_text(encoding="utf-8"))
+            self.assertEqual(decisions["p1_b1"], "Első javítva. Második javítva.")
+            self.assertEqual(decisions["p2_b1"], "Közös javítva.")
+            self.assertEqual(decisions["p2_b2"], "Közös javítva.")
+
+    def test_knowledge_store_closes_connection_after_context(self) -> None:
+        import sqlite3
+
+        from p0_core.knowledge_home import KnowledgeStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = KnowledgeStore(Path(td) / "knowledge.sqlite3")
+            with store._connect() as conn:
+                self.assertEqual(conn.execute("SELECT 1").fetchone()[0], 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
+    def test_benchmark_cache_closes_connection_after_context(self) -> None:
+        import sqlite3
+
+        from benchmarks.cache import BenchmarkCache
+
+        with tempfile.TemporaryDirectory() as td:
+            cache = BenchmarkCache(Path(td) / "cache.sqlite3")
+            with cache._connect() as conn:
+                self.assertEqual(conn.execute("SELECT 1").fetchone()[0], 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
+    def test_p6_translate_opens_knowledge_store_once_per_run(self) -> None:
+        from p0_core.knowledge_home import KnowledgeStore as RealKnowledgeStore
+        from p0_core.io_utils import write_json
+        from p6_translate.implementation import translate
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            p3_dir = project / "project" / "artifacts" / "p3_document"
+            p3_dir.mkdir(parents=True)
+            write_json(
+                p3_dir / "document_model.json",
+                {
+                    "schema_version": 1,
+                    "source_sha256": "abc123",
+                    "page_count": 1,
+                    "pages": [
+                        {
+                            "page": 1,
+                            "width": 595.0,
+                            "height": 842.0,
+                            "objects": [
+                                {
+                                    "id": "p1_b1",
+                                    "kind": "paragraph",
+                                    "section": "Methods",
+                                    "text": "The first sample sentence.",
+                                    "bbox": [36.0, 36.0, 500.0, 100.0],
+                                    "reading_order": 1,
+                                },
+                                {
+                                    "id": "p1_b2",
+                                    "kind": "paragraph",
+                                    "section": "Methods",
+                                    "text": "The second sample sentence.",
+                                    "bbox": [36.0, 110.0, 500.0, 180.0],
+                                    "reading_order": 2,
+                                },
+                            ],
+                        }
+                    ],
+                },
+            )
+            kb_dir = tmp / "kb"
+            RealKnowledgeStore(kb_dir / "knowledge.sqlite3")
+            out_dir = tmp / "out"
+            out_dir.mkdir()
+            init_calls: list[str] = []
+
+            class CountingKnowledgeStore(RealKnowledgeStore):
+                def __init__(self, *args: object, **kwargs: object) -> None:
+                    init_calls.append(str(args[0]) if args else "")
+                    super().__init__(*args, **kwargs)
+
+            with patch("p0_core.knowledge_home.KnowledgeStore", CountingKnowledgeStore):
+                result = translate(
+                    project,
+                    out_dir,
+                    {
+                        "mock_mode": True,
+                        "kb_dir": str(kb_dir),
+                        "max_repair_attempts": 0,
+                    },
+                )
+            self.assertTrue(result["passed"])
+            self.assertEqual(len(init_calls), 1)
+
+    def test_knowledge_store_relock_preserves_contrastive_draft(self) -> None:
+        from p0_core.knowledge_home import KnowledgeStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = KnowledgeStore(Path(td) / "knowledge.sqlite3")
+            store.record_example(
+                source_en="Regularization reduces variance.",
+                draft_hu="A regularizáció növeli a varianciát.",
+                approved_hu="A regularizáció csökkenti a varianciát.",
+                domain="ml",
+                trust_tier=1,
+            )
+            action = store.record_examples_batch(
+                [{
+                    "source_en": "Regularization reduces variance.",
+                    "approved_hu": "A regularizáció csökkenti a varianciát.",
+                    "draft_hu": "",
+                    "domain": "ml",
+                    "trust_tier": 1,
+                }],
+                default_trust_tier=1,
+            )
+            self.assertEqual(action["updated"], 1)
+            hits = store.retrieve_few_shot(
+                "Regularization reduces variance.",
+                domain="ml",
+                max_examples=3,
+                include_rejected=True,
+            )
+            self.assertEqual(hits[0]["approved_target"], "A regularizáció csökkenti a varianciát.")
+            self.assertEqual(hits[0].get("rejected_draft"), "A regularizáció növeli a varianciát.")
+
+    def test_review_finalize_preserves_contrastive_draft_in_kb(self) -> None:
+        from p0_core.io_utils import write_json
+        from p0_core.review_tsv import write_review_tsv
+        from review_ui.knowledge_db import KnowledgeDB
+        from review_ui.store import ReviewStore
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            p3_dir = project / "project" / "artifacts" / "p3_document"
+            p6_dir = project / "project" / "artifacts" / "p6_translate"
+            for directory in (review_dir, p3_dir, p6_dir):
+                directory.mkdir(parents=True)
+            write_json(p3_dir / "document_model.json", {
+                "schema_version": 1,
+                "pages": [{
+                    "page": 1,
+                    "width": 595.0,
+                    "height": 842.0,
+                    "objects": [{"id": "p1_b2", "kind": "paragraph", "text": "Beta."}],
+                }],
+            })
+            write_json(p6_dir / "translation.json", {
+                "source_language": "en",
+                "target_language": "hu",
+                "glossary": {},
+                "segments": [{
+                    "segment_id": "p1_b2",
+                    "page": 1,
+                    "section": "S",
+                    "source_text": "Beta.",
+                    "target_text": "Beta rossz.",
+                    "glossary_hits": {},
+                }],
+            })
+            tsv_path = review_dir / "p6_translate_human_review.tsv"
+            write_review_tsv(
+                tsv_path,
+                [{
+                    "segment_id": "p1_b2",
+                    "page": 1,
+                    "section": "S",
+                    "source_text": "Beta.",
+                    "target_text": "Beta rossz.",
+                    "proposed_target_text": "Beta helyes.",
+                }],
+                "p6_translate",
+                {"p1_b2": ("needs_review", "polarity")},
+            )
+            store = ReviewStore(
+                project,
+                tsv_path=tsv_path,
+                knowledge_db=KnowledgeDB(kb_dir=tmp / "kb"),
+            )
+            result = store.finalize_and_export()
+            self.assertTrue(result["exported"])
+            hits = store.knowledge_db.sqlite_store.retrieve_few_shot(
+                "Beta.", domain="ml", max_examples=3, include_rejected=True
+            )
+            self.assertEqual(hits[0]["approved_target"], "Beta helyes.")
+            self.assertEqual(hits[0].get("rejected_draft"), "Beta rossz.")
+
+    def test_review_redraft_and_propagate_use_tracked_callable_logging(self) -> None:
+        from p0_core.review_tsv import REVIEW_TSV_COLUMNS
+        from review_ui.knowledge_db import KnowledgeDB
+        from review_ui.store import ReviewStore
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            review_dir = project / "project" / "review"
+            review_dir.mkdir(parents=True)
+            tsv = review_dir / "p6_translate_human_review.tsv"
+            rows = [
+                ["p1_b1:s1", "p1_b1", "1", "Methods", "Regularization reduces variance.",
+                 "A regularizáció növeli a varianciát.", "p6_translate", "needs_review",
+                 "polarity", ""],
+                ["p2_b1:s1", "p2_b1", "2", "Methods", "Regularization reduces variance greatly.",
+                 "A regularizáció nagymértékben növeli a varianciát.", "p6_translate",
+                 "needs_review", "polarity", ""],
+            ]
+            tsv.write_text(
+                "\t".join(REVIEW_TSV_COLUMNS) + "\n"
+                + "\n".join("\t".join(row) for row in rows) + "\n",
+                encoding="utf-8",
+            )
+            store = ReviewStore(
+                project,
+                tsv_path=tsv,
+                knowledge_db=KnowledgeDB(kb_dir=tmp / "kb"),
+            )
+
+            def fake_translator(segment: object, glossary: object = None) -> dict[str, object]:
+                return {
+                    "text": "A regularizáció csökkenti a varianciát.",
+                    "usage": {
+                        "input_tokens": 12,
+                        "output_tokens": 7,
+                        "cost_usd": 0.001,
+                        "provider": "fake",
+                        "model": "fake-m",
+                    },
+                }
+
+            store.redraft_item(
+                "p1_b1:s1", fake_translator,
+                config={"run_id": "review-tracked", "budget_usd": 10.0},
+            )
+            usage = aggregate_api_usage(project, run_id="review-tracked")
+            self.assertEqual(usage["provider_calls"], 1)
+            self.assertEqual(usage["input_tokens"], 12)
+            self.assertEqual(usage["output_tokens"], 7)
+            self.assertEqual(usage["by_phase"]["review_redraft"]["calls"], 1)
+
+            prop = store.propagate_fixes(
+                source_alignment_id="p1_b1:s1",
+                translator_fn=fake_translator,
+                config={"run_id": "prop-tracked", "budget_usd": 10.0},
+            )
+            self.assertEqual(prop["redrafted_count"], 1)
+            prop_usage = aggregate_api_usage(project, run_id="prop-tracked")
+            self.assertEqual(prop_usage["by_phase"]["review_redraft"]["calls"], 1)
+
+    def test_cli_strong_config_inherits_main_custom_endpoint_when_same_provider(self) -> None:
+        args = build_parser().parse_args([
+            "run", "--source-pdf", "x.pdf", "--model", "worker-model",
+            "--provider", "openai", "--base-url", "http://localhost:9000/v1",
+            "--api-key-env", "CUSTOM_KEY", "--strong-model", "strong-model",
+            "--strong-api", "chat",
+        ])
+        cfg = build_config(args)
+        self.assertEqual(cfg["llm_strong_provider"], "openai")
+        self.assertEqual(cfg["llm_strong_base_url"], "http://localhost:9000/v1")
+        self.assertEqual(cfg["llm_strong_api_key_env"], "CUSTOM_KEY")
+        self.assertEqual(cfg["llm_strong_api"], "chat")
+
+    def test_review_server_cli_exposes_strong_and_provider_options(self) -> None:
+        from p0_core.llm import build_provider_config
+        from review_ui.server import build_parser as build_review_parser
+        from review_ui.server import create_server
+
+        args = build_review_parser().parse_args([
+            "--model", "worker-model", "--provider", "openai",
+            "--base-url", "http://localhost:9000/v1", "--api-key-env", "MY_KEY",
+            "--api", "responses", "--service-tier", "default", "--effort", "high",
+            "--strong-model", "strong-model", "--strong-provider", "openrouter",
+            "--strong-api-key-env", "STRONG_KEY", "--strong-api", "chat",
+        ])
+        cfg = build_provider_config(args)
+        self.assertEqual(cfg["llm_model"], "worker-model")
+        self.assertEqual(cfg["llm_provider"], "openai")
+        self.assertEqual(cfg["llm_base_url"], "http://localhost:9000/v1")
+        self.assertEqual(cfg["llm_api_key_env"], "MY_KEY")
+        self.assertEqual(cfg["llm_api"], "responses")
+        self.assertEqual(cfg["llm_service_tier"], "default")
+        self.assertEqual(cfg["llm_effort"], "high")
+        self.assertEqual(cfg["llm_strong_model"], "strong-model")
+        self.assertEqual(cfg["llm_strong_provider"], "openrouter")
+        self.assertEqual(cfg["llm_strong_base_url"], "https://openrouter.ai/api/v1")
+        self.assertEqual(cfg["llm_strong_api_key_env"], "STRONG_KEY")
+        self.assertEqual(cfg["llm_strong_api"], "chat")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            server = create_server(
+                tmp / "proj",
+                kb_dir=tmp / "kb",
+                pipeline_config=cfg,
+                host="127.0.0.1",
+                port=0,
+            )
+            try:
+                self.assertEqual(server.pipeline_config["kb_dir"], str(tmp / "kb"))
+                self.assertEqual(server.pipeline_config["llm_strong_model"], "strong-model")
+                self.assertEqual(server.pipeline_config["llm_api_key_env"], "MY_KEY")
+                self.assertEqual(server.job_runner._base_config["llm_strong_model"], "strong-model")
+            finally:
+                server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

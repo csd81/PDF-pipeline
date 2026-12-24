@@ -14,10 +14,10 @@ named-entity checks are enforced by the phase validators for every language pair
 """
 from __future__ import annotations
 
+import functools
+import re
 from collections.abc import Mapping
 from typing import Any
-
-import re
 
 from p0_core.gates import QAReport, evaluator_verdict_failure
 from p0_core.phase_contract import resolve_resource_limits
@@ -27,8 +27,10 @@ from p0_core.quality import (
     ChapterConsistencyAnalyzer,
     Detector,
     DeterministicHungarianAnalyzer,
+    HuSpaCyAnalyzer,
     LinguisticValidator,
     MathValidator,
+    MorphologicalAnalyzer,
     QualityEvaluator,
     QualityIssue,
     QualityPolicy,
@@ -38,11 +40,9 @@ from p0_core.quality import (
     StructuralValidator,
     TerminologyValidator,
 )
-
-from p0_core.usage_tracker import run_bounded
 from p0_core.terminology_loader import (  # noqa: F401 - re-export
-    DEFAULT_KB_DIR,
     _DEFAULT_KB_DIR,
+    DEFAULT_KB_DIR,
     _kb_dir,
     _knowledge_base,
     kb_dir,
@@ -50,6 +50,7 @@ from p0_core.terminology_loader import (  # noqa: F401 - re-export
     terminology_hints,
     terminology_input_files,
 )
+from p0_core.usage_tracker import run_bounded
 
 
 class _GenericLinguisticValidator:
@@ -193,9 +194,10 @@ def _build_quality_evaluator(
     consistency = None
     if include_terminology and target_language == "hu":
         kb = load_knowledge_base(config)
-        terminology = TerminologyValidator(kb, analyzer=DeterministicHungarianAnalyzer(), domain=domain)
+        analyzer, _analyzer_id = _configured_hungarian_analyzer(config)
+        terminology = TerminologyValidator(kb, analyzer=analyzer, domain=domain)
         if include_consistency:
-            consistency = ChapterConsistencyAnalyzer(kb, analyzer=DeterministicHungarianAnalyzer(), domain=domain)
+            consistency = ChapterConsistencyAnalyzer(kb, analyzer=analyzer, domain=domain)
     extra: tuple[Any, ...] = ()
     if include_linguistic and target_language == "hu":
         extra = (LinguisticValidator(_register_policy(config)),)
@@ -210,6 +212,38 @@ def _build_quality_evaluator(
         consistency=consistency,
         extra_segment_validators=extra,
     )
+
+
+@functools.lru_cache(maxsize=8)
+def resolve_hungarian_analyzer(
+    mode: str = "auto",
+    model_name: str = "hu_core_news_lg",
+) -> tuple[MorphologicalAnalyzer, str]:
+    """Resolve and cache the Hungarian morphological analyzer for production QA."""
+    normalized = str(mode or "auto").strip().lower()
+    if normalized == "deterministic":
+        return DeterministicHungarianAnalyzer(), "deterministic"
+    if normalized == "huspacy":
+        analyzer = HuSpaCyAnalyzer(model_name=model_name)
+        if not analyzer.available:
+            raise RuntimeError(
+                f"HuSpaCy analyzer requested (model={model_name!r}) but unavailable."
+            )
+        return analyzer, f"huspacy:{model_name}"
+    if normalized == "auto":
+        analyzer = HuSpaCyAnalyzer(model_name=model_name)
+        if analyzer.available:
+            return analyzer, f"huspacy:{model_name}"
+        return DeterministicHungarianAnalyzer(), "deterministic"
+    raise ValueError(
+        f"Unsupported hungarian_analyzer mode {mode!r}; expected 'auto', 'huspacy', or 'deterministic'."
+    )
+
+
+def _configured_hungarian_analyzer(config: Mapping[str, Any]) -> tuple[MorphologicalAnalyzer, str]:
+    mode = str(config.get("hungarian_analyzer") or "auto")
+    model_name = str(config.get("huspacy_model") or "hu_core_news_lg")
+    return resolve_hungarian_analyzer(mode, model_name)
 
 
 def _run_quality(
@@ -288,8 +322,9 @@ def _run_quality(
         style = config.get("style") if isinstance(config.get("style"), dict) else {}
         domain = str(config.get("terminology_domain") or style.get("domain") or "ml")
         kb = load_knowledge_base(config)
+        analyzer, _analyzer_id = _configured_hungarian_analyzer(config)
         consistency = ChapterConsistencyAnalyzer(
-            kb, analyzer=DeterministicHungarianAnalyzer(), domain=domain,
+            kb, analyzer=analyzer, domain=domain,
         )
         paired = {sid: (source[sid], target[sid]) for sid in ordered_ids if source[sid].strip() and target[sid].strip()}
         consistency_res = consistency.analyze_chapter(paired, document_revision=revision)
@@ -421,5 +456,6 @@ def include_linguistic_register_validation(target_language: str) -> bool:
 __all__ = [
     "quality_hard_issues",
     "quality_qa_issues",
+    "resolve_hungarian_analyzer",
     "terminology_input_files",
 ]

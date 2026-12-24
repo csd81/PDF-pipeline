@@ -35,7 +35,7 @@ PHASE_SPECS: dict[str, PhaseSpec] = {
     "p3_document": PhaseSpec(version=5, dependencies=("p1_extract", "p2_vision")),
     "p4_reconstruct": PhaseSpec(version=5, dependencies=("p3_document",)),
     "p5_verify": PhaseSpec(version=4, dependencies=("p3_document", "p4_reconstruct")),
-    "p6_translate": PhaseSpec(version=6, dependencies=("p3_document",)),
+    "p6_translate": PhaseSpec(version=7, dependencies=("p3_document",)),
     "p7_figures": PhaseSpec(
         version=5,
         dependencies=("p1_extract", "p5_verify", "p6_translate"),

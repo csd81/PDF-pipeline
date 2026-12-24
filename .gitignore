@@ -1,6 +1,9 @@
 # Python / tool caches
 __pycache__/
 *.py[cod]
+*.lock
+*-wal
+*-shm
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
@@ -10,5 +13,13 @@ htmlcov/
 
 # Merged source dumps and release archives
 *.zip
-*.zip.txt
-PDF_pipeline_*.txt
+*.txt
+ 
+
+# Generated benchmark outputs (keep the reports directory placeholder)
+benchmarks/reports/*
+!benchmarks/reports/.gitkeep
+
+# Runtime studio state (central KB database/seed copies + uploaded workspaces)
+kb/
+workspaces/

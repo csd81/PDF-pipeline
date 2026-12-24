@@ -1,6 +1,7 @@
 """Pipeline provider adapters and prompt definitions backed by p0_core.llm_transport."""
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 from collections.abc import Callable, Mapping
@@ -9,7 +10,6 @@ from typing import Any
 
 from p0_core.llm_transport import (
     DEFAULT_MODEL_PRICING,
-    DEFAULT_PROMPT_VERSION as PROMPT_VERSION,
     PROVIDER_PROFILES,
     ProviderHTTPError,
     build_chat_completions_payload,
@@ -23,6 +23,7 @@ from p0_core.llm_transport import (
     resolve_settings,
     send_request,
 )
+from p0_core.llm_transport import DEFAULT_PROMPT_VERSION as PROMPT_VERSION
 from p0_core.protocols import (
     ProofreadingProvider,
     ReverseTranslationProvider,
@@ -36,7 +37,7 @@ TRANSLATE_SYSTEM = (
     "expression, placeholder and the values in named_entities exactly. Every string listed "
     "in named_entities must appear verbatim in the output; do not translate, inflect or reorder "
     "its words. Follow "
-    "glossary_hits and context. Use the target language's conventional number and "
+    "glossary_hits, few_shot_examples (approved past translations) and context. Use the target language's conventional number and "
     "cross-reference formatting without changing values or precision (for Hungarian: "
     "'1. ábra', '1. táblázat', decimal comma such as 0,1, and space thousands separators "
     "such as 1 425; never write 1,425 for one thousand four hundred twenty-five). "
@@ -117,6 +118,8 @@ def llm_translate_callable(config: Mapping[str, Any], project: Path | None = Non
             "adjacent_context": segment.get("adjacent_context") or {},
             "section": segment.get("section") or "",
         }
+        if segment.get("few_shot_examples"):
+            request_payload["few_shot_examples"] = segment["few_shot_examples"]
         response = chat([
             {"role": "system", "content": TRANSLATE_SYSTEM},
             {"role": "user", "content": _user_json(request_payload)},
@@ -259,6 +262,137 @@ def llm_semantic_evaluator_callable(config: Mapping[str, Any], project: Path | N
     return evaluate
 
 
+def add_provider_args(parser: argparse.ArgumentParser) -> None:
+    """Register shared LLM provider, strong-model, and token-limit CLI flags."""
+    parser.add_argument(
+        "--model", default=None,
+        help="LLM model name for provider-backed translation/vision/proofreading",
+    )
+    parser.add_argument(
+        "--strong-model", default=None,
+        help="Optional stronger model for selectively escalating ambiguous/flagged translation blocks",
+    )
+    parser.add_argument(
+        "--strong-provider", choices=["openai", "openrouter"], default=None,
+        help="Provider backend for the strong escalation model (default: same as main provider)",
+    )
+    parser.add_argument("--strong-base-url", default=None, help="Base URL for the strong escalation model")
+    parser.add_argument(
+        "--strong-api-key-env", default=None,
+        help="Environment variable holding the strong model API key",
+    )
+    parser.add_argument(
+        "--strong-api", choices=["responses", "chat"], default=None,
+        help="API surface for the strong escalation model",
+    )
+    parser.add_argument("--base-url", default=None, help="OpenAI-compatible API base URL")
+    parser.add_argument(
+        "--provider", choices=["openai", "openrouter"], default=None,
+        help="LLM provider backend (default: openai unless --base-url is set)",
+    )
+    parser.add_argument("--api-key-env", default=None, help="Environment variable holding the API key")
+    parser.add_argument(
+        "--api", choices=["responses", "chat"], default=None,
+        help="API surface (default: responses for openai, chat for openrouter)",
+    )
+    parser.add_argument(
+        "--service-tier", default=None,
+        help="Provider service tier (default: flex for openai; unused for openrouter)",
+    )
+    parser.add_argument(
+        "--effort", default=None,
+        help="Reasoning effort (default: low for openai; optional for openrouter)",
+    )
+    parser.add_argument(
+        "--max-output-tokens", "--llm-max-output-tokens", dest="llm_max_output_tokens",
+        type=int, default=None, help="Maximum output tokens per LLM call",
+    )
+
+
+def build_provider_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Build normalized LLM provider configuration keys from parsed CLI args."""
+    if getattr(args, "mock_mode", False):
+        return {}
+    config: dict[str, Any] = {}
+    base_url = getattr(args, "base_url", None)
+    if base_url:
+        config["llm_base_url"] = base_url
+    raw_provider = getattr(args, "provider", None)
+    provider = raw_provider or ("openai-compatible" if base_url else "openai")
+    profile = provider_profile(provider)
+    main_api_key_env = getattr(args, "api_key_env", None) or profile.get("api_key_env") or ""
+    main_api = getattr(args, "api", None) or profile.get("api") or "chat"
+    main_base_url = base_url or profile.get("base_url") or ""
+
+    model = getattr(args, "model", None)
+    if model:
+        config["llm_model"] = model
+
+    strong_model = getattr(args, "strong_model", None)
+    if strong_model:
+        config["llm_strong_model"] = strong_model
+        strong_provider_arg = getattr(args, "strong_provider", None)
+        strong_base_url = getattr(args, "strong_base_url", None)
+        strong_key_env = getattr(args, "strong_api_key_env", None)
+        strong_api = getattr(args, "strong_api", None)
+        if strong_provider_arg or strong_base_url or strong_key_env or strong_api:
+            strong_provider = strong_provider_arg or provider
+            strong_profile = provider_profile(strong_provider)
+            same_provider = strong_provider == provider
+            config["llm_strong_provider"] = strong_provider
+            if strong_base_url:
+                config["llm_strong_base_url"] = strong_base_url
+            elif same_provider:
+                if main_base_url:
+                    config["llm_strong_base_url"] = main_base_url
+            elif strong_profile.get("base_url"):
+                config["llm_strong_base_url"] = strong_profile["base_url"]
+            if strong_key_env:
+                config["llm_strong_api_key_env"] = strong_key_env
+            elif same_provider:
+                if main_api_key_env:
+                    config["llm_strong_api_key_env"] = main_api_key_env
+            elif strong_profile.get("api_key_env"):
+                config["llm_strong_api_key_env"] = strong_profile["api_key_env"]
+            config["llm_strong_api"] = (
+                strong_api
+                or (main_api if same_provider else strong_profile.get("api"))
+                or "chat"
+            )
+
+    service_tier_arg = getattr(args, "service_tier", None)
+    effort_arg = getattr(args, "effort", None)
+    if model:
+        config["llm_provider"] = provider
+        if main_base_url:
+            config["llm_base_url"] = main_base_url
+        if main_api_key_env:
+            config["llm_api_key_env"] = main_api_key_env
+        api = main_api
+        config["llm_api"] = api
+        if service_tier_arg is not None:
+            service_tier = service_tier_arg
+        elif api == "responses":
+            service_tier = profile.get("service_tier")
+        else:
+            service_tier = ""
+        if service_tier:
+            config["llm_service_tier"] = service_tier
+        effort = effort_arg if effort_arg is not None else profile.get("effort")
+        if effort:
+            config["llm_effort"] = effort
+    else:
+        if service_tier_arg is not None:
+            config["llm_service_tier"] = service_tier_arg
+        if effort_arg is not None:
+            config["llm_effort"] = effort_arg
+
+    max_tokens = getattr(args, "llm_max_output_tokens", None)
+    if max_tokens is not None:
+        config["llm_max_output_tokens"] = max_tokens
+    return config
+
+
 def build_provider_callables(config: Mapping[str, Any], project: Path | None = None) -> dict[str, Callable[..., Any]]:
     """Return phase provider callables when an LLM model is configured."""
     if config.get("mock_mode"):
@@ -322,15 +456,17 @@ _DEFAULT_MODEL_PRICING = DEFAULT_MODEL_PRICING
 
 __all__ = [
     "GLOSSARY_SYSTEM",
-    "PROOFREAD_SYSTEM",
     "PROMPT_VERSION",
+    "PROOFREAD_SYSTEM",
     "PROVIDER_PROFILES",
-    "ProviderHTTPError",
     "SEMANTIC_JUDGE_SYSTEM",
     "TRANSLATE_SYSTEM",
     "VISION_SYSTEM",
+    "ProviderHTTPError",
     "_cost_usd",
+    "add_provider_args",
     "build_provider_callables",
+    "build_provider_config",
     "chat",
     "llm_glossary_callable",
     "llm_proofread_callable",

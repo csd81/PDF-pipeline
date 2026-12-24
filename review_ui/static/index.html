@@ -1,0 +1,800 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Translation QA Review Workbench</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #161a23;
+      --panel-2: #1d222e;
+      --border: #2a3142;
+      --text: #e6eaf2;
+      --muted: #93a0b8;
+      --accent: #4c8dff;
+      --ok: #2ecc71;
+      --warn: #f1c40f;
+      --err: #e74c3c;
+      --del-bg: rgba(231, 76, 60, 0.22);
+      --ins-bg: rgba(46, 204, 113, 0.22);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: var(--sans); background: var(--bg); color: var(--text);
+      height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+      gap: 12px; flex-shrink: 0;
+    }
+    .brand { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 10px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 12px;
+      padding: 2px 8px; border-radius: 999px; background: var(--panel-2);
+      border: 1px solid var(--border); color: var(--muted);
+    }
+    .pill.ok { color: var(--ok); border-color: rgba(46,204,113,0.4); }
+    .pill.err { color: var(--err); border-color: rgba(231,76,60,0.4); }
+    .pill.warn { color: var(--warn); border-color: rgba(241,196,15,0.4); }
+    .progress-wrap { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
+    .progress-bar { width: 160px; height: 8px; background: var(--panel-2); border-radius: 4px; overflow: hidden; }
+    .progress-fill { height: 100%; background: var(--ok); width: 0%; transition: width 0.2s; }
+    button {
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      padding: 6px 12px; border-radius: 6px; font-size: 13px; cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    button.primary:hover { filter: brightness(1.08); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    main { display: flex; flex: 1; min-height: 0; }
+    aside {
+      width: 310px; background: var(--panel); border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; flex-shrink: 0;
+    }
+    .filters { padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+    .tabs { display: flex; gap: 4px; }
+    .tabs button { flex: 1; padding: 5px 6px; font-size: 12px; }
+    .tabs button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    select, input[type="search"] {
+      width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 8px; font-size: 12px;
+    }
+    .queue-list { flex: 1; overflow-y: auto; }
+    .q-item {
+      padding: 10px 12px; border-bottom: 1px solid var(--border); cursor: pointer;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .q-item:hover { background: var(--panel-2); }
+    .q-item.selected { background: rgba(76, 141, 255, 0.16); border-left: 3px solid var(--accent); }
+    .q-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-family: var(--mono); }
+    .q-prev { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .workspace { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; }
+    .meta-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+    .meta-left { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+    .card-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .prose { font-size: 15px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+    .tok { font-family: var(--mono); font-size: 12px; background: rgba(76,141,255,0.18); padding: 1px 5px; border-radius: 4px; border: 1px solid rgba(76,141,255,0.35); }
+    .badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .cand-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    .cand-btn.active { border-color: var(--accent); background: rgba(76,141,255,0.18); }
+    .diff-box {
+      font-size: 14px; line-height: 1.6; background: var(--bg); padding: 10px 12px;
+      border-radius: 6px; border: 1px solid var(--border); white-space: pre-wrap;
+    }
+    .diff-del { background: var(--del-bg); color: #ff9c92; text-decoration: line-through; padding: 0 2px; border-radius: 3px; }
+    .diff-ins { background: var(--ins-bg); color: #8af0b3; padding: 0 2px; border-radius: 3px; }
+    textarea {
+      width: 100%; min-height: 108px; background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px;
+      font-family: var(--sans); font-size: 15px; line-height: 1.5; resize: vertical;
+    }
+    textarea:focus { outline: none; border-color: var(--accent); }
+    .qa-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .qa-issues { margin-top: 8px; font-size: 12px; color: #ff9c92; display: flex; flex-direction: column; gap: 4px; }
+    .actions { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-top: 10px; }
+    .kbd { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+    .ctx-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: 13px; color: var(--muted); }
+    .modal {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.75); display: none;
+      align-items: center; justify-content: center; padding: 24px; z-index: 50;
+    }
+    .modal.open { display: flex; }
+    .modal-inner { max-width: 92vw; max-height: 92vh; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .modal-inner img { max-width: 88vw; max-height: 82vh; object-fit: contain; border-radius: 4px; }
+    .promo-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding-top: 8px; border-top: 1px solid var(--border); margin-top: 10px; }
+    .promo-form { display: none; flex-wrap: wrap; gap: 6px; margin-top: 8px; padding: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+    .promo-form.open { display: flex; }
+    .promo-form input { width: auto; flex: 1; min-width: 130px; }
+    .drop-overlay {
+      position: fixed; inset: 0; background: rgba(15, 17, 23, 0.88);
+      border: 3px dashed var(--accent); display: none; align-items: center;
+      justify-content: center; z-index: 100; flex-direction: column; gap: 10px;
+      pointer-events: none;
+    }
+    .drop-overlay.active { display: flex; }
+    .job-banner {
+      display: none; align-items: center; justify-content: space-between;
+      padding: 8px 16px; background: rgba(76, 141, 255, 0.14);
+      border-bottom: 1px solid var(--accent); font-size: 13px;
+    }
+    .job-banner.active { display: flex; }
+    .toast {
+      position: fixed; bottom: 16px; right: 16px; background: var(--panel-2); border: 1px solid var(--ok);
+      color: var(--text); padding: 8px 14px; border-radius: 6px; font-size: 13px; display: none;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Translation QA Review Workbench</span>
+      <span id="tsvLabel" class="pill">loading...</span>
+      <span id="kbStatsPill" class="pill ok" title="Accumulated Knowledge DB entries">KB: ...</span>
+    </div>
+    <div class="progress-wrap">
+      <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
+      <span id="progressText">0 / 0 resolved</span>
+      <input id="fileInput" type="file" accept=".pdf,.md,.docx,.txt" style="display:none" />
+      <button id="uploadBtn" class="primary" title="Drop or select a .pdf, .md, .docx, or .txt file to draft &amp; review">+ Drop / Upload File</button>
+      <button id="exportBtn" title="Export resolved segments to decisions.json">Export decisions.json</button>
+      <button id="finalizeBtn" class="primary" title="Lock approved segments into central KB and export target.docx / target.md / target.pdf / TSV">Finalize &amp; Export</button>
+    </div>
+  </header>
+
+  <div id="jobBanner" class="job-banner">
+    <span id="jobText">Processing upload...</span>
+    <span id="jobStage" class="pill warn">working</span>
+  </div>
+  <div id="exportBanner" class="job-banner" style="background:rgba(46,204,113,0.12);border-color:var(--ok)">
+    <span id="exportSummary">Export ready</span>
+    <div id="exportLinks" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+  </div>
+  <div id="dropOverlay" class="drop-overlay">
+    <div style="font-size:22px;font-weight:600;color:var(--text)">Drop .PDF, .MD, .DOCX, or .TXT to auto-draft &amp; review</div>
+    <div style="font-size:13px;color:var(--muted)">Uses centralized Knowledge DB automatically</div>
+  </div>
+  <main>
+    <aside>
+      <div class="filters">
+        <div class="tabs">
+          <button data-status="all" class="active">All</button>
+          <button data-status="pending">Pending</button>
+          <button data-status="resolved">Saved</button>
+        </div>
+        <select id="issueFilter"><option value="">All issue codes</option></select>
+        <input id="searchBox" type="search" placeholder="Search id or text..." />
+      </div>
+      <div id="queueList" class="queue-list"></div>
+    </aside>
+
+    <section id="workspace" class="workspace">
+      <div class="card"><div class="prose" style="color:var(--muted)">Select a flagged sentence from the left queue to begin review.</div></div>
+    </section>
+  </main>
+
+  <div id="pageModal" class="modal" onclick="if(event.target===this)togglePageModal(false)">
+    <div class="modal-inner">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span id="modalTitle" style="font-size:13px;color:var(--muted)">Page Snapshot</span>
+        <button onclick="togglePageModal(false)">Close (Esc)</button>
+      </div>
+      <img id="modalImg" alt="PDF Page Snapshot" />
+    </div>
+  </div>
+  <div id="toast" class="toast"></div>
+
+<script>
+const state = {
+  queue: [],
+  filtered: [],
+  statusFilter: "all",
+  issueFilter: "",
+  search: "",
+  selectedId: null,
+  currentItem: null,
+  compareIdx: 0,
+  validateTimer: null,
+};
+
+const esc = (s) => String(s || "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.style.display = "none"; }, 2400);
+}
+
+// Word-level LCS diff (zero external deps)
+function wordDiffHtml(oldText, newText) {
+  const a = String(oldText || "").split(/(\s+)/);
+  const b = String(newText || "").split(/(\s+)/);
+  const m = a.length, n = b.length;
+  const dp = Array.from({length: m + 1}, () => new Uint16Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const out = [];
+  let i = 0, j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) { out.push(esc(a[i])); i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) { out.push(`<span class="diff-del">${esc(a[i])}</span>`); i++; }
+    else { out.push(`<span class="diff-ins">${esc(b[j])}</span>`); j++; }
+  }
+  while (i < m) { out.push(`<span class="diff-del">${esc(a[i++])}</span>`); }
+  while (j < n) { out.push(`<span class="diff-ins">${esc(b[j++])}</span>`); }
+  return out.join("");
+}
+
+function updateProgress(total, resolved) {
+  const pct = total ? Math.round((resolved / total) * 100) : 0;
+  document.getElementById("progressFill").style.width = pct + "%";
+  document.getElementById("progressText").textContent = `${resolved} / ${total} resolved (${pct}%)`;
+}
+
+async function loadQueue(keepSelection = true) {
+  const res = await fetch("/api/queue");
+  const data = await res.json();
+  state.queue = data.items || [];
+  document.getElementById("tsvLabel").textContent = data.tsv_path.split("/").slice(-2).join("/");
+  updateProgress(data.total, data.resolved);
+
+  const sel = document.getElementById("issueFilter");
+  const prev = sel.value;
+  sel.innerHTML = `<option value="">All issue codes (${data.total})</option>` +
+    Object.entries(data.issue_counts || {}).map(([k, v]) => `<option value="${esc(k)}">${esc(k)} (${v})</option>`).join("");
+  sel.value = prev;
+
+  applyFilters();
+  if (!keepSelection || !state.selectedId) {
+    const first = state.filtered.find((x) => !x.resolved) || state.filtered[0];
+    if (first) selectItem(first.alignment_id);
+  }
+}
+
+function applyFilters() {
+  const q = state.search.trim().toLowerCase();
+  state.filtered = state.queue.filter((item) => {
+    if (state.statusFilter === "pending" && item.resolved) return false;
+    if (state.statusFilter === "resolved" && !item.resolved) return false;
+    if (state.issueFilter && !(item.issues || []).includes(state.issueFilter)) return false;
+    if (q && !item.alignment_id.toLowerCase().includes(q) && !item.source_preview.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  renderQueue();
+}
+
+function renderQueue() {
+  const list = document.getElementById("queueList");
+  list.innerHTML = state.filtered.map((item) => {
+    const cls = "q-item" + (item.alignment_id === state.selectedId ? " selected" : "");
+    const statusBadge = item.resolved
+      ? `<span class="pill ok">saved</span>`
+      : `<span class="pill err">${item.issues.length || 1} issue</span>`;
+    return `<div class="${cls}" data-id="${esc(item.alignment_id)}">
+      <div class="q-top"><span>${esc(item.alignment_id)} · p.${item.page}</span>${statusBadge}</div>
+      <div class="q-prev">${esc(item.source_preview)}</div>
+    </div>`;
+  }).join("") || `<div class="q-item" style="color:var(--muted)">No matching items.</div>`;
+  list.querySelectorAll(".q-item[data-id]").forEach((el) => {
+    el.onclick = () => selectItem(el.dataset.id);
+  });
+}
+
+async function selectItem(alignmentId) {
+  state.selectedId = alignmentId;
+  state.compareIdx = 0;
+  renderQueue();
+  const res = await fetch("/api/item/" + encodeURIComponent(alignmentId));
+  if (!res.ok) return;
+  state.currentItem = await res.json();
+  renderWorkspace();
+  runLiveValidate();
+}
+
+function renderWorkspace() {
+  const item = state.currentItem;
+  if (!item) return;
+  const initialDraft = item.proposed_target_text || item.target_text;
+  const issuePills = (item.issues || []).map((c) => `<span class="pill err">${esc(c)}</span>`).join("");
+  const protectedBadges = (item.protected_tokens || []).map((t) => `<span class="tok">${esc(t.token)}</span>`).join("");
+  const glossaryBadges = Object.entries(item.glossary_hits || {})
+    .map(([k, v]) => `<span class="pill warn">${esc(k)} &rarr; ${esc(Array.isArray(v) ? v.join(" / ") : v)}</span>`).join("");
+  const candBtns = (item.candidates || []).map((c, idx) =>
+    `<button class="cand-btn ${idx === state.compareIdx ? "active" : ""}" onclick="pickCandidate(${idx})">[${idx + 1}] ${esc(c.label)}</button>`
+  ).join("");
+
+  const hasCtx = item.context && (item.context.prev_source || item.context.next_source);
+  const ctxHtml = hasCtx ? `
+    <details class="card">
+      <summary style="cursor:pointer;font-size:12px;color:var(--muted)">Adjacent Segment Context</summary>
+      <div class="ctx-grid" style="margin-top:8px">
+        <div><strong>Prev EN:</strong> ${esc(item.context.prev_source || "—")}</div>
+        <div><strong>Prev HU:</strong> ${esc(item.context.prev_target || "—")}</div>
+        <div><strong>Next EN:</strong> ${esc(item.context.next_source || "—")}</div>
+        <div><strong>Next HU:</strong> ${esc(item.context.next_target || "—")}</div>
+      </div>
+    </details>` : "";
+
+  document.getElementById("workspace").innerHTML = `
+    <div class="meta-bar">
+      <div class="meta-left">
+        <strong style="font-family:var(--mono)">${esc(item.alignment_id)}</strong>
+        <span class="pill">Page ${item.page}${item.section ? " · " + esc(item.section) : ""}</span>
+        <span class="pill">${esc(item.source_language)} &rarr; ${esc(item.target_language)}</span>
+        ${issuePills}
+      </div>
+      <div>
+        ${item.has_page_snapshot ? `<button onclick="togglePageModal(true)">View PDF Page (v)</button>` : ""}
+      </div>
+    </div>
+
+    ${ctxHtml}
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title"><span>Source (${esc(item.source_language.toUpperCase())})</span></div>
+        <div class="prose">${esc(item.source_text)}</div>
+        ${protectedBadges ? `<div class="badges">${protectedBadges}</div>` : ""}
+        ${glossaryBadges ? `<div class="badges">${glossaryBadges}</div>` : ""}
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Current Flagged Draft (${esc(item.target_language.toUpperCase())})</span></div>
+        <div class="prose">${esc(item.target_text)}</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Compare Candidates &amp; Word Diff (vs. Editor)</span>
+        <div style="display:flex;gap:8px;align-items:center">
+          <span class="kbd">Keys: 1-9 load candidate</span>
+          <button id="redraftBtn" onclick="redraftCurrent()" title="Re-translate using latest glossary &amp; learned examples">Re-draft with KB</button>
+          <button id="propagateBtn" onclick="propagateCurrent()" title="Auto-redraft similar pending sentences in this chapter using this fix">Propagate Fix</button>
+        </div>
+      </div>
+      <div class="cand-bar">${candBtns}</div>
+      <div id="diffBox" class="diff-box"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Proposed Target (Editable)</span>
+        <span id="saveStatus" class="pill ${item.resolved ? "ok" : ""}">${item.resolved ? "Saved in TSV" : "Unsaved"}</span>
+      </div>
+      <textarea id="editor">${esc(initialDraft)}</textarea>
+      <div id="qaStrip" class="qa-strip"></div>
+      <div id="qaIssues" class="qa-issues"></div>
+      <div class="actions">
+        <div style="display:flex;gap:6px">
+          <button onclick="revertEditor()">Revert to Draft</button>
+          <button onclick="navigate(-1)">&larr; Prev (k)</button>
+          <button onclick="navigate(1)">Next (j) &rarr;</button>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <span class="kbd">Ctrl+Enter: Save &amp; Next</span>
+          <button onclick="saveCurrent(false)">Save</button>
+          <button class="primary" onclick="saveCurrent(true)">Save &amp; Next</button>
+        </div>
+      </div>
+      <div class="promo-bar">
+        <span class="kbd">Promote to Knowledge DB:</span>
+        <button onclick="openPromo('glossary')">+ Glossary</button>
+        <button onclick="openPromo('variant')">+ Allow Variant</button>
+        <button onclick="openPromo('false_friend')">+ False Friend</button>
+        <span class="kbd" style="margin-left:auto">Auto-logs to learned_v1.jsonl on Save</span>
+      </div>
+      <div id="promoForm" class="promo-form"></div>
+    </div>
+  `;
+
+  const editor = document.getElementById("editor");
+  editor.addEventListener("input", () => {
+    updateDiff();
+    clearTimeout(state.validateTimer);
+    state.validateTimer = setTimeout(runLiveValidate, 220);
+  });
+  updateDiff();
+}
+
+function updateDiff() {
+  const item = state.currentItem;
+  const editor = document.getElementById("editor");
+  const diffBox = document.getElementById("diffBox");
+  if (!item || !editor || !diffBox) return;
+  const baseCand = (item.candidates || [])[state.compareIdx] || {text: item.target_text};
+  diffBox.innerHTML = wordDiffHtml(baseCand.text, editor.value);
+}
+
+window.pickCandidate = (idx) => {
+  const item = state.currentItem;
+  if (!item || !item.candidates || !item.candidates[idx]) return;
+  state.compareIdx = idx;
+  const editor = document.getElementById("editor");
+  editor.value = item.candidates[idx].text;
+  document.querySelectorAll(".cand-btn").forEach((b, i) => b.classList.toggle("active", i === idx));
+  updateDiff();
+  runLiveValidate();
+};
+
+window.revertEditor = () => {
+  if (!state.currentItem) return;
+  document.getElementById("editor").value = state.currentItem.target_text;
+  updateDiff();
+  runLiveValidate();
+};
+
+async function runLiveValidate() {
+  const item = state.currentItem;
+  const editor = document.getElementById("editor");
+  if (!item || !editor) return;
+  const res = await fetch("/api/validate", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({alignment_id: item.alignment_id, draft_text: editor.value}),
+  });
+  if (!res.ok) return;
+  const rep = await res.json();
+  const labels = [
+    ["numbers", "Numbers"],
+    ["protected", "Protected/Math"],
+    ["glossary", "Glossary"],
+    ["math_terminology", "Terminology/Hard QA"],
+    ["negation", "Negation"],
+  ];
+  document.getElementById("qaStrip").innerHTML = labels.map(([k, lbl]) => {
+    const ok = rep.checks && rep.checks[k];
+    return `<span class="pill ${ok ? "ok" : "err"}">${ok ? "OK" : "FAIL"} · ${lbl}</span>`;
+  }).join("");
+  document.getElementById("qaIssues").innerHTML = (rep.issues || [])
+    .map((i) => `<div>&bull; <strong>${esc(i.code)}</strong>: ${esc(i.message)}</div>`).join("");
+}
+
+window.saveCurrent = async (advance) => {
+  const item = state.currentItem;
+  const editor = document.getElementById("editor");
+  if (!item || !editor) return;
+  const res = await fetch("/api/save", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({alignment_id: item.alignment_id, proposed_target_text: editor.value}),
+  });
+  if (!res.ok) { showToast("Save failed"); return; }
+  const data = await res.json();
+  state.currentItem = data.item;
+  updateProgress(data.stats.total, data.stats.resolved);
+  const qItem = state.queue.find((x) => x.alignment_id === item.alignment_id);
+  if (qItem) qItem.resolved = data.item.resolved;
+  applyFilters();
+  const badge = document.getElementById("saveStatus");
+  if (badge) { badge.textContent = "Saved in TSV"; badge.className = "pill ok"; }
+  showToast(`Saved ${item.alignment_id}`);
+  loadKbStats();
+  if (advance) navigate(1, true);
+};
+
+window.navigate = (delta, preferPending = false) => {
+  if (!state.filtered.length) return;
+  const idx = state.filtered.findIndex((x) => x.alignment_id === state.selectedId);
+  if (preferPending) {
+    const nextPending = state.filtered.slice(Math.max(0, idx + 1)).find((x) => !x.resolved)
+      || state.filtered.find((x) => !x.resolved);
+    if (nextPending) { selectItem(nextPending.alignment_id); return; }
+  }
+  const nextIdx = (idx + delta + state.filtered.length) % state.filtered.length;
+  selectItem(state.filtered[nextIdx].alignment_id);
+};
+
+window.togglePageModal = (open) => {
+  const modal = document.getElementById("pageModal");
+  if (!open || !state.currentItem || !state.currentItem.has_page_snapshot) {
+    modal.classList.remove("open");
+    return;
+  }
+  document.getElementById("modalTitle").textContent = `PDF Page ${state.currentItem.page}`;
+  document.getElementById("modalImg").src = `/api/page/${state.currentItem.page}?t=${Date.now()}`;
+  modal.classList.add("open");
+};
+
+document.querySelectorAll(".tabs button").forEach((btn) => {
+  btn.onclick = () => {
+    document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.statusFilter = btn.dataset.status;
+    applyFilters();
+  };
+});
+document.getElementById("issueFilter").onchange = (e) => { state.issueFilter = e.target.value; applyFilters(); };
+document.getElementById("searchBox").oninput = (e) => { state.search = e.target.value; applyFilters(); };
+document.getElementById("exportBtn").onclick = async () => {
+  const res = await fetch("/api/export-decisions", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+  const data = await res.json();
+  showToast(`Exported ${data.exported_segments} segment(s) to decisions.json`);
+};
+
+function renderExportBanner(data) {
+  const banner = document.getElementById("exportBanner");
+  const summary = document.getElementById("exportSummary");
+  const links = document.getElementById("exportLinks");
+  summary.textContent = `Exported (${data.mode}) · ${data.locked_examples} approved example(s) locked to central KB:`;
+  links.innerHTML = (data.files || []).map((f) =>
+    `<a href="${esc(f.url)}" download="${esc(f.name)}" class="pill ok" style="text-decoration:none">${esc(f.name)} (${Math.max(1, Math.round((f.size || 0) / 1024))} KB)</a>`
+  ).join("");
+  banner.classList.add("active");
+}
+
+document.getElementById("finalizeBtn").onclick = async () => {
+  const btn = document.getElementById("finalizeBtn");
+  btn.disabled = true;
+  const prevLabel = btn.textContent;
+  btn.textContent = "Exporting...";
+  try {
+    const res = await fetch("/api/export", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({}),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast("Export failed: " + (data.error || "error"));
+      return;
+    }
+    renderExportBanner(data);
+    showToast(`Exported ${(data.files || []).length} deliverable(s)`);
+    loadKbStats();
+  } catch (err) {
+    showToast("Export failed: " + String(err));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevLabel;
+  }
+};
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { togglePageModal(false); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); saveCurrent(true); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveCurrent(false); return; }
+  const inInput = ["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement?.tagName);
+  if (inInput) return;
+  if (e.key === "j") navigate(1);
+  else if (e.key === "k") navigate(-1);
+  else if (e.key === "v") togglePageModal(true);
+  else if (/^[1-9]$/.test(e.key)) pickCandidate(Number(e.key) - 1);
+});
+
+
+async function loadKbStats() {
+  const res = await fetch("/api/knowledge-stats");
+  if (!res.ok) return;
+  const data = await res.json();
+  const c = data.counts || {};
+  document.getElementById("kbStatsPill").textContent =
+    `KB: ${c.glossary || 0}G · ${c.variant || 0}V · ${c.false_friend || 0}FF · ${c.learned_examples || 0}Ex`;
+}
+
+window.openPromo = (kind) => {
+  const form = document.getElementById("promoForm");
+  if (!form) return;
+  const selText = (window.getSelection ? String(window.getSelection()) : "").trim();
+  if (kind === "glossary") {
+    form.innerHTML = `
+      <input id="pSrc" placeholder="Source term (EN)" value="${esc(selText)}" />
+      <input id="pTgt" placeholder="Canonical Hungarian (HU)" />
+      <input id="pDom" placeholder="Domain" value="ml" style="max-width:90px" />
+      <button class="primary" onclick="submitPromo('glossary')">Add Glossary</button>
+      <button onclick="closePromo()">Cancel</button>`;
+  } else if (kind === "variant") {
+    form.innerHTML = `
+      <input id="pSrc" placeholder="Source term (EN)" value="${esc(selText)}" />
+      <input id="pVar" placeholder="Accepted HU variant" />
+      <input id="pDom" placeholder="Domain" value="ml" style="max-width:90px" />
+      <button class="primary" onclick="submitPromo('variant')">Allow Variant</button>
+      <button onclick="closePromo()">Cancel</button>`;
+  } else {
+    form.innerHTML = `
+      <input id="pSrc" placeholder="Source term (EN)" value="${esc(selText)}" />
+      <input id="pForb" placeholder="Forbidden HU" />
+      <input id="pPref" placeholder="Preferred HU" />
+      <input id="pCtx" placeholder="Context keywords (comma-sep)" />
+      <input id="pDom" placeholder="Domain" value="ml" style="max-width:80px" />
+      <button class="primary" onclick="submitPromo('false_friend')">Add False Friend</button>
+      <button onclick="closePromo()">Cancel</button>`;
+  }
+  form.classList.add("open");
+};
+
+window.closePromo = () => {
+  const form = document.getElementById("promoForm");
+  if (form) { form.classList.remove("open"); form.innerHTML = ""; }
+};
+
+window.submitPromo = async (kind) => {
+  const val = (id) => (document.getElementById(id)?.value || "").trim();
+  const payload = { kind, source_term: val("pSrc"), domain: val("pDom") || "ml" };
+  if (kind === "glossary") payload.canonical_hu = val("pTgt");
+  else if (kind === "variant") payload.variant_hu = val("pVar");
+  else {
+    payload.forbidden_hu = val("pForb");
+    payload.preferred_hu = val("pPref");
+    payload.context_keywords = val("pCtx");
+  }
+  const res = await fetch("/api/promote", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) { showToast("Error: " + (data.error || "failed")); return; }
+  const cleanCount = data.revalidation ? data.revalidation.now_clean_count : 0;
+  showToast(`Promoted ${kind} (${data.action}) · ${cleanCount} pending now clean`);
+  closePromo();
+  loadKbStats();
+  runLiveValidate();
+};
+
+
+window.redraftCurrent = async () => {
+  const item = state.currentItem;
+  const btn = document.getElementById("redraftBtn");
+  if (!item || !btn) return;
+  btn.disabled = true;
+  btn.textContent = "Re-drafting...";
+  try {
+    const res = await fetch("/api/redraft", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({alignment_id: item.alignment_id}),
+    });
+    const data = await res.json();
+    if (!res.ok) { showToast("Redraft: " + (data.error || "failed")); return; }
+    state.currentItem = data.item;
+    state.compareIdx = (data.item.candidates || []).length - 1;
+    renderWorkspace();
+    const editor = document.getElementById("editor");
+    if (editor) editor.value = data.text;
+    updateDiff();
+    runLiveValidate();
+    showToast(`Redrafted using ${data.few_shot_used} learned example(s)`);
+  } finally {
+    const b2 = document.getElementById("redraftBtn");
+    if (b2) { b2.disabled = false; b2.textContent = "Re-draft with KB"; }
+  }
+};
+
+
+window.propagateCurrent = async (extraPayload = {}) => {
+  const item = state.currentItem;
+  const btn = document.getElementById("propagateBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "Propagating..."; }
+  try {
+    const payload = {
+      alignment_id: item ? item.alignment_id : "",
+      auto_apply_clean: false,
+      ...extraPayload,
+    };
+    const res = await fetch("/api/propagate", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) { showToast("Propagate failed: " + (data.error || "")); return; }
+    if (data.redrafted_count > 0) {
+      showToast(`Propagated to ${data.redrafted_count} similar pending sentence(s) (${data.clean_count} clean)`);
+    } else if (data.affected_count > 0) {
+      showToast(`Found ${data.affected_count} similar pending sentence(s) (launch with --model to auto-redraft)`);
+    } else {
+      showToast("No other similar pending sentences found");
+    }
+    if (data.stats) updateProgress(data.stats.total, data.stats.resolved);
+    loadQueue(true);
+  } finally {
+    const b2 = document.getElementById("propagateBtn");
+    if (b2) { b2.disabled = false; b2.textContent = "Propagate Fix"; }
+  }
+};
+
+
+async function uploadFileObj(file) {
+  if (!file) return;
+  const banner = document.getElementById("jobBanner");
+  const jText = document.getElementById("jobText");
+  const jStage = document.getElementById("jobStage");
+  const exportBanner = document.getElementById("exportBanner");
+  if (exportBanner) exportBanner.classList.remove("active");
+  banner.classList.add("active");
+  jText.textContent = `Uploading ${file.name}...`;
+  jStage.textContent = "uploading";
+  jStage.className = "pill warn";
+
+  const b64 = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || "");
+      resolve(res.includes(",") ? res.split(",", 2)[1] : res);
+    };
+    reader.onerror = () => reject(new Error("File read failed"));
+    reader.readAsDataURL(file);
+  });
+
+  const resp = await fetch("/api/upload", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({filename: file.name, content_base64: b64}),
+  });
+  const job = await resp.json();
+  if (!resp.ok) {
+    jText.textContent = `Upload failed: ${job.error || "error"}`;
+    jStage.textContent = "failed";
+    jStage.className = "pill err";
+    return;
+  }
+
+  const poll = async () => {
+    const r = await fetch(`/api/job/${encodeURIComponent(job.job_id)}`);
+    if (!r.ok) return;
+    const cur = await r.json();
+    jText.textContent = `${cur.filename} — ${cur.stage}`;
+    if (cur.status === "ready_for_review") {
+      jStage.textContent = "ready";
+      jStage.className = "pill ok";
+      showToast(`Draft ready: ${cur.filename}`);
+      state.selectedId = null;
+      await loadQueue(false);
+      await loadKbStats();
+      setTimeout(() => banner.classList.remove("active"), 3000);
+      return;
+    }
+    if (cur.status === "failed") {
+      jStage.textContent = "failed";
+      jStage.className = "pill err";
+      jText.textContent = `${cur.filename} failed: ${cur.error}`;
+      return;
+    }
+    setTimeout(poll, 500);
+  };
+  poll();
+}
+
+document.getElementById("uploadBtn").onclick = () => document.getElementById("fileInput").click();
+document.getElementById("fileInput").onchange = (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (f) uploadFileObj(f);
+  e.target.value = "";
+};
+
+let dragDepth = 0;
+window.addEventListener("dragenter", (e) => {
+  e.preventDefault();
+  dragDepth++;
+  document.getElementById("dropOverlay").classList.add("active");
+});
+window.addEventListener("dragover", (e) => { e.preventDefault(); });
+window.addEventListener("dragleave", (e) => {
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) document.getElementById("dropOverlay").classList.remove("active");
+});
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  document.getElementById("dropOverlay").classList.remove("active");
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) uploadFileObj(f);
+});
+
+loadQueue(false);
+loadKbStats();
+</script>
+</body>
+</html>

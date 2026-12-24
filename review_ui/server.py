@@ -1,0 +1,527 @@
+"""Zero-dependency local HTTP review server (Python stdlib http.server only)."""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import re
+import sys
+import threading
+import webbrowser
+from collections.abc import Callable
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from p0_core.llm import (
+    add_provider_args,
+    build_provider_callables,
+    build_provider_config,
+    llm_translate_callable,
+)
+from review_ui.job_runner import UploadJobRunner
+from review_ui.knowledge_db import KnowledgeDB
+from review_ui.store import ReviewStore
+from review_ui.validator_api import validate_candidate_text
+
+STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
+MAX_BODY_BYTES = 50 * 1024 * 1024  # 50 MB cap for file uploads
+_SAFE_DOWNLOAD_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+class ReviewHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer carrying a shared ReviewStore instance."""
+
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        store: ReviewStore,
+        *,
+        translator_fn: Callable[..., Any] | None = None,
+        job_runner: UploadJobRunner | None = None,
+        pipeline_config: dict[str, Any] | None = None,
+    ) -> None:
+        self._store_lock = threading.Lock()
+        self._store = store
+        self.translator_fn = translator_fn
+        self.job_runner = job_runner
+        self.pipeline_config = dict(pipeline_config or {})
+        super().__init__(server_address, ReviewRequestHandler)
+
+    @property
+    def store(self) -> ReviewStore:
+        with self._store_lock:
+            return self._store
+
+    def get_store(self) -> ReviewStore:
+        return self.store
+
+    def switch_workspace(self, project: Path, tsv_path: Path | None = None) -> None:
+        with self._store_lock:
+            self._store = ReviewStore(
+                project,
+                tsv_path=tsv_path,
+                knowledge_db=self._store.knowledge_db,
+            )
+
+
+class ReviewRequestHandler(BaseHTTPRequestHandler):
+    """REST + static-file handler for the translation review workbench."""
+
+    server: ReviewHTTPServer
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Keep terminal output quiet unless explicitly needed.
+        return
+
+    def _send_bytes(
+        self,
+        body: bytes,
+        *,
+        status: int = HTTPStatus.OK,
+        content_type: str = "application/octet-stream",
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, payload: Any, *, status: int = HTTPStatus.OK) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(
+            data,
+            status=status,
+            content_type="application/json; charset=utf-8",
+        )
+
+    def _read_json_body(self) -> dict[str, Any]:
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header.") from exc
+        if length < 0 or length > MAX_BODY_BYTES:
+            raise ValueError("Request body too large.")
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise TypeError("Expected JSON object.")
+        return parsed
+
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path
+        store = self.server.store
+
+        if path in {"/", "/index.html"}:
+            if not STATIC_INDEX.is_file():
+                self._send_json({"error": "index.html missing"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_bytes(
+                STATIC_INDEX.read_bytes(),
+                content_type="text/html; charset=utf-8",
+            )
+            return
+
+        if path == "/api/queue":
+            self._send_json(store.get_queue())
+            return
+
+        if path == "/api/knowledge-stats":
+            self._send_json(store.knowledge_db.stats())
+            return
+
+        if path.startswith("/api/download/"):
+            fname = unquote(path[len("/api/download/"):])
+            if (
+                not fname
+                or ".." in fname
+                or not _SAFE_DOWNLOAD_NAME.fullmatch(fname)
+            ):
+                self._send_json({"error": "Invalid filename"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            results_root = (store.project / "results").resolve()
+            fpath = (results_root / fname).resolve()
+            if fpath.parent != results_root or not fpath.is_file():
+                self._send_json(
+                    {"error": f"Deliverable not found: {fname}"},
+                    status=HTTPStatus.NOT_FOUND,
+                )
+                return
+            ctype_map = {
+                ".pdf": "application/pdf",
+                ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                ".md": "text/markdown; charset=utf-8",
+                ".tsv": "text/tab-separated-values; charset=utf-8",
+                ".tex": "application/x-tex; charset=utf-8",
+            }
+            data = fpath.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header(
+                "Content-Type",
+                ctype_map.get(fpath.suffix.lower(), "application/octet-stream"),
+            )
+            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path.startswith("/api/job/"):
+            job_id = unquote(path[len("/api/job/"):])
+            if self.server.job_runner is None:
+                self._send_json({"error": "Upload runner not configured"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            job = self.server.job_runner.get_job(job_id)
+            if job is None:
+                self._send_json({"error": f"Job not found: {job_id}"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json(job)
+            return
+
+        if path.startswith("/api/item/"):
+            alignment_id = unquote(path[len("/api/item/"):])
+            item = store.get_item(alignment_id)
+            if item is None:
+                self._send_json(
+                    {"error": f"Item not found: {alignment_id}"},
+                    status=HTTPStatus.NOT_FOUND,
+                )
+                return
+            self._send_json(item)
+            return
+
+        if path.startswith("/api/page/"):
+            raw_page = path[len("/api/page/"):]
+            if not raw_page.isdigit():
+                self._send_json({"error": "Invalid page number"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            snap = store.page_snapshot_path(int(raw_page))
+            if snap is None:
+                self._send_json({"error": "Page snapshot not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_bytes(snap.read_bytes(), content_type="image/png")
+            return
+
+        self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path
+        store = self.server.store
+        try:
+            body = self._read_json_body()
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/validate":
+            alignment_id = str(body.get("alignment_id") or "")
+            draft_text = str(body.get("draft_text") or "")
+            item = store.get_item(alignment_id) if alignment_id else None
+            if item is None:
+                self._send_json(
+                    {"error": f"Item not found: {alignment_id}"},
+                    status=HTTPStatus.NOT_FOUND,
+                )
+                return
+            report = validate_candidate_text(
+                segment_id=item["primary_segment_id"],
+                source_text=item["source_text"],
+                candidate_text=draft_text,
+                source_language=item["source_language"],
+                target_language=item["target_language"],
+                glossary=item["glossary_hits"],
+                terminology_dir=store.knowledge_db.terminology_dir,
+            )
+            self._send_json(report)
+            return
+
+        if path == "/api/save":
+            alignment_id = str(body.get("alignment_id") or "")
+            proposed = str(body.get("proposed_target_text") or "")
+            if not alignment_id:
+                self._send_json({"error": "alignment_id is required"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                updated = store.save_proposal(alignment_id, proposed)
+            except KeyError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                return
+            queue = store.get_queue()
+            self._send_json({
+                "saved": True,
+                "item": updated,
+                "stats": {
+                    "total": queue["total"],
+                    "resolved": queue["resolved"],
+                    "pending": queue["pending"],
+                },
+            })
+            return
+
+        if path == "/api/export-decisions":
+            result = store.export_decisions_json()
+            self._send_json(result)
+            return
+
+        if path == "/api/export":
+            try:
+                result = store.finalize_and_export(
+                    pipeline_config=self.server.pipeline_config
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(
+                    {"error": f"Export failed: {exc}"},
+                    status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/promote":
+            kind = str(body.get("kind") or "").strip().lower()
+            domain = str(body.get("domain") or "ml").strip().lower()
+            kb = store.knowledge_db
+            try:
+                if kind == "glossary":
+                    res = kb.promote_glossary(
+                        str(body.get("source_term") or ""),
+                        str(body.get("canonical_hu") or ""),
+                        domain=domain,
+                    )
+                elif kind == "variant":
+                    res = kb.promote_variant(
+                        str(body.get("source_term") or ""),
+                        str(body.get("variant_hu") or ""),
+                        domain=domain,
+                    )
+                elif kind == "false_friend":
+                    res = kb.promote_false_friend(
+                        str(body.get("source_term") or ""),
+                        str(body.get("forbidden_hu") or ""),
+                        str(body.get("preferred_hu") or ""),
+                        context_keywords=str(body.get("context_keywords") or ""),
+                        domain=domain,
+                    )
+                else:
+                    self._send_json(
+                        {"error": f"Unsupported promotion kind: {kind!r}"},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            reval = store.revalidate_pending()
+            self._send_json({**res, "stats": kb.stats(), "revalidation": reval})
+            return
+
+        if path == "/api/revalidate":
+            self._send_json(store.revalidate_pending())
+            return
+
+        if path == "/api/redraft":
+            alignment_id = str(body.get("alignment_id") or "")
+            if not alignment_id:
+                self._send_json({"error": "alignment_id is required"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if not callable(self.server.translator_fn):
+                self._send_json(
+                    {"error": "No translator configured. Launch server with --model to enable live redraft."},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            try:
+                result = store.redraft_item(
+                    alignment_id,
+                    self.server.translator_fn,
+                    max_examples=int(body.get("max_examples") or 3),
+                    config=self.server.pipeline_config,
+                )
+            except KeyError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._send_json({"error": f"Redraft failed: {exc}"}, status=HTTPStatus.BAD_GATEWAY)
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/propagate":
+            result = store.propagate_fixes(
+                source_alignment_id=str(body.get("alignment_id") or ""),
+                source_term=str(body.get("source_term") or ""),
+                forbidden_hu=str(body.get("forbidden_hu") or ""),
+                translator_fn=self.server.translator_fn,
+                auto_apply_clean=bool(body.get("auto_apply_clean", False)),
+                max_items=int(body.get("max_items") or 20),
+                config=self.server.pipeline_config,
+            )
+            queue = store.get_queue()
+            self._send_json({
+                **result,
+                "stats": {
+                    "total": queue["total"],
+                    "resolved": queue["resolved"],
+                    "pending": queue["pending"],
+                },
+            })
+            return
+
+        if path == "/api/upload":
+            if self.server.job_runner is None:
+                self._send_json({"error": "Upload runner not configured"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            filename = str(body.get("filename") or "").strip()
+            b64 = str(body.get("content_base64") or "").strip()
+            if not filename or not b64:
+                self._send_json(
+                    {"error": "filename and content_base64 are required"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            try:
+                raw_bytes = base64.b64decode(b64)
+                job = self.server.job_runner.submit_upload(filename, raw_bytes)
+            except (ValueError, base64.binascii.Error) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(job, status=HTTPStatus.ACCEPTED)
+            return
+
+        self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+
+
+def create_server(
+    project: Path | str,
+    *,
+    tsv_path: Path | str | None = None,
+    candidates_path: Path | str | None = None,
+    kb_dir: Path | str | None = None,
+    terminology_dir: Path | str | None = None,
+    learned_jsonl: Path | str | None = None,
+    knowledge_db_path: Path | str | None = None,
+    translator_fn: Callable[..., Any] | None = None,
+    workspaces_dir: Path | str | None = None,
+    pipeline_config: dict[str, Any] | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+) -> ReviewHTTPServer:
+    kb = KnowledgeDB(
+        kb_dir=kb_dir,
+        terminology_dir=terminology_dir,
+        learned_jsonl=learned_jsonl,
+        knowledge_db_path=knowledge_db_path,
+    )
+    job_cfg: dict[str, Any] = dict(pipeline_config or {})
+    if kb_dir is not None:
+        job_cfg["kb_dir"] = str(kb_dir)
+    if terminology_dir is not None:
+        job_cfg["terminology_dir"] = str(terminology_dir)
+    if knowledge_db_path is not None:
+        job_cfg["knowledge_db_path"] = str(knowledge_db_path)
+    if callable(translator_fn) and "translator" not in job_cfg:
+        job_cfg["translator"] = translator_fn
+    store = ReviewStore(
+        project,
+        tsv_path=tsv_path,
+        candidates_path=candidates_path,
+        knowledge_db=kb,
+    )
+    server_holder: list[ReviewHTTPServer] = []
+
+    def _on_job_ready(workspace: Path, ready_tsv: Path | None) -> None:
+        if server_holder:
+            server_holder[0].switch_workspace(workspace, ready_tsv)
+
+    ws_root = (
+        Path(workspaces_dir).resolve()
+        if workspaces_dir is not None
+        else Path(project).resolve().parent / "workspaces"
+    )
+    runner = UploadJobRunner(ws_root, base_config=job_cfg, on_ready=_on_job_ready)
+    srv = ReviewHTTPServer(
+        (host, port),
+        store,
+        translator_fn=translator_fn,
+        job_runner=runner,
+        pipeline_config=job_cfg,
+    )
+    server_holder.append(srv)
+    return srv
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m review_ui.server",
+        description="Zero-dependency local web UI for reviewing flagged translation sentences.",
+    )
+    parser.add_argument("--project", type=Path, default=Path("workspaces/default"), help="Pipeline project workspace directory.")
+    parser.add_argument("--tsv", type=Path, default=None, help="Explicit review TSV path (optional).")
+    parser.add_argument("--candidates", type=Path, default=None, help="Optional candidates JSON sidecar.")
+    parser.add_argument("--kb-dir", type=Path, default=None, help="Centralized Knowledge Home directory (default: <repo>/kb).")
+    parser.add_argument("--terminology-dir", type=Path, default=None, help="Terminology TSV directory for Knowledge DB promotion.")
+    parser.add_argument("--learned-jsonl", type=Path, default=None, help="JSONL file for auto-logged human-verified examples.")
+    add_provider_args(parser)
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
+    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    translator_fn = None
+    pipeline_config: dict[str, Any] | None = None
+    provider_cfg = build_provider_config(args)
+    if provider_cfg.get("llm_model") or provider_cfg.get("llm_strong_model"):
+        llm_cfg: dict[str, Any] = {
+            "source_language": "en",
+            "target_language": "hu",
+            **provider_cfg,
+        }
+        if not llm_cfg.get("llm_model") and llm_cfg.get("llm_strong_model"):
+            llm_cfg["llm_model"] = llm_cfg["llm_strong_model"]
+        providers = build_provider_callables(llm_cfg, args.project)
+        translator_fn = providers.get("translator") or llm_translate_callable(
+            llm_cfg, args.project
+        )
+        pipeline_config = {**llm_cfg, **providers}
+    server = create_server(
+        args.project,
+        tsv_path=args.tsv,
+        candidates_path=args.candidates,
+        kb_dir=getattr(args, "kb_dir", None),
+        terminology_dir=args.terminology_dir,
+        learned_jsonl=args.learned_jsonl,
+        translator_fn=translator_fn,
+        pipeline_config=pipeline_config,
+        host=args.host,
+        port=args.port,
+    )
+    url = f"http://{args.host}:{server.server_port}/"
+    print(f"Review UI running at {url}")
+    print(f"TSV: {server.store.tsv_path}")
+    print("Press Ctrl+C to stop.")
+    if not args.no_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping review server.")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

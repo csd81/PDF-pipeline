@@ -1,18 +1,39 @@
 from __future__ import annotations
+
 import re
 from pathlib import Path
 from typing import Any
+
 from p0_core.decisions import decisions_file, load_decisions
 from p0_core.errors import BudgetExceededError
 from p0_core.io_utils import read_json, write_json
+from p0_core.learned_memory import (
+    LearnedExample,
+    load_learned_examples,
+    resolve_learned_jsonl,
+    retrieve_central_few_shot,
+)
 from p0_core.numeric_validation import numeric__equal
 from p0_core.phase_helpers import committed_artifact_path
+from p0_core.pre_translation import (
+    analyze_segments,
+    check_protected_and_glossary,
+    extract_protected_tokens,
+)
 from p0_core.protocols import TranslationProvider
-from p0_core.pre_translation import extract_protected_tokens, analyze_segments, check_protected_and_glossary
 from p0_core.quality_adapter import quality_hard_issues, terminology_hints
-from p0_core.schema import copy_object_metadata, kind_group, table_rows
+from p0_core.schema import copy_object_metadata, table_rows
 from p0_core.semantic_qa import evaluate_semantic_qa
-from p0_core.usage_tracker import invoke_tracked_callable, invoke_tracked_mapping, run_bounded
+from p0_core.usage_tracker import (
+    invoke_tracked_callable,
+    invoke_tracked_mapping,
+    run_bounded,
+)
+from p6_translate.prose_groups import assemble_prose_groups as _assemble_prose_groups  # noqa: F401 - backwards-compatible alias
+from p6_translate.prose_groups import (
+    parse_tagged_translation as _parse_tagged_translation,  # noqa: F401 - backwards-compatible alias
+)
+from p6_translate.prose_groups import translate_prose_groups as _translate_prose_groups
 
 _load_decisions = load_decisions
 
@@ -127,6 +148,8 @@ def _looks_like_target_language(text: str, target_lang: str) -> bool:
 def _build_segments(
     rich: dict[str, Any], pre_analysis: dict[str, Any], decisions: dict[str, str],
     translator: TranslationProvider | None, config: dict[str, Any], target_lang: str,
+    learned_examples: tuple[LearnedExample, ...] = (),
+    knowledge_store: Any = None,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
            list[str | None], list[tuple[int, dict[str, Any]]],
            list[tuple[int, dict[str, Any], list[list[str]]]], bool]:
@@ -148,6 +171,14 @@ def _build_segments(
             "named_entities": seg_meta.get("named_entities", []),
             "glossary_hits": seg_meta.get("glossary_hits", {}),
             "adjacent_context": seg_meta.get("adjacent_context", {}),
+            "few_shot_examples": retrieve_central_few_shot(
+                src,
+                config,
+                domain=str(config.get("terminology_domain") or config.get("domain") or ""),
+                max_examples=int(config.get("few_shot_max_examples", 3) or 0),
+                fallback_examples=learned_examples,
+                store=knowledge_store,
+            ),
         }
         items.append((seg, seg_meta, enriched_seg))
         rows = table_rows(seg) if (seg.get("table") or seg.get("rows")) else []
@@ -160,14 +191,14 @@ def _build_segments(
         elif _looks_like_target_language(src, target_lang) and seg_meta.get("classification") == "translatable":
             targets.append(src)
             enriched_seg["classification"] = "protected"
+        elif seg_meta.get("classification") == "protected":
+            targets.append(src)
         elif rows and (callable(translator) or mock_mode):
             targets.append(None)
             table_pending.append((len(items) - 1, enriched_seg, rows))
         elif callable(translator):
             targets.append(None)
             pending.append((len(items) - 1, enriched_seg))
-        elif seg_meta.get("classification") == "protected":
-            targets.append(src)
         elif mock_mode:
             targets.append(f"[{target_lang.upper()}] {src}")
         else:
@@ -202,174 +233,6 @@ def _repair_rank(issue_list: list[dict[str, Any]]) -> tuple[int, int]:
         if any(marker in str(issue.get("code") or "").lower() for marker in critical_markers)
     )
     return (critical, len(issue_list))
-
-
-_SEG_TAG_RE = re.compile(r"\[\[SEG(\d+)\]\](.*?)\[\[/SEG\1\]\]", re.DOTALL)
-_SEG_TAG_STRIP_RE = re.compile(r"\[\[SEG\d+\]\]|\[\[/SEG\d+\]\]")
-
-
-def _sentence_complete(text: str) -> bool:
-    stripped = str(text or "").strip()
-    if not stripped:
-        return True
-    return bool(re.search(r"[.!?…][\"'»”’)\]]*$", stripped))
-
-
-def _text_continues(prev_text: str, next_text: str) -> bool:
-    prev = str(prev_text or "").rstrip()
-    nxt = str(next_text or "").lstrip()
-    if not prev or not nxt:
-        return False
-    if not _sentence_complete(prev):
-        return True
-    if prev.endswith(("-", ",", ";")):
-        return True
-    return nxt[:1].islower()
-
-
-def _should_stitch(prev_seg: dict[str, Any], next_seg: dict[str, Any]) -> bool:
-    prev_text = str(prev_seg.get("source_text") or "")
-    next_text = str(next_seg.get("source_text") or "")
-    if not prev_text.strip() or not next_text.strip():
-        return False
-    try:
-        prev_page = int(prev_seg.get("page") or 0)
-        next_page = int(next_seg.get("page") or 0)
-    except (TypeError, ValueError):
-        return False
-    if next_page == prev_page:
-        pb = prev_seg.get("bbox")
-        nb = next_seg.get("bbox")
-        if isinstance(pb, list) and isinstance(nb, list) and len(pb) == 4 and len(nb) == 4:
-            try:
-                pbox = [float(v) for v in pb]
-                nbox = [float(v) for v in nb]
-            except (TypeError, ValueError):
-                return _text_continues(prev_text, next_text)
-            overlap = min(pbox[2], nbox[2]) - max(pbox[0], nbox[0])
-            if overlap <= 0:
-                return False
-            gap = nbox[1] - pbox[3]
-            height = max(pbox[3] - pbox[1], nbox[3] - nbox[1], 1.0)
-            if -2.0 <= gap <= max(height * 0.70, 6.0):
-                return True
-            return _text_continues(prev_text, next_text) and gap <= max(height * 0.90, 8.0)
-        return _text_continues(prev_text, next_text)
-    if next_page == prev_page + 1:
-        return _text_continues(prev_text, next_text)
-    return False
-
-
-def _is_prose_segment(seg: dict[str, Any]) -> bool:
-    if seg.get("furniture"):
-        return False
-    return kind_group(str(seg.get("kind") or "")) == "paragraph"
-
-
-def _assemble_prose_groups(
-    pending: list[tuple[int, dict[str, Any]]],
-) -> list[list[tuple[int, dict[str, Any]]]]:
-    groups: list[list[tuple[int, dict[str, Any]]]] = []
-    current: list[tuple[int, dict[str, Any]]] = []
-    for index, enriched in pending:
-        if not _is_prose_segment(enriched):
-            if current:
-                groups.append(current)
-                current = []
-            continue
-        if current and not _should_stitch(current[-1][1], enriched):
-            groups.append(current)
-            current = []
-        current.append((index, enriched))
-    if current:
-        groups.append(current)
-    return groups
-
-
-def _parse_tagged_translation(text: str, count: int) -> list[str] | None:
-    matches = list(_SEG_TAG_RE.finditer(text))
-    if len(matches) != count:
-        return None
-    outside = _SEG_TAG_RE.sub("", text)
-    if _SEG_TAG_STRIP_RE.sub("", outside).strip():
-        return None
-    parts: dict[int, str] = {}
-    for match in matches:
-        idx = int(match.group(1))
-        if idx < 0 or idx >= count or idx in parts:
-            return None
-        parts[idx] = match.group(2).strip()
-    if len(parts) != count:
-        return None
-    return [parts[i] for i in range(count)]
-
-
-def _translate_single_segment(
-    translator: TranslationProvider, enriched: dict[str, Any], glossary: dict[str, str],
-    *, project: Path, config: dict[str, Any],
-) -> str:
-    return str(invoke_tracked_callable(
-        translator, enriched, glossary, project=project, phase="p6_translate",
-        config=config, default_provider="translator", default_model="translator",
-    ))
-
-
-def _translate_prose_groups(
-    pending: list[tuple[int, dict[str, Any]]],
-    targets: list[str | None],
-    translator: TranslationProvider | None,
-    glossary: dict[str, str],
-    project: Path,
-    config: dict[str, Any],
-) -> None:
-    if not callable(translator) or not pending:
-        return
-    groups = _assemble_prose_groups(pending)
-    if not groups:
-        return
-
-    def _translate_group(group: list[tuple[int, dict[str, Any]]]) -> dict[int, str]:
-        if len(group) == 1:
-            index, enriched = group[0]
-            return {index: _translate_single_segment(
-                translator, enriched, glossary, project=project, config=config,
-            )}
-        tagged_parts: list[str] = []
-        marker_tokens: list[dict[str, str]] = []
-        for pos, (_index, enriched) in enumerate(group):
-            opening, closing = f"[[SEG{pos}]]", f"[[/SEG{pos}]]"
-            tagged_parts.append(f"{opening}{str(enriched.get('source_text') or '').strip()}{closing}")
-            marker_tokens.extend([
-                {"kind": "placeholder", "token": opening},
-                {"kind": "placeholder", "token": closing},
-            ])
-        base = group[0][1]
-        protected = list(base.get("protected_tokens") or []) + marker_tokens
-        payload = {
-            **base,
-            "source_text": "\n".join(tagged_parts),
-            "text": "\n".join(tagged_parts),
-            "protected_tokens": protected,
-        }
-        try:
-            translated = str(invoke_tracked_callable(
-                translator, payload, glossary, project=project, phase="p6_translate",
-                config=config, default_provider="translator", default_model="translator",
-            ))
-        except KeyError:
-            translated = ""
-        parts = _parse_tagged_translation(translated, len(group))
-        if parts is None:
-            return {
-                index: _translate_single_segment(translator, enriched, glossary, project=project, config=config)
-                for index, enriched in group
-            }
-        return {group[pos][0]: parts[pos] for pos in range(len(group))}
-
-    results = run_bounded(_translate_group, groups, config.get("provider_max_workers"))
-    for result in results:
-        for index, target in result.items():
-            targets[index] = target
 
 
 def _prepare_table_jobs(
@@ -430,6 +293,23 @@ def _translate_tables(
     return table_targets
 
 
+def _record_candidate(
+    candidates_by_id: dict[str, list[dict[str, str]]] | None,
+    segment_id: str,
+    label: str,
+    text: str,
+) -> None:
+    if candidates_by_id is None or not segment_id:
+        return
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return
+    entries = candidates_by_id.setdefault(segment_id, [])
+    if any(entry["text"].strip() == cleaned for entry in entries):
+        return
+    entries.append({"label": label, "text": cleaned})
+
+
 def _translate_unified_and_repair(
     pending: list[tuple[int, dict[str, Any]]],
     table_pending: list[tuple[int, dict[str, Any], list[list[str]]]],
@@ -441,6 +321,7 @@ def _translate_unified_and_repair(
     source_lang: str,
     target_lang: str,
     decisions: dict[str, str],
+    candidates_by_id: dict[str, list[dict[str, str]]] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Translate prose segments and table cells in one unified bounded worker queue."""
     table_targets, cell_jobs = _prepare_table_jobs(table_pending, translator, target_lang)
@@ -494,6 +375,9 @@ def _translate_unified_and_repair(
     seen_candidates: dict[int, set[str]] = {}
     for index, enriched in pending:
         current = str(targets[index] or "")
+        _record_candidate(
+            candidates_by_id, str(enriched.get("segment_id") or ""), "Worker Draft", current,
+        )
         issues = _issues(enriched, current)
         best_targets[index] = current
         best_issues[index] = issues
@@ -508,7 +392,10 @@ def _translate_unified_and_repair(
         if not repair_pending:
             break
 
-        def _repair(item: tuple[int, dict[str, Any], list[dict[str, Any]]]) -> str:
+        def _repair(
+            item: tuple[int, dict[str, Any], list[dict[str, Any]]],
+            attempt: int = attempt,
+        ) -> str:
             index, enriched, issues = item
             payload = {
                 **enriched, "target_text": best_targets.get(index, ""),
@@ -524,6 +411,12 @@ def _translate_unified_and_repair(
         improved = False
         for (index, enriched, _previous_issues), tgt in zip(repair_pending, repaired):
             candidate = str(tgt or "")
+            _record_candidate(
+                candidates_by_id,
+                str(enriched.get("segment_id") or ""),
+                f"Repair #{attempt}",
+                candidate,
+            )
             if candidate in seen_candidates.setdefault(index, set()):
                 continue
             seen_candidates[index].add(candidate)
@@ -557,6 +450,7 @@ def _escalate_ambiguous(
     fallback_mode: bool = False,
     extra_flag_ids: set[str] | None = None,
     heuristic_decisions: dict[str, str] | None = None,
+    candidates_by_id: dict[str, list[dict[str, str]]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, str]]:
     """Send only QA-flagged/ambiguous blocks to an optional stronger translator."""
     if not pending_ids:
@@ -616,6 +510,13 @@ def _escalate_ambiguous(
             return ""
 
     results = run_bounded(_ask, jobs, config.get("provider_max_workers"))
+    for (index, _enriched, _current, _det, _sem), raw_candidate in zip(jobs, results):
+        _record_candidate(
+            candidates_by_id,
+            str(translated[index].get("segment_id") or ""),
+            "Strong Model",
+            str(raw_candidate or ""),
+        )
     changed = False
     fallback_decisions: dict[str, str] = {}
     if fallback_mode:
@@ -740,6 +641,33 @@ def _write_human_review(
     return write_review_tsv(path, segments, "p6_translate", statuses)
 
 
+def _write_human_review_candidates(
+    project: Path,
+    flags: dict[str, list[str]],
+    candidates_by_id: dict[str, list[dict[str, str]]],
+) -> Path | None:
+    path = Path(project) / "project" / "review" / "p6_translate_candidates.json"
+    if not flags:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    filtered = {
+        sid: candidates_by_id[sid]
+        for sid in sorted(flags)
+        if candidates_by_id.get(sid)
+    }
+    if not filtered:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    write_json(path, filtered, compact=False)
+    return path
+
+
 def _assemble_translated(
     items: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
     targets: list[str | None], table_targets: dict[int, dict[str, Any]],
@@ -795,8 +723,17 @@ def translate(project: Path, out_dir: Path, config: dict[str, Any]) -> dict[str,
     pre_analysis, pre_path = ctx["pre_analysis"], out_dir / "pre_translation.json"
     write_json(pre_path, pre_analysis)
 
+    learned_examples = load_learned_examples(
+        resolve_learned_jsonl(config),
+        domain=str(config.get("terminology_domain") or config.get("domain") or ""),
+    )
+    from p0_core.knowledge_home import KnowledgeStore, resolve_knowledge_db_path
+    _kb_db_path = resolve_knowledge_db_path(config)
+    knowledge_store = KnowledgeStore(_kb_db_path) if _kb_db_path.is_file() else None
     items, targets, pending, table_pending, provider_missing = _build_segments(
         rich, pre_analysis, decisions, translator, config, target_lang,
+        learned_examples=learned_examples,
+        knowledge_store=knowledge_store,
     )
     if provider_missing:
         return {
@@ -807,10 +744,11 @@ def translate(project: Path, out_dir: Path, config: dict[str, Any]) -> dict[str,
                     "source_language": source_lang, "target_language": target_lang,
                     "segments": []},
         }
+    candidates_by_id: dict[str, list[dict[str, str]]] = {}
     _translate_prose_groups(pending, targets, translator, glossary, project, config)
     table_targets = _translate_unified_and_repair(
         pending, table_pending, targets, translator, glossary, project, config,
-        source_lang, target_lang, decisions,
+        source_lang, target_lang, decisions, candidates_by_id=candidates_by_id,
     )
     translated = _assemble_translated(items, targets, table_targets)
     pending_ids = {str(enriched.get("segment_id") or "") for _index, enriched in pending}
@@ -827,7 +765,7 @@ def translate(project: Path, out_dir: Path, config: dict[str, Any]) -> dict[str,
         translated, semantic_qa, fallback_round = _escalate_ambiguous(
             translated, pending_ids, enriched_by_id, glossary, base_decisions, project, config,
             source_lang, target_lang, escalation_fn, fallback_mode=fallback_mode,
-            extra_flag_ids=previous_flags,
+            extra_flag_ids=previous_flags, candidates_by_id=candidates_by_id,
         )
         if fallback_round:
             all_fallback_decisions.update(fallback_round)
@@ -845,6 +783,7 @@ def translate(project: Path, out_dir: Path, config: dict[str, Any]) -> dict[str,
         staged_decisions_path = out_dir / "decisions_fallback.json"
         write_json(staged_decisions_path, decisions)
     human_review_path = _write_human_review(project, translated, flags)
+    _write_human_review_candidates(project, flags, candidates_by_id)
 
     ctx_path = out_dir / "context.json"
     write_json(ctx_path, {

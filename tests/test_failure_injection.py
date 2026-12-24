@@ -6,10 +6,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import pymupdf
 
+from p0_core.tex_compiler import compile_tex_to_pdf
 from p0_core.gates import GateManifest
 from p0_core.io_utils import write_json
 from p0_core.orchestrator import PhaseOrchestrator
@@ -73,9 +75,18 @@ class PipelineCase(unittest.TestCase):
 
 
 class ConditionalPdfTests(PipelineCase):
+    def run_without_target_engine(self, mode):
+        # Isolate source reconstruction so the actual target engine lookup still runs.
+        def compile_source(*args, **kwargs):
+            kwargs["compiler"] = fake_tex_compiler
+            return compile_tex_to_pdf(*args, **kwargs)
+
+        cfg = self.base_config(pdf_mode=mode, target_pdf_engine="definitely-missing-tex-engine", tex_compiler=None)
+        with patch("p4_reconstruct.implementation.compile_tex_to_pdf", compile_source):
+            return PhaseOrchestrator(self.project, config=cfg).run()
+
     def test_required_pdf_without_engine_fails_closed(self):
-        cfg = self.base_config(pdf_mode="required", target_pdf_engine="definitely-missing-tex-engine", tex_compiler=None)
-        res = PhaseOrchestrator(self.project, config=cfg).run()
+        res = self.run_without_target_engine("required")
         self.assertEqual(res.status, "validation_failed")
         self.assertEqual(res.exit_code, 1)
         self.assertEqual(res.failed_phase, "p9_export")
@@ -86,8 +97,7 @@ class ConditionalPdfTests(PipelineCase):
         self.assertFalse((self.project / "results").exists())
 
     def test_optional_pdf_without_engine_is_not_feasible(self):
-        cfg = self.base_config(pdf_mode="optional", target_pdf_engine="definitely-missing-tex-engine", tex_compiler=None)
-        res = PhaseOrchestrator(self.project, config=cfg).run()
+        res = self.run_without_target_engine("optional")
         self.assertEqual(res.status, "complete", res.to_dict())
         doc = json.loads((self.project / "project/artifacts/p9_export/target_document.json").read_text())
         self.assertEqual(doc["pdf_status"], "not_feasible")
@@ -340,7 +350,17 @@ class CliTests(unittest.TestCase):
             project.mkdir()
             pdf = Path(tmp) / "sample.pdf"
             pdf.write_bytes(MINIMAL_PDF)
-            base = [sys.executable, "-m", "p0_core.cli", "run", "--project", str(project),
+            # Run the CLI in a fresh process with only the typesetter replaced.
+            entry = """
+import sys
+sys.path.insert(0, "tests")
+from _fixtures import fake_tex_compiler
+from p0_core import cli
+build_config = cli.build_config
+cli.build_config = lambda args: dict(build_config(args), tex_compiler=fake_tex_compiler)
+raise SystemExit(cli.main())
+"""
+            base = [sys.executable, "-c", entry, "run", "--project", str(project),
                     "--source-pdf", str(pdf), "--pdf-mode", "not_requested", "--mock-mode", "--json"]
             proc = subprocess.run(base, cwd=str(ROOT), capture_output=True, text=True, timeout=120)
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)

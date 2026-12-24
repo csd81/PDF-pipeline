@@ -390,7 +390,7 @@ class ProductionProviderTests(unittest.TestCase):
         self.pdf.write_bytes(MINIMAL_PDF)
 
     def test_missing_providers_fail_closed(self):
-        base = {"source_pdf": str(self.pdf), "pdf_mode": "not_requested"}
+        base = {"source_pdf": str(self.pdf), "pdf_mode": "not_requested", "tex_compiler": fake_tex_compiler}
         res = PhaseOrchestrator(self.project, config=dict(base)).run()
         self.assertEqual(res.status, "validation_failed")
         self.assertEqual(res.failed_phase, "p2_vision")

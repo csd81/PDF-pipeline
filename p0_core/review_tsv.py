@@ -27,6 +27,30 @@ REVIEW_TSV_COLUMNS = (
 _SENTENCE_END_RE = re.compile(r"[.!?]+[\"')\]]*(?=\s+|$)")
 
 
+def row_segment_ids(row: Mapping[str, Any]) -> list[str]:
+    """Extract deduplicated source segment IDs from a review TSV row."""
+    ids = [
+        part.strip()
+        for part in str(row.get("source_object_ids") or "").split(",")
+        if part.strip()
+    ]
+    if not ids and row.get("alignment_id"):
+        prefix = str(row["alignment_id"]).split(":", 1)[0].strip()
+        if prefix:
+            ids = [prefix]
+    return list(dict.fromkeys(ids))
+
+
+def sentence_order(row: Mapping[str, Any]) -> int:
+    """Return the 1-based sentence index from alignment_id ('<id>:s<N>'), or 0."""
+    aid = str(row.get("alignment_id") or "")
+    if ":s" in aid:
+        suffix = aid.rsplit(":s", 1)[1].strip()
+        if suffix.isdigit():
+            return int(suffix)
+    return 0
+
+
 def split_sentences(text: Any) -> list[str]:
     """Lossless sentence spans that never split inside protected tokens."""
     raw = str(text or "")
@@ -135,7 +159,9 @@ def write_review_tsv(
 __all__ = [
     "REVIEW_TSV_COLUMNS",
     "align_sentences",
+    "row_segment_ids",
     "segment_statuses",
+    "sentence_order",
     "split_sentences",
     "write_review_tsv",
 ]
