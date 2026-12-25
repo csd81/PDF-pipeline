@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from core.config import RuntimeConfig
 from core.docx_export import export_docx
 from core.errors import InsufficientDiskSpaceError
 from core.io_utils import (
@@ -14,7 +15,11 @@ from core.io_utils import (
     write_text_atomic,
 )
 from core.phase_contract import resolve_resource_limits
-from core.phase_helpers import committed_artifact_path
+from core.phase_helpers import (
+    committed_artifact_path,
+    resolve_document_model_path,
+    resolve_translation_path,
+)
 from core.resources import ensure_disk_capacity
 from core.tex_utils import compile_tex_to_pdf
 from core.text_utils import coverage_key
@@ -168,19 +173,20 @@ def _compile_target_pdf(
             write_text_atomic(tex_path, rendered)
             result["tex_path"] = tex_path
             asset_paths.extend(vector_assets)
+            rt = RuntimeConfig.from_mapping(config)
             ok, compile_error = compile_tex_to_pdf(
                 tex_path, candidate_pdf, out_dir,
                 compiler=config.get("target_pdf_compiler") or config.get("tex_compiler"),
-                engine=str(config.get("target_pdf_engine") or config.get("tex_engine") or "tectonic"),
-                timeout_s=float(config.get("tex_timeout_s") or 120.0),
+                engine=rt.tex_engine,
+                timeout_s=rt.tex_timeout_s,
             )
     else:
         ok = False
     if ok:
         verification = _verify_pdf(candidate_pdf, objects, {
             "pages": pages, "lock_id": proof["lock_id"],
-            "source_language": proof.get("source_language") or config.get("source_language") or "en",
-            "target_language": proof.get("target_language") or config.get("target_language") or "hu",
+            "source_language": proof.get("source_language") or RuntimeConfig.from_mapping(config).source_language,
+            "target_language": proof.get("target_language") or RuntimeConfig.from_mapping(config).target_language,
         }, cpu_workers=cpu_workers)
         result["verification"] = verification
         if verification.get("verified"):
@@ -205,19 +211,15 @@ def build_target(
 ) -> dict[str, Any]:
     if s1_dir is not None and s2_dir is not None:
         s1_root, s2_root = Path(s1_dir), Path(s2_dir)
-        locked_model = s1_root / "locked" / "document_model.json"
-        model = read_json(locked_model if locked_model.is_file() else (s1_root / "document_model.json"))
-        proof_file = s2_root / "proofread_final.json"
-        if not proof_file.is_file():
-            proof_file = s2_root / "translation.json"
-        proof = read_json(proof_file)
+        model = read_json(resolve_document_model_path(project, ingest_dir=s1_root))
+        proof = read_json(resolve_translation_path(project, translate_dir=s2_root))
         figures_file = s2_root / "figures.json"
         figures_doc = read_json(figures_file) if figures_file.is_file() else {"figures": {}}
         fig_root: Path | None = s2_root if figures_file.is_file() else None
         src_pdf: Path | None = s1_root / "source.pdf"
     else:
-        model = read_json(committed_artifact_path(project, "ingest", "locked", "document_model.json"))
-        proof = read_json(committed_artifact_path(project, "translate", "proofread_final.json"))
+        model = read_json(resolve_document_model_path(project))
+        proof = read_json(resolve_translation_path(project))
         figures_doc = read_json(committed_artifact_path(project, "translate", "figures.json"))
         fig_root = None
         src_pdf = None
@@ -225,7 +227,8 @@ def build_target(
     pages, objects, missing_translation, asset_paths = _assemble_target_pages(
         project, out_dir, model, proof, figures_doc, figures_dir=fig_root,
     )
-    max_ratio = float(config.get("max_expansion_ratio") or 1.25)
+    rt = RuntimeConfig.from_mapping(config)
+    max_ratio = rt.max_expansion_ratio
     expansion = _expansion_metrics(objects, max_ratio)
     compiled = _compile_target_pdf(
         project, out_dir, config, pages, objects, proof, asset_paths,
@@ -240,8 +243,8 @@ def build_target(
     out_path = out_dir / "target_document.json"
     doc = {
         "schema_version": 1, "lock_id": proof["lock_id"],
-        "source_language": proof.get("source_language") or config.get("source_language") or "en",
-        "target_language": proof.get("target_language") or config.get("target_language") or "hu",
+        "source_language": proof.get("source_language") or rt.source_language,
+        "target_language": proof.get("target_language") or rt.target_language,
         "pdf_mode": pdf_mode, "pdf_status": pdf_status,
         "pdf_path": pdf_path.name if pdf_path is not None else None,
         "pages": pages, "stats": {"page_count": len(pages), "object_count": len(objects)},

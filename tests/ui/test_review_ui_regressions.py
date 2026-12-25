@@ -25,21 +25,25 @@ from core.quality_adapter import _GenericLinguisticValidator, quality_hard_issue
 from core.redaction import collect_secret_values, is_secret_key
 from core.tex_utils import TEX_UNICODE_FALLBACK_PREAMBLE, UNSAFE_TEX_RE, is_equation_line
 from core.semantic_qa import evaluate_semantic_qa
-from core import usage_tracker
-from core.usage_tracker import aggregate_api_usage, invoke_tracked_callable, run_bounded
+from core import budget
+from core.budget import aggregate_api_usage
+from core.execution import invoke_tracked_callable, run_bounded
 from core.budget import budget_ledger
 from core.run_log import append_event
-from export.build_qa import evaluate as build_qa_evaluate
-from export.build_validator import validate as build_validate
+from export.validator import evaluate_build as build_qa_evaluate
+from export.validator import validate_build as build_validate
 from export.assembler import _compile_target_pdf
 from ingest.reconstruct_implementation import render_latex
-from export.implementation import LayoutOverflowError, _layout_reflow_entries, render_target_latex
+from export.reflow_latex import LayoutOverflowError, _layout_reflow_entries, render_target_latex
 from export.reflow_latex import _collect_fixed_anchors
 from export.pdf_verifier import _check_figure_refs
-from export.md_validator import _validate_markdown
-from export.implementation import _verify_pdf
+from export.validator import _validate_markdown
+from export.pdf_verifier import _verify_pdf
 from ingest.verify_implementation import _check_verification_text, _missing_numbers
 from _fixtures import MINIMAL_PDF, fake_tex_compiler
+from ui.exporter import finalize_and_export
+from ui.knowledge_db import KnowledgeDB
+from ui.redraft import propagate_fixes, redraft_item
 
 
 class AuditRegressionTests(unittest.TestCase):
@@ -221,6 +225,10 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(final["status"], "failed")
             self.assertEqual(final["stage"], "Failed at translate")
             self.assertIn("translation_provider_missing", final["error"])
+            failure_log = "\n".join(final.get("logs") or [])
+            self.assertIn("Saved doc.md", failure_log)
+            self.assertIn("Failed at translate", failure_log)
+            self.assertIn("translation_provider_missing", failure_log)
             self.assertFalse(stale_tsv.exists())
 
             class FakeOrchestrator:
@@ -264,7 +272,6 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_review_redraft_uses_central_sqlite_fts_examples(self) -> None:
         from core.review_tsv import REVIEW_TSV_COLUMNS
-        from ui.knowledge_db import KnowledgeDB
         from ui.store import ReviewStore
 
         with tempfile.TemporaryDirectory() as td:
@@ -285,7 +292,7 @@ class AuditRegressionTests(unittest.TestCase):
                 kb_dir=tmp / "kb",
                 learned_jsonl=tmp / "kb" / "learned_v1.jsonl",
             )
-            kb.sqlite_store.record_example(
+            kb.memory_store.record_example(
                 source_en="Regularization reduces variance at the cost of a small bias.",
                 draft_hu="A regularizáció kis elfogultsággal csökkenti a varianciát.",
                 approved_hu="A regularizáció kis torzítás árán csökkenti a varianciát.",
@@ -298,7 +305,7 @@ class AuditRegressionTests(unittest.TestCase):
                 captured["few_shot"] = segment.get("few_shot_examples")
                 return "A regularizáció kis torzítás árán csökkenti a varianciát."
 
-            store.redraft_item("p1_b1:s1", fake_translator)
+            redraft_item(store, "p1_b1:s1", fake_translator)
             few_shot = captured.get("few_shot")
             self.assertIsInstance(few_shot, list)
             assert isinstance(few_shot, list)
@@ -388,9 +395,9 @@ class AuditRegressionTests(unittest.TestCase):
                 tsv_path=tsv_path,
                 knowledge_db=KnowledgeDB(kb_dir=tmp / "kb"),
             )
-            result = store.finalize_and_export()
+            result = finalize_and_export(store, )
             self.assertTrue(result["exported"])
-            hits = store.knowledge_db.sqlite_store.retrieve_few_shot(
+            hits = store.knowledge_db.memory_store.retrieve_few_shot(
                 "Beta.", domain="ml", max_examples=3, include_rejected=True
             )
             self.assertEqual(hits[0]["approved_target"], "Beta helyes.")
@@ -438,7 +445,7 @@ class AuditRegressionTests(unittest.TestCase):
                     },
                 }
 
-            store.redraft_item(
+            redraft_item(store, 
                 "p1_b1:s1", fake_translator,
                 config={"run_id": "review-tracked", "budget_usd": 10.0},
             )
@@ -448,7 +455,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(usage["output_tokens"], 7)
             self.assertEqual(usage["by_phase"]["review_redraft"]["calls"], 1)
 
-            prop = store.propagate_fixes(
+            prop = propagate_fixes(store, 
                 source_alignment_id="p1_b1:s1",
                 translator_fn=fake_translator,
                 config={"run_id": "prop-tracked", "budget_usd": 10.0},
@@ -463,7 +470,7 @@ class AuditRegressionTests(unittest.TestCase):
         from ui.server import create_server
 
         args = build_review_parser().parse_args([
-            "--model", "worker-model", "--provider", "openai",
+            ".", "--model", "worker-model", "--provider", "openai",
             "--base-url", "http://localhost:9000/v1", "--api-key-env", "MY_KEY",
             "--api", "responses", "--service-tier", "default", "--effort", "high",
             "--strong-model", "strong-model", "--strong-provider", "openrouter",
@@ -533,7 +540,7 @@ class AuditRegressionTests(unittest.TestCase):
             reval = store.revalidate_pending(mark_clean_resolved=True)
             self.assertEqual(reval["now_clean_ids"], ["p1_b1:s1"])
 
-            exp = store.finalize_and_export(pipeline_config={"mock_mode": True})
+            exp = finalize_and_export(store, pipeline_config={"mock_mode": True})
             self.assertTrue(exp["exported"])
             self.assertTrue((project / "results" / "summary.json").is_file())
             self.assertTrue((project / "results" / "summary.md").is_file())
@@ -587,6 +594,13 @@ class AuditRegressionTests(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertEqual(final["status"], "ready_for_review", final)
                 self.assertTrue(Path(final["tsv_path"]).is_file())
+                logs = "\n".join(final.get("logs") or [])
+                self.assertIn("ingest: starting", logs)
+                self.assertIn("Reading digital MD document", logs)
+                self.assertIn("ingest: passed", logs)
+                self.assertIn("translate: starting", logs)
+                self.assertIn("translate: Loading source segments", logs)
+                self.assertIn("Ready for review", logs)
             finally:
                 server.shutdown()
                 server.server_close()
@@ -734,7 +748,7 @@ class AuditRegressionTests(unittest.TestCase):
                 knowledge_db=KnowledgeDB(kb_dir=kb_dir),
             )
             with self.assertRaises(ValueError) as ctx:
-                store.finalize_and_export()
+                finalize_and_export(store, )
             message = str(ctx.exception)
             self.assertIn("deterministic QA", message)
             self.assertIn("p1_b1", message)
@@ -865,7 +879,7 @@ class AuditRegressionTests(unittest.TestCase):
             )
             store = ReviewStore(project, tsv_path=tsv, knowledge_db=KnowledgeDB(kb_dir=tmp / "kb"))
             with self.assertRaises(ValueError) as ctx:
-                store.finalize_and_export(
+                finalize_and_export(store, 
                     pipeline_config={"glossary": {"learning rate": "tanulási sebesség"}},
                 )
             self.assertIn("glossary_term_missing", str(ctx.exception))
@@ -873,7 +887,8 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_ingest_and_vector_crop_handle_nonzero_page_origin(self) -> None:
         from core.layout_render import crop_vector_pdf, pdf_text_lines_with_text, pdf_vector_rules
-        from ingest.extract_implementation import extract_document
+        from ingest.extract_ingest import ingest_pdf
+        from ingest.extract_native import extract_native
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -889,7 +904,12 @@ class AuditRegressionTests(unittest.TestCase):
             project = root / "proj"
             out_dir = root / "p1_out"
             out_dir.mkdir(parents=True)
-            res = extract_document(project, out_dir, pdf, {})
+            ingest_res = ingest_pdf(project, out_dir, pdf, {})
+            extract_res = extract_native(project, out_dir, {}, p1_dir=out_dir)
+            res = {
+                "passed": bool(ingest_res.get("passed") and extract_res.get("passed")),
+                "ingest": ingest_res, "extract": extract_res, "doc": extract_res.get("doc", {}),
+            }
             self.assertTrue(res["passed"], res)
 
             page_doc = res["doc"]["pages"][0]
@@ -957,8 +977,7 @@ class AuditRegressionTests(unittest.TestCase):
                 return_value={"translator": lambda seg, g=None: "Az L2 regularizáció kis torzítással csökkenti a varianciát."},
             ):
                 rc = cli_main([
-                    "propagate",
-                    "--project", str(project),
+                    "propagate", str(project),
                     "--kb-dir", str(tmp / "kb"),
                     "--model", "fake-model",
                     "--propagate-from", "p1_b1:s1",
@@ -997,9 +1016,8 @@ class AuditRegressionTests(unittest.TestCase):
             )
 
             rc1 = cli_main([
-                "promote",
+                "promote", str(project),
                 "--kb-dir", str(kb_dir),
-                "--project", str(project),
                 "--promote-kind", "variant",
                 "--source-term", "learning rate",
                 "--target-term", "tanulási sebesség",
@@ -1011,7 +1029,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertIn("A tanulási sebesség 0,01.", tsv.read_text(encoding="utf-8").splitlines()[1].split("\t")[-1])
 
             rc2 = cli_main([
-                "promote",
+                "promote", str(project),
                 "--kb-dir", str(kb_dir),
                 "--promote-kind", "false_friend",
                 "--source-term", "bias",
@@ -1057,8 +1075,7 @@ class AuditRegressionTests(unittest.TestCase):
                 return_value={"translator": lambda seg, g=None: "A modell 16 GB memóriát használ."},
             ):
                 rc = cli_main([
-                    "redraft",
-                    "--project", str(project),
+                    "redraft", str(project),
                     "--kb-dir", str(tmp / "kb"),
                     "--model", "fake-model",
                     "--redraft-id", "p1_b1:s1",
@@ -1114,7 +1131,7 @@ class AuditRegressionTests(unittest.TestCase):
 
             buf_q = io.StringIO()
             with contextlib.redirect_stdout(buf_q):
-                rc_q = cli_main(["queue", "--project", str(project), "--kb-dir", str(tmp / "kb"), "--status", "pending", "--json"])
+                rc_q = cli_main(["queue", str(project), "--kb-dir", str(tmp / "kb"), "--status", "pending", "--json"])
             self.assertEqual(rc_q, 0)
             q_payload = json.loads(buf_q.getvalue())
             self.assertEqual(q_payload["total"], 2)
@@ -1124,7 +1141,7 @@ class AuditRegressionTests(unittest.TestCase):
 
             buf_s = io.StringIO()
             with contextlib.redirect_stdout(buf_s):
-                rc_s = cli_main(["show", "--project", str(project), "--kb-dir", str(tmp / "kb"), "--show", "p1_b1:s1", "--json"])
+                rc_s = cli_main(["show", str(project), "--kb-dir", str(tmp / "kb"), "--alignment-id", "p1_b1:s1", "--json"])
             self.assertEqual(rc_s, 0)
             item_payload = json.loads(buf_s.getvalue())
             self.assertEqual(item_payload["alignment_id"], "p1_b1:s1")
@@ -1138,8 +1155,8 @@ class AuditRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             kb_dir = tmp / "kb"
-            project = tmp / "ws_docx"
-            docx_path = tmp / "input.docx"
+            docx_path = tmp / "ws_docx.docx"
+            project = docx_path.with_suffix("")
             doc_xml = (
                 '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                 '<w:document xmlns:w="http://openxmlformats.org">'
@@ -1153,21 +1170,21 @@ class AuditRegressionTests(unittest.TestCase):
                 return_value={"translator": lambda seg, g=None: "A modell 32 GB memóriát használ."},
             ):
                 rc_run = cli_main([
-                    "run", "--source", str(docx_path), "--project", str(project),
+                    "run", str(docx_path),
                     "--kb-dir", str(kb_dir), "--model", "fake-model", "--json",
                 ])
             self.assertEqual(rc_run, 1)
 
             self.assertEqual(
                 cli_main([
-                    "validate", "--project", str(project), "--kb-dir", str(kb_dir),
+                    "validate", str(project), "--kb-dir", str(kb_dir),
                     "--alignment-id", "p1_b1:s1", "--draft-text", "A modell 32 GB memóriát használ.",
                 ]),
                 1,
             )
             self.assertEqual(
                 cli_main([
-                    "validate", "--project", str(project), "--kb-dir", str(kb_dir),
+                    "validate", str(project), "--kb-dir", str(kb_dir),
                     "--alignment-id", "p1_b1:s1", "--draft-text", "A modell 16 GB memóriát használ.",
                 ]),
                 0,
@@ -1175,7 +1192,7 @@ class AuditRegressionTests(unittest.TestCase):
 
             self.assertEqual(
                 cli_main([
-                    "save", "--project", str(project), "--kb-dir", str(kb_dir),
+                    "save", str(project), "--kb-dir", str(kb_dir),
                     "--alignment-id", "p1_b1:s1", "--proposal", "A modell 16 GB memóriát használ.",
                 ]),
                 0,
@@ -1183,12 +1200,12 @@ class AuditRegressionTests(unittest.TestCase):
             buf_kb = io.StringIO()
             with contextlib.redirect_stdout(buf_kb):
                 self.assertEqual(cli_main(["kb-stats", "--kb-dir", str(kb_dir), "--json"]), 0)
-            self.assertEqual(json.loads(buf_kb.getvalue())["counts"]["sqlite_examples"], 1)
+            self.assertEqual(json.loads(buf_kb.getvalue())["counts"]["memory_examples"], 1)
 
-            self.assertEqual(cli_main(["export-decisions", "--project", str(project), "--kb-dir", str(kb_dir)]), 0)
+            self.assertEqual(cli_main(["export-decisions", str(project), "--kb-dir", str(kb_dir)]), 0)
             self.assertTrue((project / "decisions.json").is_file())
 
-            self.assertEqual(cli_main(["export", "--project", str(project), "--kb-dir", str(kb_dir)]), 0)
+            self.assertEqual(cli_main(["export", str(project), "--kb-dir", str(kb_dir)]), 0)
             self.assertTrue((project / "results" / "target.docx").is_file())
             self.assertTrue((project / "results" / "target.md").is_file())
 
@@ -1225,17 +1242,16 @@ class AuditRegressionTests(unittest.TestCase):
 
             captured_cfg: dict[str, object] = {}
 
-            def fake_finalize(self, *, pipeline_config=None):
+            def fake_finalize(store, *, pipeline_config=None):
                 captured_cfg.update(pipeline_config or {})
                 return {
                     "exported": True, "mode": "full_pipeline",
                     "results_dir": str(project / "results"), "locked_examples": 1, "files": [],
                 }
 
-            with patch("ui.store.ReviewStore.finalize_and_export", fake_finalize):
+            with patch("core.cli.finalize_and_export", fake_finalize):
                 rc = cli_main([
-                    "export",
-                    "--project", str(project),
+                    "export", str(project),
                     "--kb-dir", str(tmp / "kb"),
                     "--pdf-mode", "required",
                     "--mock-mode",
@@ -1253,11 +1269,11 @@ class AuditRegressionTests(unittest.TestCase):
             tmp = Path(td)
             samples = tmp / "samples"
             samples.mkdir()
-            md = samples / "notes.md"
+            md = samples / "notes_md.md"
             md.write_text("# Notes\n\nRegularization reduces variance.\n", encoding="utf-8")
-            txt = samples / "notes.txt"
+            txt = samples / "notes_txt.txt"
             txt.write_text("The model uses 16 GB of memory.\n", encoding="utf-8")
-            docx = samples / "notes.docx"
+            docx = samples / "notes_docx.docx"
             doc_xml = (
                 '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                 '<w:document xmlns:w="http://openxmlformats.org"><w:body>'
@@ -1268,9 +1284,9 @@ class AuditRegressionTests(unittest.TestCase):
                 zf.writestr("word/document.xml", doc_xml)
             kb = tmp / "kb"
             for source in (md, txt, docx):
-                project = tmp / f"ws_{source.suffix.lstrip('.')}"
+                project = source.with_suffix("")
                 rc = cli_main([
-                    "run", "--source", str(source), "--project", str(project),
+                    "run", str(source),
                     "--kb-dir", str(kb), "--mock-mode", "--json",
                 ])
                 self.assertEqual(rc, 0, source)

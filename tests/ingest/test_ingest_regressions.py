@@ -25,19 +25,20 @@ from core.quality_adapter import _GenericLinguisticValidator, quality_hard_issue
 from core.redaction import collect_secret_values, is_secret_key
 from core.tex_utils import TEX_UNICODE_FALLBACK_PREAMBLE, UNSAFE_TEX_RE, is_equation_line
 from core.semantic_qa import evaluate_semantic_qa
-from core import usage_tracker
-from core.usage_tracker import aggregate_api_usage, invoke_tracked_callable, run_bounded
+from core import budget
+from core.budget import aggregate_api_usage
+from core.execution import invoke_tracked_callable, run_bounded
 from core.budget import budget_ledger
 from core.run_log import append_event
-from export.build_qa import evaluate as build_qa_evaluate
-from export.build_validator import validate as build_validate
+from export.validator import evaluate_build as build_qa_evaluate
+from export.validator import validate_build as build_validate
 from export.assembler import _compile_target_pdf
 from ingest.reconstruct_implementation import render_latex
-from export.implementation import LayoutOverflowError, _layout_reflow_entries, render_target_latex
+from export.reflow_latex import LayoutOverflowError, _layout_reflow_entries, render_target_latex
 from export.reflow_latex import _collect_fixed_anchors
 from export.pdf_verifier import _check_figure_refs
-from export.md_validator import _validate_markdown
-from export.implementation import _verify_pdf
+from export.validator import _validate_markdown
+from export.pdf_verifier import _verify_pdf
 from ingest.verify_implementation import _check_verification_text, _missing_numbers
 from _fixtures import MINIMAL_PDF, fake_tex_compiler
 
@@ -373,7 +374,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertIn("\\fontsize{14.04bp}", tex)
 
     def test_ingestion_ocr_qa_runs_in_parallel(self):
-        from ingest.reconstruct_qa import evaluate as p4_qa_evaluate
+        from ingest.validator import evaluate_reconstruction as p4_qa_evaluate
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -488,7 +489,8 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_rotated_and_cropped_pdf_coordinates_consistent_across_p1_p2_p3(self) -> None:
         from core.page_strategy import analyze_page
-        from ingest.extract_implementation import extract_document
+        from ingest.extract_ingest import ingest_pdf
+        from ingest.extract_native import extract_native
         from ingest.vision_implementation import run_vision
         from ingest.document_implementation import build_document
 
@@ -516,7 +518,12 @@ class AuditRegressionTests(unittest.TestCase):
             p3_out = p1_out
             p1_out.mkdir(parents=True)
 
-            r1 = extract_document(project, p1_out, pdf, {})
+            ingest_res = ingest_pdf(project, p1_out, pdf, {})
+            extract_res = extract_native(project, p1_out, {}, p1_dir=p1_out)
+            r1 = {
+                "passed": bool(ingest_res.get("passed") and extract_res.get("passed")),
+                "ingest": ingest_res, "extract": extract_res, "doc": extract_res.get("doc", {}),
+            }
             self.assertTrue(r1["passed"], r1)
             self.assertEqual(r1["doc"]["pages"][0]["width"], expected_w)
             self.assertEqual(r1["doc"]["pages"][0]["height"], expected_h)
@@ -534,3 +541,74 @@ class AuditRegressionTests(unittest.TestCase):
             r3 = build_document(project, p3_out, {})
             self.assertTrue(r3["passed"], r3)
             self.assertEqual(r3["reconciled_doc"]["unresolved"], [])
+
+    def test_scanned_pdf_skips_strict_source_lock_and_extracts_text_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf = root / "scanned.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page(width=595, height=842)
+            page.draw_rect(pymupdf.Rect(36, 36, 500, 100), color=(0, 0, 0), fill=(0.7, 0.7, 0.7))
+            pdf.write_bytes(doc.tobytes())
+            doc.close()
+
+            def scanned_vision(_page):
+                return {
+                    "regions": [{
+                        "id": "p1_b1", "kind": "paragraph",
+                        "text": "Scanned text 1.", "bbox": [36, 36, 500, 100],
+                    }]
+                }
+
+            project = root / "proj"
+            cfg = {
+                "source_document": str(pdf),
+                "source_format": "pdf",
+                "strict_source_lock": True,
+                "pdf_mode": "not_requested",
+                "mock_mode": True,
+                "provider_max_workers": 2,
+                "vision_caller": scanned_vision,
+            }
+            progress_events: list[str] = []
+            res = PhaseOrchestrator(
+                project, required_phases=("ingest",), config=cfg,
+                progress_callback=progress_events.append,
+            ).run()
+            self.assertTrue(res.passed, res.to_dict())
+            self.assertIsNone(res.failed_phase)
+            progress_text = "\n".join(progress_events)
+            self.assertIn("ingest: Inspecting source PDF", progress_text)
+            self.assertIn("ingest: Scanned PDF detected", progress_text)
+            self.assertIn("ingest: vision: page 1/1 processed", progress_text)
+            self.assertIn("ingest: passed", progress_text)
+
+            p1_dir = project / "project/artifacts/ingest"
+            lock = read_json(p1_dir / "source_lock.json")
+            self.assertEqual(lock["verification_method"], "scanned_text_only")
+            manifest = read_json(p1_dir / "manifest.json")
+            self.assertFalse(manifest["detail"]["strict"])
+            self.assertTrue(manifest["detail"]["scanned_pdf"])
+            self.assertFalse((p1_dir / "document.tex").exists())
+            self.assertFalse((p1_dir / "document.pdf").exists())
+            model = read_json(p1_dir / "document_model.json")
+            self.assertEqual(model["pages"][0]["objects"][0]["text"], "Scanned text 1.")
+
+    def test_math_fragment_classification_keeps_author_and_prose_paragraphs(self) -> None:
+        from ingest.extract_native import _is_math_fragment_block
+
+        self.assertTrue(_is_math_fragment_block({
+            "kind": "paragraph", "text": "ezi/T\nP", "math_candidate": True,
+            "math_span_ratio": 1.0, "primary_font_name": "CMMI7",
+            "math_fonts": ["CMEX10", "CMMI7", "CMSY10"],
+        }))
+        self.assertFalse(_is_math_fragment_block({
+            "kind": "paragraph", "text": "Geoffrey Hinton∗†", "math_candidate": True,
+            "math_span_ratio": 0.5, "primary_font_name": "Times-Bold",
+            "math_fonts": ["CMSY7"],
+        }))
+        self.assertFalse(_is_math_fragment_block({
+            "kind": "paragraph", "text": "Neural networks typically produce class probabilities.",
+            "math_candidate": True, "math_span_ratio": 0.55,
+            "primary_font_name": "Times-Roman", "math_fonts": ["CMMI10", "CMSY10"],
+        }))

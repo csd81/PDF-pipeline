@@ -12,14 +12,12 @@ from quality.deduplication import deduplicate_issues
 from quality.evaluator import (
     EvaluationResult,
     QualityEvaluator,
-    SegmentValidatorHook,
     count_source_words,
 )
 from quality.layout_validation import (
     BlockKind,
     BoundingBox,
     LayoutAction,
-    LayoutValidationResult,
     LayoutValidator,
     MISSING_GLYPH_CHARS,
     RenderedBlock,
@@ -29,14 +27,11 @@ from quality.layout_validation import (
 from quality.linguistic import (
     DEFAULT_CALQUE_RULES,
     CalqueRule,
-    LinguisticProofreader,
     LinguisticValidator,
 )
 from quality.math_validation import (
-    AstComparator,
     MathSpan,
     MathValidator,
-    SymPyAstComparator,
     extract_math_spans,
     tokenize_math,
 )
@@ -44,7 +39,6 @@ from quality.models import (
     Category,
     Decision,
     Detector,
-    DiagnosticScores,
     MergedQualityIssue,
     QualityIssue,
     QualityReport,
@@ -84,27 +78,25 @@ from quality.terminology import (
     MorphologicalAnalyzer,
     MorphologicalToken,
     NullMorphologicalAnalyzer,
-    TerminologyAdjudicator,
     TerminologyKnowledgeBase,
     TerminologyValidator,
 )
 
 __all__ = [
-    "Category", "Decision", "Detector", "DiagnosticScores", "MergedQualityIssue",
+    "Category", "Decision", "Detector", "MergedQualityIssue",
     "QualityIssue", "QualityReport", "Register", "RepairState", "SegmentQualitySummary", "Severity",
     "DEFAULT_DETECTOR_PRECEDENCE", "QUALITY_POLICY_SCHEMA_VERSION", "QUALITY_POLICY_VERSION",
     "QualityPolicy", "RegisterPolicy", "policy_digest", "policy_to_dict", "register_policy_to_dict",
-    "StructuralValidator", "AstComparator", "MathSpan", "MathValidator", "SymPyAstComparator",
-    "extract_math_spans", "tokenize_math",
+    "StructuralValidator", "MathSpan", "MathValidator", "extract_math_spans", "tokenize_math",
     "AcceptedVariantEntry", "DomainRuleEntry", "FalseFriendEntry", "GlossaryEntry",
     "DeterministicHungarianAnalyzer", "KeepEnglishEntry",
     "MorphologicalAnalyzer", "MorphologicalToken", "NullMorphologicalAnalyzer",
-    "TerminologyAdjudicator", "TerminologyKnowledgeBase", "TerminologyValidator",
+    "TerminologyKnowledgeBase", "TerminologyValidator",
     "ChapterConsistencyAnalyzer", "ChapterConsistencyResult", "TermConsistencySummary", "TermOccurrence",
-    "CalqueRule", "DEFAULT_CALQUE_RULES", "LinguisticProofreader", "LinguisticValidator",
+    "CalqueRule", "DEFAULT_CALQUE_RULES", "LinguisticValidator",
     "deduplicate_issues", "ScoringResult", "compute_mqm_per_1000", "score_issues",
     "build_quality_report", "decide_route", "segments_requiring_repair",
-    "EvaluationResult", "QualityEvaluator", "SegmentValidatorHook", "count_source_words",
-    "BlockKind", "BoundingBox", "LayoutAction", "LayoutValidationResult", "LayoutValidator", "MISSING_GLYPH_CHARS",
+    "EvaluationResult", "QualityEvaluator", "count_source_words",
+    "BlockKind", "BoundingBox", "LayoutAction", "LayoutValidator", "MISSING_GLYPH_CHARS",
     "RenderedBlock", "RenderedDocumentSnapshot", "RenderedPage",
 ]

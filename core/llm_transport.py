@@ -9,9 +9,13 @@ from typing import Any
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
+from core.config import ProviderConfig
 from core.errors import ConfigurationError
 
 DEFAULT_PROMPT_VERSION = "v3"
+DEFAULT_PROVIDER = "openai"
+DEFAULT_MODEL = "gpt-6-luna"
+DEFAULT_SERVICE_TIER = "flex"
 
 
 class ProviderHTTPError(RuntimeError):
@@ -25,7 +29,7 @@ PROVIDER_PROFILES: dict[str, dict[str, str]] = {
         "base_url": "https://api.openai.com/v1",
         "api_key_env": "OPENAI_API_KEY",
         "api": "responses",
-        "service_tier": "flex",
+        "service_tier": DEFAULT_SERVICE_TIER,
         "effort": "low",
     },
     "openrouter": {
@@ -311,7 +315,7 @@ def send_request(
                 extra_headers["HTTP-Referer"] = str(referer)
             if title:
                 extra_headers["X-Title"] = str(title)
-        timeout_s = float(config.get("provider_timeout_s") or 240.0)
+        timeout_s = ProviderConfig.from_mapping(config).timeout_s
         data = post_json(
             f"{settings['base_url']}/{endpoint}", payload, settings["api_key"], timeout_s, extra_headers,
         )
@@ -367,8 +371,11 @@ def chat(messages: list[dict[str, Any]], *, config: Mapping[str, Any]) -> dict[s
 
 
 __all__ = [
+    "DEFAULT_MODEL",
     "DEFAULT_MODEL_PRICING",
     "DEFAULT_PROMPT_VERSION",
+    "DEFAULT_PROVIDER",
+    "DEFAULT_SERVICE_TIER",
     "PROVIDER_PROFILES",
     "ProviderHTTPError",
     "build_chat_completions_payload",

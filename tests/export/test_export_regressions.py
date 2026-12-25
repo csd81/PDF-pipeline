@@ -25,19 +25,20 @@ from core.quality_adapter import _GenericLinguisticValidator, quality_hard_issue
 from core.redaction import collect_secret_values, is_secret_key
 from core.tex_utils import TEX_UNICODE_FALLBACK_PREAMBLE, UNSAFE_TEX_RE, is_equation_line
 from core.semantic_qa import evaluate_semantic_qa
-from core import usage_tracker
-from core.usage_tracker import aggregate_api_usage, invoke_tracked_callable, run_bounded
+from core import budget
+from core.budget import aggregate_api_usage
+from core.execution import invoke_tracked_callable, run_bounded
 from core.budget import budget_ledger
 from core.run_log import append_event
-from export.build_qa import evaluate as build_qa_evaluate
-from export.build_validator import validate as build_validate
+from export.validator import evaluate_build as build_qa_evaluate
+from export.validator import validate_build as build_validate
 from export.assembler import _compile_target_pdf
 from ingest.reconstruct_implementation import render_latex
-from export.implementation import LayoutOverflowError, _layout_reflow_entries, render_target_latex
+from export.reflow_latex import LayoutOverflowError, _layout_reflow_entries, render_target_latex
 from export.reflow_latex import _collect_fixed_anchors
 from export.pdf_verifier import _check_figure_refs
-from export.md_validator import _validate_markdown
-from export.implementation import _verify_pdf
+from export.validator import _validate_markdown
+from export.pdf_verifier import _verify_pdf
 from ingest.verify_implementation import _check_verification_text, _missing_numbers
 from _fixtures import MINIMAL_PDF, fake_tex_compiler
 
@@ -129,16 +130,19 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_table_cells_are_translated_in_one_bounded_batch(self):
         from unittest.mock import patch
-        from translate.translation_implementation import _translate_tables
+        from translate.translation_implementation import _dispatch_unified_queue
 
-        pending = [
+        table_pending = [
             (0, {"segment_id": "t1", "source_text": "A B", "target_text": "A B"},
              [["A", "B"], ["C", "D"]]),
         ]
         targets = [None]
         translator = lambda seg, glossary: "HU:" + seg["source_text"]
         with patch("translate.translation_implementation.run_bounded", return_value=["HU:A", "HU:B", "HU:C", "HU:D"]) as bounded:
-            result = _translate_tables(pending, targets, translator, {}, Path("."), {"provider_max_workers": 4}, "hu")
+            result, _cell_jobs = _dispatch_unified_queue(
+                [], table_pending, targets, translator, {}, Path("."),
+                {"provider_max_workers": 4}, "hu",
+            )
         self.assertEqual(bounded.call_count, 1)
         self.assertEqual(len(bounded.call_args.args[1]), 4)
         self.assertEqual(result[0]["rows"], [["HU:A", "HU:B"], ["HU:C", "HU:D"]])
@@ -1078,7 +1082,7 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_export_and_publication_produce_valid_target_docx(self):
         from core.multiformat_ingest import ingest_to_document_model
-        from export import build_validator
+        from export.validator import validate_build as build_validate
 
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
@@ -1123,7 +1127,7 @@ class AuditRegressionTests(unittest.TestCase):
 
             bad_docx = tmp_path / "corrupt.docx"
             bad_docx.write_bytes(b"not-a-zip")
-            invalid_rep = build_validator.validate({
+            invalid_rep = build_validate({
                 "doc": {"pages": [{"page": 1, "width": 595.0, "height": 842.0, "objects": []}]},
                 "docx_path": bad_docx,
                 "pdf_mode": "not_requested",
@@ -1209,7 +1213,7 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_markdown_validator_accepts_escaped_table_pipes_and_newlines(self) -> None:
         from export.markdown_export import render_markdown
-        from export.md_validator import _validate_markdown
+        from export.validator import _validate_markdown
 
         pages = [{
             "page": 1,
@@ -1228,7 +1232,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(issues, [])
 
     def test_p6_qa_skips_llm_semantic_eval_for_human_overridden_segments(self) -> None:
-        from translate.translation_qa import evaluate as p6_qa_evaluate
+        from translate.validator import evaluate_translation as p6_qa_evaluate
 
         called_ids: list[str] = []
 
@@ -1366,7 +1370,7 @@ class AuditRegressionTests(unittest.TestCase):
         import zipfile
         from core.docx_export import render_docx_bytes
         from export.markdown_export import render_markdown
-        from export.md_validator import _validate_markdown
+        from export.validator import _validate_markdown
 
         pages = [{
             "page": 1,
@@ -1457,8 +1461,8 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertNotEqual(_symbol_counts("10⁻³"), _symbol_counts("10³"))
 
     def test_mock_mode_proofread_skips_placeholder_glossary_fidelity(self) -> None:
-        from translate.proofread_qa import evaluate as p8_qa_evaluate
-        from translate.proofread_validator import validate as p8_validate
+        from translate.validator import evaluate_proofread as p8_qa_evaluate
+        from translate.validator import validate_proofread as p8_validate
 
         seg = {
             "segment_id": "p1_b1",

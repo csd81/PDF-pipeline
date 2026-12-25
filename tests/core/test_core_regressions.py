@@ -25,19 +25,20 @@ from core.quality_adapter import _GenericLinguisticValidator, quality_hard_issue
 from core.redaction import collect_secret_values, is_secret_key
 from core.tex_utils import TEX_UNICODE_FALLBACK_PREAMBLE, UNSAFE_TEX_RE, is_equation_line
 from core.semantic_qa import evaluate_semantic_qa
-from core import usage_tracker
-from core.usage_tracker import aggregate_api_usage, invoke_tracked_callable, run_bounded
+from core import budget
+from core.budget import aggregate_api_usage
+from core.execution import invoke_tracked_callable, run_bounded
 from core.budget import budget_ledger
 from core.run_log import append_event
-from export.build_qa import evaluate as build_qa_evaluate
-from export.build_validator import validate as build_validate
+from export.validator import evaluate_build as build_qa_evaluate
+from export.validator import validate_build as build_validate
 from export.assembler import _compile_target_pdf
 from ingest.reconstruct_implementation import render_latex
-from export.implementation import LayoutOverflowError, _layout_reflow_entries, render_target_latex
+from export.reflow_latex import LayoutOverflowError, _layout_reflow_entries, render_target_latex
 from export.reflow_latex import _collect_fixed_anchors
 from export.pdf_verifier import _check_figure_refs
-from export.md_validator import _validate_markdown
-from export.implementation import _verify_pdf
+from export.validator import _validate_markdown
+from export.pdf_verifier import _verify_pdf
 from ingest.verify_implementation import _check_verification_text, _missing_numbers
 from _fixtures import MINIMAL_PDF, fake_tex_compiler
 
@@ -56,7 +57,7 @@ class AuditRegressionTests(unittest.TestCase):
         )
 
     def test_budget_exhausted_blocks_unestimated_probe(self):
-        from core.usage_tracker import record_api_call
+        from core.budget import record_api_call
         with tempfile.TemporaryDirectory() as td:
             record_api_call(
                 td, phase="translate", run_id="r-exhausted",
@@ -72,7 +73,7 @@ class AuditRegressionTests(unittest.TestCase):
     def test_cli_exposes_budget_pricing_and_strict_options(self):
         parser = build_parser()
         args = parser.parse_args([
-            "run", "--source-pdf", "x.pdf", "--model", "m",
+            "run", "x.pdf", "--model", "m",
             "--budget-usd", "2.5", "--estimated-call-cost-usd", "0.01",
             "--strict-budget-admission", "--input-price-per-million", "1.0",
             "--output-price-per-million", "2.0", "--max-output-tokens", "512",
@@ -130,14 +131,14 @@ class AuditRegressionTests(unittest.TestCase):
         parser = build_parser()
         self.assertIn("3-stage", parser.description)
         args = parser.parse_args([
-            "run", "--source-pdf", "x.pdf", "--model", "m", "--provider", "openai",
+            "run", "x.pdf", "--model", "m", "--provider", "openai",
             "--api", "chat", "--base-url", "http://localhost:8000/v1",
         ])
         cfg = build_config(args)
         self.assertEqual(cfg["llm_api"], "chat")
         self.assertNotIn("llm_service_tier", cfg)
         self.assertEqual(cfg["llm_base_url"], "http://localhost:8000/v1")
-        args_responses = parser.parse_args(["run", "--source-pdf", "x.pdf", "--model", "m", "--provider", "openai"])
+        args_responses = parser.parse_args(["run", "x.pdf", "--model", "m", "--provider", "openai"])
         self.assertEqual(build_config(args_responses).get("llm_service_tier"), "flex")
 
     def test_llm_missing_token_usage_is_unknown_cost(self):
@@ -167,11 +168,11 @@ class AuditRegressionTests(unittest.TestCase):
                 project=td, phase="translate", config=cfg,
             )
             # Simulate a fresh process by clearing in-memory budget state.
-            usage_tracker._BUDGET_INFLIGHT.clear()
-            usage_tracker._BUDGET_BLOCKED.clear()
-            usage_tracker._BUDGET_PROBE.clear()
-            usage_tracker._BUDGET_ESTIMATE.clear()
-            usage_tracker._BUDGET_SPENT.clear()
+            budget._BUDGET_INFLIGHT.clear()
+            budget._BUDGET_BLOCKED.clear()
+            budget._BUDGET_PROBE.clear()
+            budget._BUDGET_ESTIMATE.clear()
+            budget._BUDGET_SPENT.clear()
             with self.assertRaises(BudgetExceededError):
                 invoke_tracked_callable(
                     lambda: {"text": "ok", "usage": {}},
@@ -183,11 +184,11 @@ class AuditRegressionTests(unittest.TestCase):
                 lambda: {"text": "ok", "usage": {}},
                 project=td, phase="translate", config=cfg,
             )
-            usage_tracker._BUDGET_INFLIGHT.clear()
-            usage_tracker._BUDGET_BLOCKED.clear()
-            usage_tracker._BUDGET_PROBE.clear()
-            usage_tracker._BUDGET_ESTIMATE.clear()
-            usage_tracker._BUDGET_SPENT.clear()
+            budget._BUDGET_INFLIGHT.clear()
+            budget._BUDGET_BLOCKED.clear()
+            budget._BUDGET_PROBE.clear()
+            budget._BUDGET_ESTIMATE.clear()
+            budget._BUDGET_SPENT.clear()
             with self.assertRaises(BudgetExceededError):
                 invoke_tracked_callable(
                     lambda: {"text": "ok", "usage": {}},
@@ -351,12 +352,12 @@ class AuditRegressionTests(unittest.TestCase):
         with patch.dict(os.environ, {"LLM_MODEL": "env-model"}, clear=False):
             self.assertEqual(build_provider_callables({"mock_mode": True}), {})
         parser = build_parser()
-        args = parser.parse_args(["run", "--source-pdf", "x.pdf", "--mock-mode", "--model", "m"])
+        args = parser.parse_args(["run", "x.pdf", "--mock-mode", "--model", "m"])
         self.assertNotIn("llm_model", build_config(args))
 
     def test_unknown_cost_counter_and_incremental_ledger(self):
         with tempfile.TemporaryDirectory() as td:
-            from core.usage_tracker import record_api_call
+            from core.budget import record_api_call
             record_api_call(td, phase="translate", run_id="r-unknown",
                             cost_usd=None, provider="openai", model="m")
             usage = aggregate_api_usage(td, run_id="r-unknown")
@@ -372,10 +373,97 @@ class AuditRegressionTests(unittest.TestCase):
             })
             self.assertEqual(budget_ledger(td, "r-unknown"), (0.25, True))
 
+    def test_cli_and_server_load_shared_settings_and_flags_override_only(self):
+        from core.settings import load_settings
+        from ui.server import build_parser as build_server_parser
+
+        with tempfile.TemporaryDirectory() as td:
+            settings_file = Path(td) / "settings.json"
+            settings_file.write_text(json.dumps({
+                "model": "settings-model",
+                "provider": "openrouter",
+                "api": "chat",
+                "service_tier": "default",
+                "effort": "high",
+                "api_key_env": "CUSTOM_KEY",
+                "source_lang": "de",
+                "target_lang": "fr",
+                "pdf_mode": "optional",
+                "provider_max_workers": 3,
+                "few_shot_max_examples": 5,
+                "tex_engine": "xelatex",
+                "tex_timeout_s": 9.5,
+                "max_output_tokens": 123,
+                "host": "0.0.0.0",
+                "port": 9999,
+                "workspaces_dir": "ws_custom",
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"PIPELINE_SETTINGS_FILE": str(settings_file)}, clear=False):
+                self.assertEqual(load_settings()["llm_model"], "settings-model")
+                cli_cfg = build_config(build_parser().parse_args(["run", "x.pdf"]))
+                self.assertEqual(cli_cfg["llm_model"], "settings-model")
+                self.assertEqual(cli_cfg["llm_provider"], "openrouter")
+                self.assertEqual(cli_cfg["llm_api"], "chat")
+                self.assertEqual(cli_cfg["llm_effort"], "high")
+                self.assertEqual(cli_cfg["llm_api_key_env"], "CUSTOM_KEY")
+                self.assertEqual(cli_cfg["llm_max_output_tokens"], 123)
+                self.assertEqual(cli_cfg["source_language"], "de")
+                self.assertEqual(cli_cfg["target_language"], "fr")
+                self.assertEqual(cli_cfg["pdf_mode"], "optional")
+                self.assertEqual(cli_cfg["provider_max_workers"], 3)
+                self.assertEqual(cli_cfg["few_shot_max_examples"], 5)
+                self.assertEqual(cli_cfg["tex_engine"], "xelatex")
+                self.assertEqual(cli_cfg["tex_timeout_s"], 9.5)
+
+                override = build_config(build_parser().parse_args([
+                    "run", "x.pdf", "--model", "cli-model", "--provider", "openai",
+                    "--source-lang", "it", "--target-lang", "es", "--pdf-mode", "required",
+                ]))
+                self.assertEqual(override["llm_model"], "cli-model")
+                self.assertEqual(override["llm_provider"], "openai")
+                self.assertEqual(override["source_language"], "it")
+                self.assertEqual(override["target_language"], "es")
+                self.assertEqual(override["pdf_mode"], "required")
+
+                server_args = build_server_parser().parse_args(["."])
+                self.assertEqual(server_args.host, "0.0.0.0")
+                self.assertEqual(server_args.port, 9999)
+                self.assertEqual(server_args.workspaces_dir, Path("ws_custom"))
+                self.assertEqual(server_args.model, "settings-model")
+                self.assertEqual(server_args.source_lang, "de")
+                server_override = build_server_parser().parse_args([
+                    ".", "--host", "127.0.0.2", "--port", "8888",
+                    "--source-lang", "pt", "--model", "server-model",
+                ])
+                self.assertEqual(server_override.host, "127.0.0.2")
+                self.assertEqual(server_override.port, 8888)
+                self.assertEqual(server_override.source_lang, "pt")
+                self.assertEqual(server_override.model, "server-model")
+
+    def test_project_or_input_target_is_mandatory_positional_not_flag(self):
+        import contextlib
+        from ui.server import build_parser as build_server_parser
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                build_parser().parse_args(["run"])
+            with self.assertRaises(SystemExit):
+                build_parser().parse_args(["run", "--source", "x.pdf"])
+            with self.assertRaises(SystemExit):
+                build_parser().parse_args(["export", "--project", "ws"])
+            with self.assertRaises(SystemExit):
+                build_server_parser().parse_args([])
+        cli_args = build_parser().parse_args(["run", "paper.pdf"])
+        self.assertEqual(cli_args.target, Path("paper.pdf"))
+        project_args = build_parser().parse_args(["queue", "workspace_dir"])
+        self.assertEqual(project_args.target, Path("workspace_dir"))
+        server_args = build_server_parser().parse_args(["workspace_dir"])
+        self.assertEqual(server_args.target, Path("workspace_dir"))
+
     def test_cli_explicit_service_tier_and_effort_without_model(self):
         parser = build_parser()
         args = parser.parse_args([
-            "run", "--source-pdf", "x.pdf", "--service-tier", "flex", "--effort", "low",
+            "run", "x.pdf", "--service-tier", "flex", "--effort", "low",
         ])
         cfg = build_config(args)
         self.assertEqual(cfg.get("llm_service_tier"), "flex")
@@ -384,7 +472,7 @@ class AuditRegressionTests(unittest.TestCase):
     def test_cli_custom_base_url_defaults_to_openai_compatible_chat(self):
         parser = build_parser()
         args = parser.parse_args([
-            "run", "--source-pdf", "x.pdf", "--model", "m",
+            "run", "x.pdf", "--model", "m",
             "--base-url", "http://localhost:8000/v1",
         ])
         cfg = build_config(args)
@@ -394,7 +482,7 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_cli_strong_base_url_without_strong_provider_does_not_crash(self):
         args = build_parser().parse_args([
-            "run", "--source-pdf", "x.pdf", "--model", "worker-model",
+            "run", "x.pdf", "--model", "worker-model",
             "--strong-model", "strong-model", "--strong-base-url", "http://localhost:9000/v1",
         ])
         cfg = build_config(args)
@@ -445,7 +533,7 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_cli_strong_config_inherits_main_custom_endpoint_when_same_provider(self) -> None:
         args = build_parser().parse_args([
-            "run", "--source-pdf", "x.pdf", "--model", "worker-model",
+            "run", "x.pdf", "--model", "worker-model",
             "--provider", "openai", "--base-url", "http://localhost:9000/v1",
             "--api-key-env", "CUSTOM_KEY", "--strong-model", "strong-model",
             "--strong-api", "chat",
@@ -523,7 +611,7 @@ class AuditRegressionTests(unittest.TestCase):
     def test_cli_parser_top_level_source_and_tex_flags(self) -> None:
         parser = build_parser(prog="python -m core")
         args = parser.parse_args([
-            "--source", "doc.md", "--mock-mode",
+            "run", "doc.md", "--mock-mode",
             "--target-pdf-engine", "xelatex", "--tex-engine", "xelatex",
             "--tex-timeout-s", "180",
             "--kb-dir", "kb_custom", "--terminology-dir", "term_custom",
@@ -551,18 +639,18 @@ class AuditRegressionTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("python -m core", proc.stdout)
-        self.assertIn("--export-only", proc.stdout)
+        self.assertIn("export", proc.stdout)
         self.assertIn("kb-stats", proc.stdout)
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            project = tmp / "ws_md"
             source = tmp / "sample.md"
+            project = tmp / "sample"
             source.write_text("# Notes\n\nRegularization reduces variance.\n", encoding="utf-8")
             kb = tmp / "kb"
             self.assertEqual(
                 cli_main([
-                    "--source", str(source), "--project", str(project),
+                    str(source),
                     "--kb-dir", str(kb), "--mock-mode", "--json",
                 ]),
                 0,
@@ -579,10 +667,25 @@ class AuditRegressionTests(unittest.TestCase):
                 (project / "results" / name).unlink()
             self.assertEqual(
                 cli_main([
-                    "--project", str(project), "--review-tsv", str(tsv),
-                    "--kb-dir", str(kb), "--export-only", "--mock-mode", "--json",
+                    "export", str(project), "--review-tsv", str(tsv),
+                    "--kb-dir", str(kb), "--mock-mode", "--json",
                 ]),
                 0,
             )
             self.assertTrue((project / "results" / "target.md").is_file())
             self.assertTrue((project / "results" / "summary.json").is_file())
+
+
+class TexRenderingSanitizationTests(unittest.TestCase):
+    def test_control_chars_ligatures_and_unsafe_math_spans_are_sanitized(self) -> None:
+        from core.text_utils import sanitize_text
+        from core.tex_utils import escape_latex, math_safety_issues, render_text_with_math
+
+        self.assertEqual(sanitize_text("ﬁnal \x10PK\x11"), "final PK")
+        self.assertIn(r"$\in$", escape_latex("x ∈Ω"))
+        self.assertIn("unsafe_math_double_subscript", math_safety_issues("Cell_{Tracking}_{Challenge}"))
+        rendered = render_text_with_math(
+            "celltrackingchallenge/Cell_Tracking_Challenge/Welcome.html"
+        )
+        self.assertIn(r"Cell\_Tracking\_Challenge", rendered)
+        self.assertNotIn("_{Tracking}_{Challenge}", rendered)

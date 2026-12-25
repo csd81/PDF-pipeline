@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from core.artifact_contract import required_phase_outputs, validate_artifact_manifest
+from core.config import RuntimeConfig
 from core.gates import GateManifest
 from core.io_utils import (
     read_json,
@@ -22,16 +23,14 @@ from core.io_utils import (
     write_text_atomic,
 )
 from core.phase_contract import CONTRACT_PHASES
-from core.phase_helpers import committed_artifact_path
+from core.phase_helpers import committed_artifact_path, resolve_translation_path
 from core.review_tsv import REVIEW_TSV_COLUMNS
 from core.tex_utils import UNSAFE_TEX_RE
 from core.text_utils import (
     FORBIDDEN_MARKDOWN_MARKERS,
-    HEADING_RE,
-    TOC_LINK_RE,
-    slugify,
+    broken_toc_anchors,
 )
-from core.usage_tracker import aggregate_api_usage
+from core.budget import aggregate_api_usage
 
 
 def _phase_timings(project: Path, run_id: str | None) -> dict[str, float]:
@@ -125,15 +124,8 @@ def _check_deliverable(name: str, path: Path) -> list[dict[str, Any]]:
         for pattern in FORBIDDEN_MARKDOWN_MARKERS:
             if pattern.search(text):
                 issues.append({"code": "internal_marker_in_deliverable", "name": name})
-        anchors: set[str] = set()
-        used_slugs: dict[str, int] = {}
-        for line in text.splitlines():
-            match = HEADING_RE.match(line)
-            if match:
-                anchors.add(slugify(match.group(2), used_slugs))
-        for target in TOC_LINK_RE.findall(text):
-            if target not in anchors:
-                issues.append({"code": "broken_toc_anchor", "name": name, "anchor": target})
+        for target in broken_toc_anchors(text):
+            issues.append({"code": "broken_toc_anchor", "name": name, "anchor": target})
     elif name.endswith(".tex"):
         text = data.decode("utf-8", "replace")
         if "\\begin{document}" not in text or "\\end{document}" not in text:
@@ -236,10 +228,7 @@ def publish_project(project: Path, config: dict[str, Any], run_id: str | None = 
     gates_info, gates_ok, _ = collect_gate_status(project, gate_path)
     p9_dir = s3_dir
     target_doc = read_json(s3_dir / "target_document.json")
-    proof_file = s2_dir / "proofread_final.json"
-    if not proof_file.is_file():
-        proof_file = s2_dir / "translation.json"
-    proof = read_json(proof_file)
+    proof = read_json(resolve_translation_path(project, translate_dir=s2_dir))
     final_tsv_dir = s2_dir
     deliverables_src: dict[str, Path] = {
         "source.md": p9_dir / "source.md",
@@ -289,13 +278,14 @@ def _publish_project_staged(
         discrepancies.extend({"page": r.get("page"), "code": r.get("code"), "resolution": "unresolved"}
                              for r in reconciled.get("unresolved", []))
     pages = target_doc.get("pages", [])
+    rt = RuntimeConfig.from_mapping(config)
     summary = {
         "schema_version": 1,
         "status": "complete" if gates_ok else "incomplete",
         "run_id": str(run_id or config.get("run_id") or ""),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "source_language": proof.get("source_language") or config.get("source_language") or "en",
-        "target_language": proof.get("target_language") or config.get("target_language") or "hu",
+        "source_language": proof.get("source_language") or rt.source_language,
+        "target_language": proof.get("target_language") or rt.target_language,
         "pdf_status": target_doc.get("pdf_status", "not_requested"),
         "stats": {"page_count": len(pages),
                   "object_count": sum(len(p.get("objects", [])) for p in pages),

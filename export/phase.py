@@ -8,10 +8,12 @@ from core.phase_helpers import (
     committed_artifact_path,
     gate_path_for,
     require_upstream,
+    resolve_document_model_path,
+    resolve_translation_path,
     staging_phase_dir,
     upstream_failed_result,
 )
-from . import implementation, markdown_export, qa, validator
+from . import assembler, markdown_export, validator
 
 from . import contracts
 
@@ -34,7 +36,7 @@ class ExportPhase:
         s2_dir = committed_artifact_path(request.project, "translate")
         staged = staging_phase_dir(request.project, str(cfg.get("run_id") or "manual"), self.phase)
 
-        build_res = implementation.build_target(
+        build_res = assembler.build_target(
             request.project, staged, cfg, s1_dir=s1_dir, s2_dir=s2_dir,
         )
         md_res = {}
@@ -43,7 +45,7 @@ class ExportPhase:
                 request.project, staged, cfg, target_dir=staged,
             )
         res = {"passed": bool(build_res.get("passed", True)), "build": build_res, "md": md_res}
-        v, q = validator.validate(res), qa.evaluate(res)
+        v, q = validator.validate(res), validator.evaluate(res)
 
         outputs: dict = {}
         detail: dict = {}
@@ -74,7 +76,7 @@ class ExportPhase:
                 PageReport.evaluate(
                     self.phase, p["page"],
                     validator.validate_page(res, p),
-                    qa.evaluate_page(res, p),
+                    validator.evaluate_page(res, p),
                 )
                 for p in target_pages
             ]
@@ -86,14 +88,9 @@ class ExportPhase:
                 "object_count": sum(len(p.get("objects", [])) for p in target_pages),
             }
 
-        locked_model = s1_dir / "locked" / "document_model.json"
-        model_input = locked_model if locked_model.is_file() else (s1_dir / "document_model.json")
-        proof_input = s2_dir / "proofread_final.json"
-        if not proof_input.is_file():
-            proof_input = s2_dir / "translation.json"
         inputs = {
-            "document_model": model_input,
-            "translation": proof_input,
+            "document_model": resolve_document_model_path(request.project, ingest_dir=s1_dir),
+            "translation": resolve_translation_path(request.project, translate_dir=s2_dir),
         }
         figures_path = s2_dir / "figures.json"
         if figures_path.is_file():

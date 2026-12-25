@@ -7,7 +7,7 @@ from core.phase_contract import resolve_resource_limits
 from core.schema import kind_group, ordered_page_objects, table_rows
 from core.tex_utils import render_markdown_with_math, unicode_math_to_latex
 from core.text_utils import safe_filename_stem, slugify
-from core.usage_tracker import run_bounded
+from core.execution import run_bounded
 
 _HEADING_PREFIX = {"title": "##", "heading": "##", "section": "###"}
 

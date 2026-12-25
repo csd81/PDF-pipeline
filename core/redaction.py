@@ -60,57 +60,6 @@ def is_secret_key(key: Any) -> bool:
     return any(fragment in normalized for fragment in _SECRET_KEY_FRAGMENTS)
 
 
-def redact_value(value: Any) -> Any:
-    """Return a JSON-compatible copy with credential-like values removed."""
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    if isinstance(value, functools.partial):
-        return {
-            "__partial__": redact_value(value.func),
-            "args": [REDACTED for _ in value.args],
-            "keywords": {
-                str(key): REDACTED for key in sorted(value.keywords or {}, key=str)
-            },
-        }
-    if isinstance(value, Mapping):
-        result: dict[str, Any] = {}
-        for key in sorted(value, key=str):
-            name = str(key)
-            result[name] = REDACTED if is_secret_key(name) else redact_value(value[key])
-        return result
-    if isinstance(value, (list, tuple)):
-        return [redact_value(item) for item in value]
-    if isinstance(value, (set, frozenset)):
-        return [redact_value(item) for item in sorted(value, key=lambda item: str(item))]
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return {"__bytes_length__": len(bytes(value))}
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        fields: dict[str, Any] = {}
-        for item in dataclasses.fields(value):
-            fields[item.name] = (
-                REDACTED if is_secret_key(item.name)
-                else redact_value(getattr(value, item.name))
-            )
-        return {
-            "__dataclass__": f"{type(value).__module__}.{type(value).__qualname__}",
-            "fields": fields,
-        }
-    attributes = getattr(value, "__dict__", None)
-    if isinstance(attributes, dict) and type(value).__module__ == "types":
-        return {
-            "__namespace__": f"{type(value).__module__}.{type(value).__qualname__}",
-            "attributes": {
-                str(key): (
-                    REDACTED if is_secret_key(key) else redact_value(item)
-                )
-                for key, item in sorted(attributes.items(), key=lambda pair: str(pair[0]))
-            },
-        }
-    return {
-        "__type__": f"{type(value).__module__}.{type(value).__qualname__}",
-    }
-
-
 def redact_structure(value: Any, secret_values: list[str] | tuple[str, ...] = ()) -> Any:
     """Recursively redact known secret text in diagnostic structures."""
     if isinstance(value, Mapping):

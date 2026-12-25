@@ -1,14 +1,12 @@
 from __future__ import annotations
 from pathlib import Path
 from typing import Any
+from core.config import RuntimeConfig
 from core.decisions import decisions_file, load_decisions
 from core.io_utils import read_json, write_json
 from core.phase_helpers import committed_artifact_path
 from core.protocols import ProofreadingProvider
-from core.usage_tracker import invoke_tracked_callable, run_bounded
-
-
-_load_decisions = load_decisions
+from core.execution import invoke_tracked_callable, run_bounded
 
 
 def proofread(
@@ -21,10 +19,11 @@ def proofread(
         else committed_artifact_path(project, "translate", "translation.json")
     )
     trans = read_json(trans_file)
-    decisions = _load_decisions(project, config)
+    decisions = load_decisions(project, config)
     proofreader: ProofreadingProvider | None = config.get("proofreader")
-    source_lang = str(trans.get("source_language") or config.get("source_language") or "en")
-    target_lang = str(trans.get("target_language") or config.get("target_language") or "hu")
+    rt = RuntimeConfig.from_mapping(config)
+    source_lang = str(trans.get("source_language") or rt.source_language)
+    target_lang = str(trans.get("target_language") or rt.target_language)
     mock_mode = bool(config.get("mock_mode"))
     provider_missing = False
     targets: list[str | None] = []

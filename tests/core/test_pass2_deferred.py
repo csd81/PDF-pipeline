@@ -7,7 +7,8 @@ import pytest
 from core.errors import BudgetExceededError
 from core.pre_translation import analyze_segments, check_protected_and_glossary
 from core.semantic_qa import evaluate_semantic_qa
-from core.usage_tracker import aggregate_api_usage, invoke_tracked_callable, record_api_call
+from core.budget import aggregate_api_usage, record_api_call
+from core.execution import invoke_tracked_callable
 
 
 def _sample_segments():

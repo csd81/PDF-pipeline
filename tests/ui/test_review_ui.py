@@ -588,5 +588,154 @@ class TestReviewUI(unittest.TestCase):
                 thread.join(timeout=2)
 
 
+class ReviewStudioCloseAndDefaultsTests(unittest.TestCase):
+    def test_default_provider_is_gpt_6_luna_on_flex_tier(self) -> None:
+        from core.cli import build_parser as build_cli_parser
+        from core.llm import build_provider_config
+        from ui.server import build_parser as build_review_parser
+
+        cli_args = build_cli_parser().parse_args(["run", "x.pdf"])
+        review_args = build_review_parser().parse_args(["."])
+        for args in (cli_args, review_args):
+            cfg = build_provider_config(args)
+            self.assertEqual(cfg.get("llm_model"), "gpt-6-luna")
+            self.assertEqual(cfg.get("llm_provider"), "openai")
+            self.assertEqual(cfg.get("llm_api"), "responses")
+            self.assertEqual(cfg.get("llm_api_key_env"), "OPENAI_API_KEY")
+            self.assertEqual(cfg.get("llm_service_tier"), "flex")
+
+        mock_args = build_cli_parser().parse_args(["run", "x.pdf", "--mock-mode"])
+        self.assertEqual(build_provider_config(mock_args), {})
+        review_mock_args = build_review_parser().parse_args([".", "--mock-mode"])
+        self.assertEqual(build_provider_config(review_mock_args), {})
+
+    def test_open_project_by_folder_name_and_path_and_folder_drop_markup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            workspaces = tmp_path / "workspaces"
+            workspace = workspaces / "existing_project"
+            _setup_project(workspace)
+            server = create_server(
+                None,
+                kb_dir=tmp_path / "kb",
+                workspaces_dir=workspaces,
+                host="127.0.0.1",
+                port=0,
+            )
+            thread = threading.Thread(
+                target=lambda s=server: s.serve_forever(poll_interval=0.01), daemon=True
+            )
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with urlrequest.urlopen(f"{base}/") as resp:
+                    html = resp.read().decode("utf-8")
+                self.assertIn('id="openProjectBtn"', html)
+                self.assertIn('id="folderInput"', html)
+                self.assertIn("webkitdirectory", html)
+                self.assertIn("/api/open-project", html)
+                self.assertIn("webkitGetAsEntry", html)
+
+                def post(path: str, payload: dict[str, object]) -> dict[str, object]:
+                    req = urlrequest.Request(
+                        f"{base}{path}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlrequest.urlopen(req) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                with urlrequest.urlopen(f"{base}/api/queue") as resp:
+                    idle = json.loads(resp.read().decode("utf-8"))
+                self.assertFalse(idle["workspace_loaded"])
+
+                opened = post("/api/open-project", {"folder_name": "existing_project"})
+                self.assertTrue(opened["opened"])
+                self.assertTrue(opened["workspace_loaded"])
+                self.assertEqual(opened["project"], str(workspace.resolve()))
+                with urlrequest.urlopen(f"{base}/api/queue") as resp:
+                    queue = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(queue["workspace_loaded"])
+                self.assertEqual(queue["total"], 2)
+
+                closed = post("/api/close-project", {})
+                self.assertTrue(closed["closed"])
+                self.assertFalse(closed["workspace_loaded"])
+
+                reopened = post("/api/open-project", {"path": str(workspace)})
+                self.assertTrue(reopened["opened"])
+                self.assertEqual(reopened["project"], str(workspace.resolve()))
+
+                req = urlrequest.Request(
+                    f"{base}/api/open-project",
+                    data=json.dumps({"folder_name": "missing_project"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urlerror.HTTPError) as ctx:
+                    urlrequest.urlopen(req)
+                self.assertEqual(ctx.exception.code, 404)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_save_and_close_project_endpoint_saves_draft_exports_and_unloads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "proj"
+            tsv_path = _setup_project(project)
+            server = create_server(
+                project,
+                kb_dir=Path(tmp) / "kb",
+                terminology_dir=Path(tmp) / "terminology",
+                learned_jsonl=Path(tmp) / "learned.jsonl",
+                host="127.0.0.1",
+                port=0,
+            )
+            thread = threading.Thread(
+                target=lambda s=server: s.serve_forever(poll_interval=0.01), daemon=True
+            )
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with urlrequest.urlopen(f"{base}/") as resp:
+                    html = resp.read().decode("utf-8")
+                self.assertIn("Save &amp; Close Project", html)
+                self.assertIn("/api/close-project", html)
+
+                proposal = "A modell 16 GB memóriát használ."
+                req = urlrequest.Request(
+                    f"{base}/api/close-project",
+                    data=json.dumps({
+                        "alignment_id": "p1_b2:s1",
+                        "proposed_target_text": proposal,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlrequest.urlopen(req) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(payload["closed"])
+                self.assertTrue(payload["saved"])
+                self.assertFalse(payload["workspace_loaded"])
+                self.assertEqual(payload["previous_project"], str(project.resolve()))
+
+                self.assertIn(proposal, tsv_path.read_text(encoding="utf-8"))
+                decisions = json.loads((project / "decisions.json").read_text(encoding="utf-8"))
+                self.assertEqual(decisions.get("p1_b2"), proposal)
+
+                with urlrequest.urlopen(f"{base}/api/queue") as resp:
+                    queue = json.loads(resp.read().decode("utf-8"))
+                self.assertFalse(queue["workspace_loaded"])
+                self.assertEqual(queue["tsv_path"], "")
+                self.assertEqual(queue["items"], [])
+                self.assertIsNone(server.store.project)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,21 +1,19 @@
 import json
 import os
 import shutil
-import subprocess
-import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
 import pymupdf
+from _fixtures import MINIMAL_PDF, fake_tex_compiler
 
+from core.execution import invoke_tracked_callable
 from core.io_utils import read_json
 from core.orchestrator import PhaseOrchestrator
 from core.pre_translation import check_protected_and_glossary, scan_leaked_instructions
 from core.review_tsv import align_sentences, write_review_tsv
-from core.usage_tracker import invoke_tracked_callable
-from _fixtures import MINIMAL_PDF, fake_tex_compiler
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -351,20 +349,20 @@ class QualityIntegrationTests(unittest.TestCase):
         self.assertEqual(validate_pdf_layout(ok_pdf, {"lock_id": "x", "pages": [{"objects": []}]})["action"], "release")
 
     def test_hu_to_en_direction_uses_language_aware_checks(self):
-        validator = __import__("translate.translation_validator", fromlist=["validate"])
+        validator = __import__("translate.validator", fromlist=["validate_translation"])
         res = {
             "rich": {"segments": [{"segment_id": "s1"}]},
             "doc": {"segments": [{"segment_id": "s1", "source_text": "Az érték 42.", "target_text": "The value 42."}]},
             "decisions": {},
         }
         cfg = {"source_language": "hu", "target_language": "en"}
-        self.assertTrue(validator.validate(res, cfg)["passed"])
+        self.assertTrue(validator.validate_translation(res, cfg)["passed"])
         bad = {
             "rich": res["rich"],
             "doc": {"segments": [{"segment_id": "s1", "source_text": "Az érték 42.", "target_text": "The value 43."}]},
             "decisions": {},
         }
-        report = validator.validate(bad, cfg)
+        report = validator.validate_translation(bad, cfg)
         self.assertFalse(report["passed"])
         self.assertIn("numeric_mismatch", {i["code"] for i in report["issues"]})
 
@@ -415,17 +413,27 @@ class ProductionProviderTests(unittest.TestCase):
         self.assertIn("proofreader_missing", {i["code"] for i in gate3["validator"]["issues"]})
         self.assertIn("proofreader_missing", {i["code"] for i in res3.records[-1].issues})
 
-    def test_cli_requires_provider_or_mock(self):
-        proc = subprocess.run(
-            [sys.executable, "-m", "core.cli", "run", "--project", str(self.project),
-             "--source-pdf", str(self.pdf), "--json"],
-            cwd=str(ROOT), capture_output=True, text=True, timeout=60,
-        )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("No provider configured", proc.stderr + proc.stdout)
+    def test_cli_defaults_to_luna_flex_provider(self):
         from core.cli import build_config, build_parser
-        args = build_parser().parse_args(["--project", str(self.project), "--source-pdf", str(self.pdf), "--model", "m"])
-        self.assertEqual(build_config(args)["llm_model"], "m")
+        parser = build_parser()
+        args = parser.parse_args(["run", str(self.pdf), "--json"])
+        cfg = build_config(args)
+        self.assertEqual(cfg["llm_model"], "gpt-6-luna")
+        self.assertEqual(cfg["llm_provider"], "openai")
+        self.assertEqual(cfg["llm_api"], "responses")
+        self.assertEqual(cfg["llm_api_key_env"], "OPENAI_API_KEY")
+        self.assertEqual(cfg["llm_service_tier"], "flex")
+
+        args_override = parser.parse_args([
+            "run", str(self.pdf), "--model", "m",
+        ])
+        self.assertEqual(build_config(args_override)["llm_model"], "m")
+
+        mock_cfg = build_config(parser.parse_args([
+            "run", str(self.pdf), "--mock-mode", "--json",
+        ]))
+        self.assertTrue(mock_cfg["mock_mode"])
+        self.assertNotIn("llm_model", mock_cfg)
 
     def test_llm_provider_callables_with_fake_transport(self):
         from core.llm import PROOFREAD_SYSTEM, build_provider_callables
@@ -597,29 +605,30 @@ class AuditRegressionTests(unittest.TestCase):
         self.pdf = self.tmp / "s.pdf"
         self.pdf.write_bytes(MINIMAL_PDF)
 
-    def test_callable_closure_fingerprint_and_p10_llm_keys(self):
+    def test_callable_qualname_fingerprint_and_p10_llm_keys(self):
         from core.phase_contract import phase_config_fingerprint
 
-        def make_callback(captured):
-            def callback(seg, glossary):
-                return captured
-            return callback
+        def callback_a(seg, glossary):
+            return "model-a"
 
-        fp_one = phase_config_fingerprint("translate", {"translator": make_callback("model-a")})
-        fp_two = phase_config_fingerprint("translate", {"translator": make_callback("model-b")})
+        def callback_b(seg, glossary):
+            return "model-b"
+
+        fp_one = phase_config_fingerprint("translate", {"translator": callback_a})
+        fp_two = phase_config_fingerprint("translate", {"translator": callback_b})
         self.assertNotEqual(fp_one, fp_two)
         self.assertNotEqual(
             phase_config_fingerprint("translate", {"llm_model": "m1"}),
             phase_config_fingerprint("translate", {"llm_model": "m2"}),
         )
         self.assertEqual(
-            phase_config_fingerprint("translate", {"llm_model": "m1", "translator": make_callback("x")}),
-            phase_config_fingerprint("translate", {"llm_model": "m1", "translator": make_callback("x")}),
+            phase_config_fingerprint("translate", {"llm_model": "m1", "translator": callback_a}),
+            phase_config_fingerprint("translate", {"llm_model": "m1", "translator": callback_a}),
         )
 
     def test_terminology_tables_are_hashed_inputs_and_invalidate_resume(self):
         term_dir = self.tmp / "terminology"
-        shutil.copytree(ROOT / "terminology", term_dir)
+        shutil.copytree(ROOT / "kb" / "terminology", term_dir)
         regions = [{"id": "p1_b1", "kind": "paragraph",
                     "text": "Original value 42", "bbox": [36, 36, 500, 100]}]
         cfg = {"source_pdf": str(self.pdf), "pdf_mode": "not_requested", "mock_mode": True,

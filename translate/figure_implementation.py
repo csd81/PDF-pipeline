@@ -1,40 +1,30 @@
 from __future__ import annotations
+from core.config import RuntimeConfig
 from core.errors import BudgetExceededError
 import re
 from pathlib import Path
 from typing import Any
 from core.decisions import load_decisions
 from core.geometry import (
-    bbox_area as _area, bbox_overlap_ratio as _overlap_ratio, parse_bbox,
-    x_overlap_ratio as _x_overlap_ratio,
+    bbox_area as _area, bbox_overlap_ratio as _overlap_ratio,
+    normalize_page_origin, parse_bbox, x_overlap_ratio as _x_overlap_ratio,
 )
 from core.io_utils import read_json, sha256_bytes, sha256_file, write_bytes_atomic, write_json
-from core.layout_render import expand_figure_bbox, pdf_text_lines_with_text
+from core.layout_render import expand_figure_bbox, font_for_measure, pdf_text_lines_with_text
 from core.phase_contract import resolve_resource_limits
 from core.phase_helpers import committed_artifact_path
 from core.protocols import TranslationProvider, VisionProvider
-from core.pre_translation import extract_protected_tokens, mask_protected
+from core.pre_translation import extract_protected_tokens, has_translatable_letters as _has_letters
 from core.text_utils import coverage_key, safe_filename_stem
-from core.schema import is_visual_kind
-from core.usage_tracker import invoke_tracked_callable, invoke_tracked_mapping, run_bounded
+from core.schema import is_visual_object as _is_visual
+from core.execution import invoke_tracked_callable, invoke_tracked_mapping, run_bounded
 
-_LETTER_RE = re.compile(r"[^\W\d_]", re.UNICODE)
-_CAPTION_RE = re.compile(r"^\s*(?:fig(?:ure)?\.?)\s*(\d+)\b", re.IGNORECASE)
+FIGURE_CAPTION_RE = re.compile(r"^\s*(?:fig(?:ure)?\.?)\s*(\d+)\b", re.IGNORECASE)
 _ANY_CAPTION_RE = re.compile(r"\bfig(?:ure)?\.?\s*(\d+)\b", re.IGNORECASE)
 
 
-def _is_visual(obj: dict[str, Any]) -> bool:
-    kind = str(obj.get("kind") or "").casefold()
-    if not is_visual_kind(kind):
-        return False
-    if kind == "visual":
-        # Raw vision "visual" hints are only figures when described content exists.
-        return bool(str(obj.get("text") or "").strip() or obj.get("labels"))
-    return True
-
-
 def _caption_number(text: Any) -> str | None:
-    match = _CAPTION_RE.match(str(text or ""))
+    match = FIGURE_CAPTION_RE.match(str(text or ""))
     return match.group(1) if match else None
 
 
@@ -121,10 +111,6 @@ def _source_asset(assets: list[dict[str, Any]], bbox: list[float]) -> dict[str, 
         if ratio > 0 and (best is None or ratio > best[0]):
             best = (ratio, asset)
     return best[1] if best else None
-
-
-def _has_letters(text: str) -> bool:
-    return bool(_LETTER_RE.search(mask_protected(text)))
 
 
 def _wrap_lines(text: str, font: Any, font_size: float, width: float) -> list[str] | None:
@@ -225,10 +211,8 @@ def _native_asset_dpi(source_asset: dict[str, Any], fallback: float = 300.0) -> 
 
 
 def _fit_label(text: str, width: float, height: float, min_font: float) -> dict[str, Any] | None:
-    try:
-        import pymupdf
-        font = pymupdf.Font("helv")
-    except Exception:  # noqa: BLE001 - renderer boundary
+    font = font_for_measure("sans")
+    if font is None:
         return None
     size = 12.0
     while size >= min_font - 1e-6:
@@ -309,7 +293,7 @@ def _embedded_native_labels(oid: str, fig_box: list[float], blocks: list[Any],
         text = " ".join(str(block.get("text") or "").split())
         if not text or len(text) > 300 or not _has_letters(text):
             continue
-        if _CAPTION_RE.match(text) or re.match(r"^\s*table\s+\d+", text, re.IGNORECASE):
+        if FIGURE_CAPTION_RE.match(text) or re.match(r"^\s*table\s+\d+", text, re.IGNORECASE):
             continue
         box = block.get("bbox")
         if not (isinstance(box, list) and len(box) == 4 and all(isinstance(v, (int, float)) for v in box)):
@@ -361,36 +345,10 @@ def _load_figure_context(
     for page in extracted.get("pages", []):
         if not isinstance(page, dict):
             continue
+        page = normalize_page_origin(page)
         pno = int(page.get("page") or 0)
         rotation_by_page[pno] = int(page.get("rotation") or 0)
-        blocks = list(page.get("blocks") or [])
-        origin = page.get("origin")
-        if (
-            not page.get("origin_normalized")
-            and isinstance(origin, (list, tuple))
-            and len(origin) == 2
-        ):
-            try:
-                dx, dy = float(origin[0]), float(origin[1])
-            except (TypeError, ValueError):
-                dx, dy = 0.0, 0.0
-            if dx != 0.0 or dy != 0.0:
-                normalized_blocks: list[Any] = []
-                for blk in blocks:
-                    box = parse_bbox(blk.get("bbox")) if isinstance(blk, dict) else None
-                    if box is not None:
-                        blk = {
-                            **blk,
-                            "bbox": [
-                                round(box[0] - dx, 3),
-                                round(box[1] - dy, 3),
-                                round(box[2] - dx, 3),
-                                round(box[3] - dy, 3),
-                            ],
-                        }
-                    normalized_blocks.append(blk)
-                blocks = normalized_blocks
-        native_by_page[pno] = blocks
+        native_by_page[pno] = list(page.get("blocks") or [])
     model = read_json(model_path)
     lock = read_json(lock_path)
     ctx_file = (
@@ -399,13 +357,14 @@ def _load_figure_context(
         else committed_artifact_path(project, "translate", "context.json")
     )
     context = read_json(ctx_file) if ctx_file.is_file() else {}
+    rt = RuntimeConfig.from_mapping(config)
     return {
         "source_pdf": source_pdf, "p1_assets_dir": p1_assets_dir,
         "native_by_page": native_by_page, "rotation_by_page": rotation_by_page,
         "model": model, "lock": lock,
         "glossary": dict(context.get("glossary") or config.get("glossary") or {}),
-        "source_lang": str(context.get("source_lang") or config.get("source_language") or "en"),
-        "target_lang": str(context.get("target_lang") or config.get("target_language") or "hu"),
+        "source_lang": str(context.get("source_lang") or rt.source_language),
+        "target_lang": str(context.get("target_lang") or rt.target_language),
         "decisions": load_decisions(project, config),
     }
 
@@ -686,7 +645,7 @@ def translate_images(
     model, lock, decisions = ctx["model"], ctx["lock"], ctx["decisions"]
     glossary, target_lang = ctx["glossary"], ctx["target_lang"]
     translator: TranslationProvider | None = config.get("figure_translator") or config.get("translator")
-    min_font = float(config.get("min_readable_font_size") or 6.0)
+    min_font = RuntimeConfig.from_mapping(config).min_readable_font_size
     figures_dir = out_dir / "figures"
     figures: dict[str, Any] = {}
     fit_failures: list[dict[str, Any]] = []

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -181,22 +180,6 @@ class SegmentQualitySummary:
 
 
 @dataclass(frozen=True, slots=True)
-class DiagnosticScores:
-    """Diagnostic percentage metrics only; never used for routing decisions."""
-
-    semantic_fidelity: float | None = None
-    completeness: float | None = None
-    terminology_accuracy: float | None = None
-    terminology_consistency: float | None = None
-    hungarian_naturalness: float | None = None
-    grammar_and_spelling: float | None = None
-    academic_style: float | None = None
-    mathematical_correctness: float | None = None
-    structural_preservation: float | None = None
-    typography: float | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class RepairState:
     """Persistent retry and oscillation state for transactional repair loops."""
 
@@ -225,7 +208,6 @@ class QualityReport:
     decision_reasons: tuple[str, ...] = ()
     chapter_id: str | None = None
     validation_complete: bool = True
-    diagnostics: DiagnosticScores | None = None
     repair_state: RepairState = field(default_factory=RepairState)
 
     @property
@@ -244,31 +226,3 @@ class QualityReport:
     def minor_count(self) -> int:
         return sum(1 for issue in self.issues if issue.severity is Severity.MINOR)
 
-    def _new_issues_matching(
-        self,
-        before: QualityReport,
-        predicate: Callable[[MergedQualityIssue], bool],
-    ) -> tuple[MergedQualityIssue, ...]:
-        before_keys = {
-            issue.identity_key for issue in before.issues if predicate(issue)
-        }
-        return tuple(
-            issue
-            for issue in self.issues
-            if predicate(issue) and issue.identity_key not in before_keys
-        )
-
-    def new_hard_failures(
-        self, before: QualityReport
-    ) -> tuple[MergedQualityIssue, ...]:
-        return self._new_issues_matching(before, lambda i: i.is_hard_gate)
-
-    def new_critical_issues(
-        self, before: QualityReport
-    ) -> tuple[MergedQualityIssue, ...]:
-        return self._new_issues_matching(
-            before, lambda i: i.severity is Severity.CRITICAL
-        )
-
-    def new_major_issues(self, before: QualityReport) -> tuple[MergedQualityIssue, ...]:
-        return self._new_issues_matching(before, lambda i: i.severity is Severity.MAJOR)

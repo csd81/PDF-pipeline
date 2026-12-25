@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
+from core.config import RuntimeConfig
+from core.progress import ProgressCallback, notify_progress
 from core.protocols import TranslationProvider
 from core.schema import kind_group
-from core.usage_tracker import invoke_tracked_callable, run_bounded
+from core.execution import invoke_tracked_callable, run_bounded
 
 _SEG_TAG_RE = re.compile(r"\[\[SEG(\d+)\]\](.*?)\[\[/SEG\1\]\]", re.DOTALL)
 _SEG_MARKER_RE = re.compile(r"\[\[SEG\d+\]\]|\[\[/SEG\d+\]\]")
@@ -135,6 +138,8 @@ def translate_prose_groups(
     glossary: dict[str, str],
     project: Path,
     config: dict[str, Any],
+    *,
+    progress: ProgressCallback | None = None,
 ) -> None:
     """Translate assembled prose groups with segment tags and per-segment fallback."""
     if not callable(translator) or not pending:
@@ -143,15 +148,40 @@ def translate_prose_groups(
     groups = assemble_prose_groups(pending)
     if not groups:
         return
+    total_groups = len(groups)
+    total_segments = sum(len(group) for group in groups)
+    progress_lock = threading.Lock()
+    completed_groups = 0
+    completed_segments = 0
+    notify_progress(
+        progress,
+        f"Prose translation started: {total_segments} segment(s) in {total_groups} group(s)",
+    )
+
+    def _record_group_progress(group_size: int) -> None:
+        nonlocal completed_groups, completed_segments
+        with progress_lock:
+            completed_groups += 1
+            completed_segments += group_size
+            done_groups = completed_groups
+            done_segments = completed_segments
+        notify_progress(
+            progress,
+            f"Prose translation: {done_groups}/{total_groups} group(s), "
+            f"{done_segments}/{total_segments} segment(s) done",
+        )
 
     def _translate_group(group: list[tuple[int, dict[str, Any]]]) -> dict[int, str]:
+        result: dict[int, str]
         if len(group) == 1:
             index, enriched = group[0]
-            return {
+            result = {
                 index: _translate_single_segment(
                     active_translator, enriched, glossary, project=project, config=config,
                 )
             }
+            _record_group_progress(len(group))
+            return result
         tagged_parts: list[str] = []
         marker_tokens: list[dict[str, str]] = []
         for pos, (_index, enriched) in enumerate(group):
@@ -166,7 +196,7 @@ def translate_prose_groups(
         protected = [token for seg in segments for token in seg.get("protected_tokens") or []]
         entities = [name for seg in segments for name in seg.get("named_entities") or []]
         hits = {key: value for seg in segments for key, value in (seg.get("glossary_hits") or {}).items()}
-        max_few_shot = max(0, int(config.get("few_shot_max_examples", 3) or 0))
+        max_few_shot = RuntimeConfig.from_mapping(config).few_shot_max_examples
         few_shot_merged: list[dict[str, str]] = []
         seen_few_shot: set[str] = set()
         few_shot_limit = max_few_shot * len(segments)
@@ -215,11 +245,14 @@ def translate_prose_groups(
             translated = ""
         parts = parse_tagged_translation(translated, len(group))
         if parts is None:
-            return {
+            result = {
                 index: _translate_single_segment(active_translator, enriched, glossary, project=project, config=config)
                 for index, enriched in group
             }
-        return {group[pos][0]: parts[pos] for pos in range(len(group))}
+        else:
+            result = {group[pos][0]: parts[pos] for pos in range(len(group))}
+        _record_group_progress(len(group))
+        return result
 
     results = run_bounded(_translate_group, groups, config.get("provider_max_workers"))
     for result in results:

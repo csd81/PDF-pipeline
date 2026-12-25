@@ -6,15 +6,13 @@ from pathlib import Path
 from typing import Any
 
 from core.io_utils import write_json
-from core.phase_helpers import committed_artifact_path
+from core.phase_helpers import committed_artifact_path, resolve_document_model_path
+from core.progress import ProgressCallback, notify_progress
 from core.review_tsv import write_review_tsv
 from . import translation_implementation as p6_impl
-from . import translation_qa as p6_qa
-from . import translation_validator as p6_val
 from . import figure_implementation as p7_impl
 from . import proofread_implementation as p8_impl
-from . import proofread_qa as p8_qa
-from . import proofread_validator as p8_val
+from . import validator as stage_val
 
 _PROOFREAD_REGRESSION_CODES = frozenset({
     "proofread_numeric_regression",
@@ -142,10 +140,10 @@ def _revert_proofread_regressions(
 
 def run_translation(
     project: Path, out_dir: Path, config: dict[str, Any],
+    *, progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     s1_dir = committed_artifact_path(project, "ingest")
-    locked_model = s1_dir / "locked" / "document_model.json"
-    model_path = locked_model if locked_model.is_file() else (s1_dir / "document_model.json")
+    model_path = resolve_document_model_path(project, ingest_dir=s1_dir)
 
     review_tsv, _cand = _review_paths(project)
     configured_tsv = str(config.get("review_tsv_path") or "")
@@ -157,7 +155,9 @@ def run_translation(
         except OSError:
             pass
 
-    trans_res = p6_impl.translate(project, out_dir, config, model_path=model_path)
+    trans_res = p6_impl.translate(
+        project, out_dir, config, model_path=model_path, progress=progress,
+    )
     if not trans_res.get("passed"):
         return {
             "passed": False,
@@ -167,10 +167,16 @@ def run_translation(
             "doc": trans_res.get("doc", {}),
         }
 
-    v_t = p6_val.validate(trans_res, config)
-    q_t = p6_qa.evaluate(trans_res, config)
+    segment_count = len((trans_res.get("doc") or {}).get("segments") or [])
+    notify_progress(
+        progress,
+        f"Translation draft ready ({segment_count} segment(s)); validating translation quality gates...",
+    )
+    v_t = stage_val.validate_translation(trans_res, config)
+    q_t = stage_val.evaluate_translation(trans_res, config)
     if not (v_t.get("passed") and q_t.get("passed")):
         _ensure_translation_review(project, trans_res, v_t, q_t)
+        notify_progress(progress, "Flagged segments require human review; review queue prepared")
         return {
             "passed": True,
             "stage": "translate_review",
@@ -184,6 +190,10 @@ def run_translation(
         }
 
     has_lock = (s1_dir / "source_lock.json").is_file()
+    if has_lock:
+        notify_progress(progress, "Running proofreading and figure translation concurrently...")
+    else:
+        notify_progress(progress, "Running proofreading...")
     with ThreadPoolExecutor(max_workers=2) as pool:
         proof_fut = pool.submit(
             p8_impl.proofread, project, out_dir, config,
@@ -198,6 +208,7 @@ def run_translation(
         )
         proof_res = proof_fut.result()
         fig_res = fig_fut.result() if fig_fut is not None else None
+    notify_progress(progress, "Proofreading and figure translation finished; validating final quality gates...")
 
     if not proof_res.get("passed", True):
         issue_map = {"<document>": [str(proof_res.get("error") or "proofread_failed")]}
@@ -214,12 +225,12 @@ def run_translation(
             "project": project,
         }
 
-    v_p = p8_val.validate(proof_res, config)
-    q_p = p8_qa.evaluate(proof_res, config)
+    v_p = stage_val.validate_proofread(proof_res, config)
+    q_p = stage_val.evaluate_proofread(proof_res, config)
     if not (v_p.get("passed") and q_p.get("passed")):
         if _revert_proofread_regressions(project, proof_res, trans_res["doc"], (v_p, q_p)):
-            v_p = p8_val.validate(proof_res, config)
-            q_p = p8_qa.evaluate(proof_res, config)
+            v_p = stage_val.validate_proofread(proof_res, config)
+            q_p = stage_val.evaluate_proofread(proof_res, config)
         if not (v_p.get("passed") and q_p.get("passed")):
             issue_map = _issues_by_segment(v_p, q_p)
             _write_human_review(
@@ -243,6 +254,7 @@ def run_translation(
             "project": project,
         }
 
+    notify_progress(progress, "Translate stage finalized.")
     return {
         "passed": True,
         "stage": "complete",

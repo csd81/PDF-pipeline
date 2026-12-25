@@ -1,8 +1,7 @@
 """Hungarian academic register, calque and language-quality heuristics (P1.1).
 
 All checks are deterministic and operate on target text after masking LaTeX
-math spans, so math content never triggers natural-language rules. An optional
-``LinguisticProofreader`` hook can append nuanced LLM findings.
+math spans, so math content never triggers natural-language rules.
 """
 
 from __future__ import annotations
@@ -10,7 +9,6 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
 
 from quality.math_validation import mask_math_spans
 from quality.models import Category, Detector, QualityIssue, Register, Severity
@@ -166,10 +164,6 @@ class LinguisticHeuristicRule:
     confidence: float = 0.70
 
 
-# HeuristicRule is a short alias for callers that do not need to distinguish it
-# from CalqueRule.
-HeuristicRule = LinguisticHeuristicRule
-
 DEFAULT_WORD_ORDER_RULES: tuple[LinguisticHeuristicRule, ...] = (
     LinguisticHeuristicRule(
         rule_id="LING_WORD_ORDER_VAN_PARTICIPLE",
@@ -218,21 +212,6 @@ DEFAULT_STYLE_RULES: tuple[LinguisticHeuristicRule, ...] = (
         confidence=0.75,
     ),
 )
-
-
-class LinguisticProofreader(Protocol):
-    """Optional P1 LLM proofreader for nuanced Hungarian word order and suffix naturalness."""
-
-    def review_segment(
-        self,
-        segment_id: str,
-        source_text: str,
-        target_text: str,
-        *,
-        register_policy: RegisterPolicy,
-        document_revision: str | None = None,
-    ) -> tuple[QualityIssue, ...]:
-        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,14 +329,12 @@ class LinguisticValidator:
         register_policy: RegisterPolicy | None = None,
         *,
         calque_rules: Sequence[CalqueRule] = DEFAULT_CALQUE_RULES,
-        proofreader: LinguisticProofreader | None = None,
         word_order_rules: Sequence[LinguisticHeuristicRule] = DEFAULT_WORD_ORDER_RULES,
         style_rules: Sequence[LinguisticHeuristicRule] = DEFAULT_STYLE_RULES,
         enable_suffix_heuristics: bool = True,
     ) -> None:
         self._register_policy = register_policy or RegisterPolicy()
         self._calque_rules = tuple(calque_rules)
-        self._proofreader = proofreader
         self._word_order_rules = tuple(word_order_rules)
         self._style_rules = tuple(style_rules)
         self._enable_suffix_heuristics = enable_suffix_heuristics
@@ -617,7 +594,7 @@ class LinguisticValidator:
         *,
         document_revision: str | None = None,
     ) -> tuple[QualityIssue, ...]:
-        """Validate Hungarian register compliance, calques, heuristics and optional proofreading."""
+        """Validate Hungarian register compliance, calques, and suffix heuristics."""
         masked_target = mask_math_spans(target_text)
         issues: list[QualityIssue] = []
         issues.extend(
@@ -652,16 +629,7 @@ class LinguisticValidator:
                     segment_id, masked_target, document_revision=document_revision
                 )
             )
-        if self._proofreader is not None:
-            issues.extend(
-                self._proofreader.review_segment(
-                    segment_id,
-                    source_text,
-                    target_text,
-                    register_policy=self._register_policy,
-                    document_revision=document_revision,
-                )
-            )
+
         return tuple(issues)
 
     def validate_segments(
@@ -753,9 +721,7 @@ __all__ = [
     "DEFAULT_CALQUE_RULES",
     "DEFAULT_STYLE_RULES",
     "DEFAULT_WORD_ORDER_RULES",
-    "HeuristicRule",
     "LinguisticHeuristicRule",
-    "LinguisticProofreader",
     "LinguisticValidator",
     "RegisterMarker",
     "detect_register_markers",

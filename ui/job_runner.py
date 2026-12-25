@@ -11,33 +11,9 @@ from typing import Any
 from core.io_utils import write_bytes_atomic
 from core.multiformat_ingest import SUPPORTED_EXTENSIONS
 from core.orchestrator import PhaseOrchestrator
+from core.phase_helpers import collect_issue_codes
+from core.redaction import collect_secret_values, redact_text
 from core.text_utils import safe_filename_stem
-
-
-def _issue_codes(issues: Any) -> list[str]:
-    codes: list[str] = []
-    if not isinstance(issues, (list, tuple)):
-        return codes
-    for issue in issues:
-        if not isinstance(issue, Mapping):
-            continue
-        code = str(issue.get("code") or issue.get("message") or "").strip()
-        if code and code not in codes:
-            codes.append(code)
-    return codes
-
-
-def _phase_failure_detail(result: Any) -> str:
-    gate = getattr(result, "gate", None)
-    gate_dict = gate.to_dict() if hasattr(gate, "to_dict") else (gate if isinstance(gate, Mapping) else {})
-    codes = _issue_codes((gate_dict.get("validator") or {}).get("issues"))
-    codes.extend(c for c in _issue_codes((gate_dict.get("qa") or {}).get("issues")) if c not in codes)
-    detail = getattr(result, "detail", None)
-    if isinstance(detail, Mapping) and detail.get("error"):
-        err = str(detail["error"]).strip()
-        if err and err not in codes:
-            codes.append(err)
-    return ", ".join(codes)
 
 
 def _orchestration_failure_detail(result: Any) -> str:
@@ -46,7 +22,7 @@ def _orchestration_failure_detail(result: Any) -> str:
         (r for r in (getattr(result, "records", None) or []) if getattr(r, "phase", None) == failed_phase),
         None,
     )
-    codes = _issue_codes(getattr(record, "issues", None) if record is not None else None)
+    codes = collect_issue_codes({"issues": getattr(record, "issues", None)} if record is not None else None, include_messages=True)
     phase_result = next(
         (r for r in (getattr(result, "results", None) or []) if getattr(r, "phase", None) == failed_phase),
         None,
@@ -74,18 +50,45 @@ class UploadJobRunner:
         self.workspaces_dir.mkdir(parents=True, exist_ok=True)
         self._base_config = dict(base_config or {})
         self._on_ready = on_ready
+        self._secret_values = collect_secret_values(self._base_config)
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
-
-    def _update(self, job_id: str, **fields: Any) -> None:
-        with self._lock:
-            if job_id in self._jobs:
-                self._jobs[job_id].update(fields)
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(job_id)
-            return dict(job) if job is not None else None
+            if job is None:
+                return None
+            snapshot = dict(job)
+            snapshot["logs"] = list(job.get("logs") or [])
+            return snapshot
+
+    def _append_log(
+        self,
+        job_id: str,
+        message: str,
+        *,
+        stage: str | None = None,
+        **fields: Any,
+    ) -> None:
+        safe = redact_text(str(message), self._secret_values)
+        stamp = time.strftime("%H:%M:%S")
+        with self._lock:
+            record = self._jobs.get(job_id)
+            if record is None:
+                return
+            logs = list(record.get("logs") or [])
+            logs.append(f"[{stamp}] {safe}")
+            if len(logs) > 300:
+                logs = logs[-300:]
+            record["logs"] = logs
+            record["detail"] = safe
+            if stage is not None:
+                record["stage"] = stage
+            record.update(fields)
+
+    def _progress(self, job_id: str, message: str) -> None:
+        self._append_log(job_id, message, stage=str(message))
 
     def submit_upload(self, filename: str, content: bytes) -> dict[str, Any]:
         ext = Path(filename).suffix.lower()
@@ -104,16 +107,25 @@ class UploadJobRunner:
         saved_path = uploads_dir / f"{stem}{ext}"
         write_bytes_atomic(saved_path, content)
 
+        created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        queued_log = (
+            f"[{time.strftime('%H:%M:%S')}] Upload queued: {Path(filename).name} "
+            f"({len(content) / 1024.0:.1f} KB)"
+        )
         record: dict[str, Any] = {
             "job_id": job_id,
             "filename": Path(filename).name,
             "format": ext.lstrip("."),
             "status": "queued",
             "stage": "Queued",
+            "detail": "Upload queued",
+            "logs": [queued_log],
             "workspace": str(workspace),
             "tsv_path": "",
             "error": "",
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "created_at": created_at,
+            "started_at": "",
+            "finished_at": "",
         }
         with self._lock:
             self._jobs[job_id] = record
@@ -127,14 +139,16 @@ class UploadJobRunner:
         return dict(record)
 
     def _run_job(self, job_id: str, workspace: Path, source_path: Path, ext: str) -> None:
+        strict_default = ext in {".pdf", ".tex"}
+        strict_override = self._base_config.get("strict_source_lock")
         cfg = {
+            "pdf_mode": "not_requested",
             **self._base_config,
             "run_id": f"upload-{job_id}",
             "source_document": str(source_path),
             "source_pdf": str(source_path),
             "source_format": ext.lstrip("."),
-            "strict_source_lock": ext in {".pdf", ".tex"},
-            "pdf_mode": "not_requested",
+            "strict_source_lock": strict_default if strict_override is None else bool(strict_override),
         }
         if not cfg.get("translator") and not cfg.get("llm_model"):
             cfg["mock_mode"] = True
@@ -149,25 +163,45 @@ class UploadJobRunner:
             except OSError:
                 pass
 
+        started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if cfg.get("mock_mode"):
+            provider_label = "mock mode (offline)"
+        else:
+            provider_label = str(cfg.get("llm_model") or "unknown-model")
+            provider = str(cfg.get("llm_provider") or "").strip()
+            tier = str(cfg.get("llm_service_tier") or "").strip()
+            if provider:
+                provider_label += f" via {provider}"
+            if tier:
+                provider_label += f" [{tier}]"
+        strict_label = "strict PDF source lock ON" if cfg.get("strict_source_lock") else "strict source lock OFF"
+        size_kb = source_path.stat().st_size / 1024.0 if source_path.is_file() else 0.0
+        self._append_log(
+            job_id,
+            f"Saved {source_path.name} ({size_kb:.1f} KB) into {workspace.name}; "
+            f"model={provider_label}; {strict_label}",
+            stage=f"Starting ingest → translate ({ext.lstrip('.').upper()})",
+            status="ingesting",
+            started_at=started_at,
+        )
         try:
-            self._update(
-                job_id,
-                status="ingesting",
-                stage=f"Ingesting {ext.lstrip('.').upper()} & drafting translation...",
-            )
             orch_res = PhaseOrchestrator(
                 workspace,
                 required_phases=("ingest", "translate"),
                 config=cfg,
                 resume=True,
+                progress_callback=lambda message: self._progress(job_id, message),
             ).run()
             if not orch_res.passed and not human_tsv.is_file():
                 detail = _orchestration_failure_detail(orch_res) or orch_res.status or "pipeline_failed"
-                self._update(
+                failed_phase = orch_res.failed_phase or "pipeline"
+                self._append_log(
                     job_id,
+                    f"Failed at {failed_phase}: {detail}",
+                    stage=f"Failed at {failed_phase}",
                     status="failed",
-                    stage=f"Failed at {orch_res.failed_phase or 'pipeline'}",
                     error=detail,
+                    finished_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 )
                 return
 
@@ -178,29 +212,37 @@ class UploadJobRunner:
                 chosen_tsv = clean_tsv
 
             if chosen_tsv is None:
-                self._update(
+                error = "No review TSV was produced. Check provider/API configuration."
+                self._append_log(
                     job_id,
-                    status="failed",
+                    f"Drafting failed: {error}",
                     stage="Drafting failed",
-                    error="No review TSV was produced. Check provider/API configuration.",
+                    status="failed",
+                    error=error,
+                    finished_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 )
                 return
 
             if callable(self._on_ready):
                 self._on_ready(workspace, chosen_tsv)
 
-            self._update(
+            self._append_log(
                 job_id,
-                status="ready_for_review",
+                f"Ready for review: {chosen_tsv}",
                 stage="Ready for review",
+                status="ready_for_review",
                 tsv_path=str(chosen_tsv),
+                finished_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             )
         except Exception as exc:  # noqa: BLE001
-            self._update(
+            error = f"{type(exc).__name__}: {exc}"
+            self._append_log(
                 job_id,
-                status="failed",
+                f"Upload failed: {error}",
                 stage="Failed",
-                error=f"{type(exc).__name__}: {exc}",
+                status="failed",
+                error=error,
+                finished_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             )
 
 

@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from core.config import RuntimeConfig
 from core.io_utils import read_json
 from core.llm import (
     add_provider_args,
@@ -17,7 +18,14 @@ from core.llm import (
 from core.multiformat_ingest import SUPPORTED_EXTENSIONS
 from core.orchestrator import PhaseOrchestrator
 from core.page_selection import parse_page_selection
-from core.usage_tracker import DEFAULT_MAX_WORKERS
+from core.execution import DEFAULT_MAX_WORKERS
+from core.phase_helpers import restore_source_config
+from core.settings import load_settings
+from ui.exporter import finalize_and_export
+from ui.knowledge_db import KnowledgeDB
+from ui.redraft import propagate_fixes, redraft_item
+from ui.store import ReviewStore, default_review_tsv
+from ui.validator_api import validate_candidate_text
 
 _COMMANDS = [
     "run", "export", "export-decisions", "propagate", "promote",
@@ -25,48 +33,47 @@ _COMMANDS = [
 ]
 
 
+class _PipelineArgumentParser(argparse.ArgumentParser):
+    def parse_args(self, args: Any = None, namespace: Any = None) -> argparse.Namespace:
+        parsed = super().parse_args(args, namespace)
+        if getattr(parsed, "command", None) != "kb-stats" and getattr(parsed, "target", None) is None:
+            self.error(
+                f"'{parsed.command}' requires a project directory or input document positional argument"
+            )
+        return parsed
+
+
 def build_parser(prog: str = "python -m core") -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _PipelineArgumentParser(
         prog=prog,
         description=(
             "Run the 3-stage (ingest -> translate -> export) "
             "PDF / TeX / DOCX / Markdown / TXT translation and export pipeline."
         ),
     )
+    settings = load_settings()
     parser.add_argument(
         "command",
-        nargs="?",
-        default="run",
         choices=_COMMANDS,
         help=(
-            "Pipeline command: 'run' (default), 'queue', 'show', 'validate', 'save', "
+            "Pipeline command: 'run', 'queue', 'show', 'validate', 'save', "
             "'revalidate', 'promote', 'redraft', 'propagate', 'export-decisions', "
             "'export', or 'kb-stats'"
         ),
     )
     parser.add_argument(
-        "--project", type=Path, default=None,
-        help="Project workspace directory (default: <source directory>/<filename without extension>)",
-    )
-    parser.add_argument(
-        "--source", "--source-pdf", dest="source_path", type=Path, default=None,
-        help="Path to the source document (.pdf, .tex, .docx, .md, or .txt)",
+        "target",
+        nargs="?",
+        type=Path,
+        default=None,
+        help=(
+            "Required positional target: an input document (.pdf/.tex/.docx/.md/.txt) "
+            "for 'run', or a project workspace directory for project commands"
+        ),
     )
     parser.add_argument(
         "--no-strict-lock", action="store_true",
         help="Skip LaTeX reconstruction and OCR verification inside ingest for PDF/TeX inputs",
-    )
-    parser.add_argument(
-        "--export-only", action="store_true",
-        help="Finalize and export an existing reviewed workspace without re-running translation",
-    )
-    parser.add_argument(
-        "--export-decisions-only", action="store_true",
-        help="Export resolved TSV proposals to decisions.json without running full finalization",
-    )
-    parser.add_argument(
-        "--propagate", action="store_true",
-        help="Forward-propagate a human fix or promoted term to similar pending TSV rows",
     )
     parser.add_argument(
         "--propagate-from", default="",
@@ -81,7 +88,7 @@ def build_parser(prog: str = "python -m core") -> argparse.ArgumentParser:
         help="Forbidden target false-friend string to match across pending rows",
     )
     parser.add_argument(
-        "--propagate-max-items", type=int, default=20,
+        "--propagate-max-items", type=int, default=int(settings.get("propagate_max_items", 20)),
         help="Maximum number of similar pending rows to redraft (default: 20)",
     )
     parser.add_argument(
@@ -90,137 +97,130 @@ def build_parser(prog: str = "python -m core") -> argparse.ArgumentParser:
         help="Automatically save propagated/redrafted candidates that pass deterministic QA",
     )
     parser.add_argument(
-        "--redraft", action="store_true",
-        help="Re-translate a single flagged alignment_id using the latest Knowledge DB + JSONL memory",
-    )
-    parser.add_argument(
         "--redraft-id", default="",
-        help="Target alignment_id (e.g. 'p1_b1:s1') for --redraft",
+        help="Target alignment_id (e.g. 'p1_b1:s1') for 'redraft'",
+    )
+    default_few_shot = int(settings.get("few_shot_max_examples", RuntimeConfig.few_shot_max_examples))
+    parser.add_argument(
+        "--few-shot-max-examples", type=int, default=default_few_shot,
+        help=f"Maximum JSONL/learned few-shot examples during 'redraft' (default: {default_few_shot})",
     )
     parser.add_argument(
-        "--few-shot-max-examples", type=int, default=3,
-        help="Maximum JSONL/learned few-shot examples during --redraft (default: 3)",
-    )
-    parser.add_argument(
-        "--queue", action="store_true",
-        help="List review TSV queue summary and items for --project",
-    )
-    parser.add_argument(
-        "--status", choices=["all", "pending", "resolved"], default="all",
-        help="Filter items in --queue by status: 'all' (default), 'pending', or 'resolved'",
-    )
-    parser.add_argument(
-        "--show", default="",
-        help="Inspect full source, target, candidates, and issues for one alignment_id",
-    )
-    parser.add_argument(
-        "--validate", action="store_true",
-        help="Run live deterministic QA checks on --draft-text for --alignment-id",
-    )
-    parser.add_argument(
-        "--save", action="store_true",
-        help="Save --proposal for --alignment-id into the review TSV and log to Knowledge DB",
+        "--status", choices=["all", "pending", "resolved"], default=str(settings.get("status") or "all"),
+        help="Filter items in 'queue' by status: 'all' (default), 'pending', or 'resolved'",
     )
     parser.add_argument(
         "--alignment-id", default="",
-        help="Target alignment_id (e.g. 'p1_b1:s1') for --validate or --save",
+        help="Target alignment_id (e.g. 'p1_b1:s1') for 'show', 'validate', or 'save'",
     )
     parser.add_argument(
         "--draft-text", default="",
-        help="Candidate translation text to validate with --validate",
+        help="Candidate translation text to validate with 'validate'",
     )
     parser.add_argument(
         "--proposal", default="",
-        help="Approved translation text to save with --save (pass empty string to clear)",
-    )
-    parser.add_argument(
-        "--kb-stats", action="store_true",
-        help="Display centralized Knowledge DB statistics (TSV rules + JSONL memory examples)",
-    )
-    parser.add_argument(
-        "--promote", action="store_true",
-        help="Promote a glossary entry, accepted variant, or false friend into the Knowledge DB",
+        help="Approved translation text to save with 'save' (pass empty string to clear)",
     )
     parser.add_argument(
         "--promote-kind", choices=["glossary", "variant", "false_friend"], default="glossary",
         help="Rule kind to promote: 'glossary' (default), 'variant', or 'false_friend'",
     )
-    parser.add_argument("--source-term", default="", help="Source-language term for --promote")
+    parser.add_argument("--source-term", default="", help="Source-language term for 'promote'")
     parser.add_argument(
         "--target-term", default="",
-        help="Target term for --promote (canonical_hu/variant_hu/preferred_hu)",
+        help="Target term for 'promote' (canonical_hu/variant_hu/preferred_hu)",
     )
     parser.add_argument(
         "--forbidden-term", default="",
-        help="Forbidden target false-friend string (required when --promote-kind false_friend)",
+        help="Forbidden target false-friend string (required when 'promote' kind is false_friend)",
     )
     parser.add_argument(
         "--context-keywords", default="",
-        help="Comma-separated context keywords for --promote-kind false_friend",
+        help="Comma-separated context keywords for false_friend promotion",
     )
-    parser.add_argument("--domain", default="ml", help="Terminology domain tag for --promote (default: ml)")
+    parser.add_argument("--domain", default=str(settings.get("domain") or "ml"), help="Terminology domain tag for 'promote' (default: ml)")
     parser.add_argument(
         "--revalidate", action="store_true",
-        help="When --project is given with --promote, revalidate pending TSV rows",
+        help="When a project directory target is given with 'promote', revalidate pending TSV rows",
     )
+    default_pdf_mode = str(settings.get("pdf_mode") or "not_requested")
     parser.add_argument(
         "--pdf-mode",
-        default="not_requested",
+        default=default_pdf_mode,
         choices=["not_requested", "optional", "required"],
-        help="Conditional target PDF policy (default: not_requested)",
+        help=f"Conditional target PDF policy (default: {default_pdf_mode})",
+    )
+    default_target_pdf_engine = settings.get("target_pdf_engine")
+    parser.add_argument(
+        "--target-pdf-engine", default=default_target_pdf_engine,
+        help=f"TeX engine for target PDF compilation (e.g. 'tectonic', 'xelatex') (default: {default_target_pdf_engine or 'unset'})",
+    )
+    default_tex_engine = settings.get("tex_engine")
+    default_tex_timeout = settings.get("tex_timeout_s")
+    parser.add_argument(
+        "--tex-engine", default=default_tex_engine,
+        help=f"Default TeX engine for reconstruction and target PDF builds (default: {default_tex_engine or RuntimeConfig.tex_engine})",
     )
     parser.add_argument(
-        "--target-pdf-engine", default=None,
-        help="TeX engine for target PDF compilation (e.g. 'tectonic', 'xelatex')",
+        "--tex-timeout-s", type=float,
+        default=float(default_tex_timeout) if default_tex_timeout is not None else None,
+        help=f"Timeout in seconds for TeX compilation (default: {default_tex_timeout if default_tex_timeout is not None else RuntimeConfig.tex_timeout_s})",
     )
+    default_source_lang = str(settings.get("source_language") or RuntimeConfig.source_language)
+    default_target_lang = str(settings.get("target_language") or RuntimeConfig.target_language)
+    parser.add_argument("--source-lang", default=default_source_lang, help=f"Source language code (default: {default_source_lang})")
+    parser.add_argument("--target-lang", default=default_target_lang, help=f"Target language code (default: {default_target_lang})")
+    def _path_default(key: str) -> Path | None:
+        raw = settings.get(key)
+        return Path(str(raw)) if raw not in (None, "") else None
+
+    parser.add_argument("--glossary", type=Path, default=_path_default("glossary"), help="Optional glossary JSON file")
+    parser.add_argument("--decisions", type=Path, default=_path_default("decisions"), help="Optional human decisions JSON path")
     parser.add_argument(
-        "--tex-engine", default=None,
-        help="Default TeX engine for reconstruction and target PDF builds (default: tectonic)",
-    )
-    parser.add_argument(
-        "--tex-timeout-s", type=float, default=None,
-        help="Timeout in seconds for TeX compilation (default: 120.0)",
-    )
-    parser.add_argument("--source-lang", default="en", help="Source language code (default: en)")
-    parser.add_argument("--target-lang", default="hu", help="Target language code (default: hu)")
-    parser.add_argument("--glossary", type=Path, default=None, help="Optional glossary JSON file")
-    parser.add_argument("--decisions", type=Path, default=None, help="Optional human decisions JSON path")
-    parser.add_argument(
-        "--review-tsv", type=Path, default=None,
+        "--review-tsv", type=Path, default=_path_default("review_tsv"),
         help="Optional reviewed TSV whose proposed_target_text column overrides translations",
     )
     parser.add_argument(
-        "--kb-dir", type=Path, default=None,
+        "--kb-dir", type=Path, default=_path_default("kb_dir"),
         help="Centralized Knowledge Home directory (default: <repo>/kb or PIPELINE_KB_DIR)",
     )
     parser.add_argument(
-        "--terminology-dir", type=Path, default=None,
+        "--terminology-dir", type=Path, default=_path_default("terminology_dir"),
         help="Optional terminology TSV directory override",
     )
     parser.add_argument(
-        "--learned-jsonl", type=Path, default=None,
+        "--learned-jsonl", type=Path, default=_path_default("learned_jsonl"),
         help="Optional learned examples JSONL file path",
     )
     parser.add_argument(
-        "--pages", default=None,
+        "--pages", default=settings.get("pages"),
         help="Optional 1-based page selection, e.g. '1', '1-3', '1,3-5' (default: all pages)",
     )
     parser.add_argument(
         "--first-page", action="store_true",
         help="Process only the first page of the PDF (same as --pages 1)",
     )
+    default_human_fallback = settings.get("human_review_fallback")
     parser.add_argument(
-        "--human-fallback", choices=["human", "strong"], default=None,
+        "--human-fallback", choices=["human", "strong"], default=default_human_fallback,
         help="Where unresolved flagged sentences go: human review queue (default) or strong-model fallback",
     )
     add_provider_args(parser)
+    default_workers = int(settings.get("provider_max_workers", DEFAULT_MAX_WORKERS))
     parser.add_argument(
-        "--provider-max-workers", type=int, default=DEFAULT_MAX_WORKERS,
-        help=f"Max concurrent provider calls within a phase (default: {DEFAULT_MAX_WORKERS})",
+        "--provider-max-workers", type=int, default=default_workers,
+        help=f"Max concurrent provider calls within a phase (default: {default_workers})",
     )
-    parser.add_argument("--budget-usd", type=float, default=None, help="Optional hard API budget ceiling in USD")
+    default_budget = settings.get("budget_usd")
+    default_est_cost = settings.get("estimated_call_cost_usd")
     parser.add_argument(
-        "--estimated-call-cost-usd", type=float, default=None,
+        "--budget-usd", type=float,
+        default=float(default_budget) if default_budget not in (None, "") else None,
+        help="Optional hard API budget ceiling in USD",
+    )
+    parser.add_argument(
+        "--estimated-call-cost-usd", type=float,
+        default=float(default_est_cost) if default_est_cost not in (None, "") else None,
         help="Estimated cost per provider call (multiplied by retries)",
     )
     parser.add_argument(
@@ -264,7 +264,16 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         "target_language": args.target_lang,
         "provider_max_workers": args.provider_max_workers,
     }
+    few_shot_max_examples = getattr(args, "few_shot_max_examples", None)
+    if few_shot_max_examples is not None:
+        config["few_shot_max_examples"] = few_shot_max_examples
     source_path = getattr(args, "source_path", None)
+    if source_path is None:
+        target = getattr(args, "target", None)
+        if target is not None:
+            candidate = Path(target)
+            if candidate.suffix.lower() in SUPPORTED_EXTENSIONS:
+                source_path = candidate
     if source_path is not None:
         src_str = str(source_path)
         ext = Path(src_str).suffix.lower()
@@ -345,8 +354,6 @@ def format_summary(result: Any) -> str:
 
 
 def _knowledge_db(config: dict[str, Any]) -> Any:
-    from ui.knowledge_db import KnowledgeDB
-
     return KnowledgeDB(
         kb_dir=config.get("kb_dir"),
         terminology_dir=config.get("terminology_dir"),
@@ -355,14 +362,29 @@ def _knowledge_db(config: dict[str, Any]) -> Any:
 
 
 def _store_for_project(project: Path, config: dict[str, Any], kb: Any) -> Any:
-    from ui.store import ReviewStore, default_review_tsv
-
     tsv_path = (
         Path(config["review_tsv_path"])
         if config.get("review_tsv_path")
         else default_review_tsv(project)
     )
     return ReviewStore(project, tsv_path=tsv_path, knowledge_db=kb)
+
+
+def _project_target(args: argparse.Namespace, parser: argparse.ArgumentParser, command: str) -> Path:
+    target = getattr(args, "target", None)
+    if target is None:
+        parser.error(f"'{command}' requires a project directory positional argument")
+    project = Path(target).resolve()
+    if not project.is_dir():
+        parser.error(f"Project directory not found: {project}")
+    return project
+
+
+def _require_store(args: argparse.Namespace, parser: argparse.ArgumentParser, command: str) -> tuple[Path, dict[str, Any], Any, Any]:
+    project = _project_target(args, parser, command)
+    config = build_config(args)
+    kb = _knowledge_db(config)
+    return project, config, kb, _store_for_project(project, config, kb)
 
 
 def _attach_providers(config: dict[str, Any], project: Path) -> None:
@@ -387,20 +409,13 @@ def _handle_kb_stats(args: argparse.Namespace) -> int:
 
 
 def _handle_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    if args.project is None:
-        parser.error("--validate (or 'validate') requires --project <workspace>")
     alignment_id = str(args.alignment_id or "").strip()
     if not alignment_id:
-        parser.error("--validate requires --alignment-id <alignment_id>")
-    project = args.project.resolve()
-    config = build_config(args)
-    kb = _knowledge_db(config)
-    store = _store_for_project(project, config, kb)
+        parser.error("'validate' requires --alignment-id <alignment_id>")
+    _project, _config, kb, store = _require_store(args, parser, "validate")
     item = store.get_item(alignment_id)
     if item is None:
         parser.error(f"Item not found: {alignment_id}")
-    from ui.validator_api import validate_candidate_text
-
     report = validate_candidate_text(
         segment_id=item["primary_segment_id"],
         source_text=item["source_text"],
@@ -419,15 +434,10 @@ def _handle_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) 
 
 
 def _handle_save(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    if args.project is None:
-        parser.error("--save (or 'save') requires --project <workspace>")
     alignment_id = str(args.alignment_id or "").strip()
     if not alignment_id:
-        parser.error("--save requires --alignment-id <alignment_id>")
-    project = args.project.resolve()
-    config = build_config(args)
-    kb = _knowledge_db(config)
-    store = _store_for_project(project, config, kb)
+        parser.error("'save' requires --alignment-id <alignment_id>")
+    _project, _config, _kb, store = _require_store(args, parser, "save")
     try:
         updated = store.save_proposal(alignment_id, str(args.proposal or ""))
     except KeyError as exc:
@@ -446,12 +456,7 @@ def _handle_save(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
 
 
 def _handle_revalidate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    if args.project is None:
-        parser.error("--revalidate (or 'revalidate') requires --project <workspace>")
-    project = args.project.resolve()
-    config = build_config(args)
-    kb = _knowledge_db(config)
-    store = _store_for_project(project, config, kb)
+    _project, _config, _kb, store = _require_store(args, parser, "revalidate")
     reval = store.revalidate_pending(mark_clean_resolved=bool(args.auto_apply_clean))
     if args.json:
         print(json.dumps(reval, ensure_ascii=False, sort_keys=True))
@@ -464,12 +469,7 @@ def _handle_revalidate(args: argparse.Namespace, parser: argparse.ArgumentParser
 
 
 def _handle_queue(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    if args.project is None:
-        parser.error("--queue (or 'queue') requires --project <workspace>")
-    project = args.project.resolve()
-    config = build_config(args)
-    kb = _knowledge_db(config)
-    store = _store_for_project(project, config, kb)
+    _project, _config, _kb, store = _require_store(args, parser, "queue")
     q = store.get_queue()
     status_filter = str(args.status or "all").strip().lower()
     items = q["items"]
@@ -498,15 +498,10 @@ def _handle_queue(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
 
 
 def _handle_show(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    if args.project is None:
-        parser.error("--show (or 'show') requires --project <workspace>")
-    alignment_id = str(args.show or "").strip()
+    alignment_id = str(args.alignment_id or "").strip()
     if not alignment_id:
-        parser.error("--show requires an alignment_id (e.g. --show p1_b1:s1)")
-    project = args.project.resolve()
-    config = build_config(args)
-    kb = _knowledge_db(config)
-    store = _store_for_project(project, config, kb)
+        parser.error("'show' requires --alignment-id <alignment_id> (e.g. --alignment-id p1_b1:s1)")
+    _project, _config, _kb, store = _require_store(args, parser, "show")
     item = store.get_item(alignment_id)
     if item is None:
         parser.error(f"Item not found: {alignment_id}")
@@ -548,13 +543,16 @@ def _handle_promote(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 domain=domain,
             )
         else:
-            parser.error(f"Unsupported --promote-kind: {kind!r}")
+            parser.error(f"Unsupported promote kind: {kind!r}")
     except ValueError as exc:
         parser.error(str(exc))
 
     reval_res: dict[str, Any] | None = None
-    if args.project is not None and args.revalidate:
-        project = args.project.resolve()
+    project_target = getattr(args, "target", None)
+    if project_target is not None and args.revalidate:
+        project = Path(project_target).resolve()
+        if not project.is_dir():
+            parser.error(f"Project directory not found: {project}")
         store = _store_for_project(project, config, kb)
         reval_res = store.revalidate_pending(mark_clean_resolved=True)
     payload: dict[str, Any] = {
@@ -574,13 +572,10 @@ def _handle_promote(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
 
 def _handle_redraft(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    if args.project is None:
-        parser.error("--redraft (or 'redraft') requires --project <workspace>")
     alignment_id = str(args.redraft_id or "").strip()
     if not alignment_id:
-        parser.error("--redraft requires --redraft-id <alignment_id>")
-    project = args.project.resolve()
-    config = build_config(args)
+        parser.error("'redraft' requires --redraft-id <alignment_id>")
+    project, config, _kb, store = _require_store(args, parser, "redraft")
     _attach_providers(config, project)
     translator_fn = config.get("translator")
     if not callable(translator_fn):
@@ -591,11 +586,10 @@ def _handle_redraft(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 return f"[{target_lang}] {seg.get('source_text', '')}"
 
         else:
-            parser.error("--redraft requires --model with credentials (or --mock-mode)")
-    kb = _knowledge_db(config)
-    store = _store_for_project(project, config, kb)
+            parser.error("'redraft' requires --model with credentials (or --mock-mode)")
     try:
-        redraft_res = store.redraft_item(
+        redraft_res = redraft_item(
+            store,
             alignment_id,
             translator_fn,
             max_examples=int(args.few_shot_max_examples or 3),
@@ -626,19 +620,15 @@ def _handle_redraft(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
 
 def _handle_propagate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    if args.project is None:
-        parser.error("--propagate (or 'propagate') requires --project <workspace>")
     if not (args.propagate_from or args.propagate_term or args.propagate_forbidden):
         parser.error(
-            "--propagate requires at least one of --propagate-from, --propagate-term, "
+            "'propagate' requires at least one of --propagate-from, --propagate-term, "
             "or --propagate-forbidden"
         )
-    project = args.project.resolve()
-    config = build_config(args)
+    project, config, _kb, store = _require_store(args, parser, "propagate")
     _attach_providers(config, project)
-    kb = _knowledge_db(config)
-    store = _store_for_project(project, config, kb)
-    prop_res = store.propagate_fixes(
+    prop_res = propagate_fixes(
+        store,
         source_alignment_id=str(args.propagate_from or ""),
         source_term=str(args.propagate_term or ""),
         forbidden_hu=str(args.propagate_forbidden or ""),
@@ -661,12 +651,7 @@ def _handle_propagate(args: argparse.Namespace, parser: argparse.ArgumentParser)
 
 
 def _handle_export_decisions(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    if args.project is None:
-        parser.error("--export-decisions-only (or 'export-decisions') requires --project <workspace>")
-    project = args.project.resolve()
-    config = build_config(args)
-    kb = _knowledge_db(config)
-    store = _store_for_project(project, config, kb)
+    _project, _config, _kb, store = _require_store(args, parser, "export-decisions")
     dec_res = store.export_decisions_json()
     if args.json:
         print(json.dumps(dec_res, ensure_ascii=False, sort_keys=True))
@@ -675,52 +660,12 @@ def _handle_export_decisions(args: argparse.Namespace, parser: argparse.Argument
     return 0
 
 
-def _restore_export_source(project: Path, config: dict[str, Any]) -> None:
-    """Restore source_document/source_pdf so resumed stages fingerprint-match."""
-    archived_or_original: Path | None = None
-    s1_dir = project / "project" / "artifacts" / "ingest"
-    manifest_path = s1_dir / "manifest.json"
-    if manifest_path.is_file():
-        manifest = read_json(manifest_path)
-        inputs = manifest.get("inputs") if isinstance(manifest, dict) else None
-        raw = inputs.get("source_document") if isinstance(inputs, dict) else None
-        if isinstance(raw, dict):
-            raw = raw.get("path")
-        if isinstance(raw, str) and raw:
-            candidate = Path(raw)
-            if not candidate.is_absolute():
-                candidate = (project / candidate).resolve()
-            if candidate.is_file():
-                archived_or_original = candidate
-    if archived_or_original is None and s1_dir.is_dir():
-        for ext in (".pdf", ".tex", ".docx", ".md", ".txt"):
-            candidate = s1_dir / f"source{ext}"
-            if candidate.is_file():
-                archived_or_original = candidate.resolve()
-                break
-    if archived_or_original is None:
-        return
-    src_str = str(archived_or_original)
-    ext = archived_or_original.suffix.lower()
-    config["source_document"] = src_str
-    config["source_pdf"] = src_str
-    config["source_format"] = ext.lstrip(".")
-    if "strict_source_lock" not in config:
-        config["strict_source_lock"] = ext in {".pdf", ".tex"}
-
-
 def _handle_export(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    if args.project is None:
-        parser.error("--export-only (or 'export') requires --project <workspace>")
-    project = args.project.resolve()
-    config = build_config(args)
-    if not config.get("source_pdf") and not config.get("source_document"):
-        _restore_export_source(project, config)
+    project, config, _kb, store = _require_store(args, parser, "export")
+    restore_source_config(project, config)
     _attach_providers(config, project)
-    kb = _knowledge_db(config)
-    store = _store_for_project(project, config, kb)
     try:
-        export_res = store.finalize_and_export(pipeline_config=config)
+        export_res = finalize_and_export(store, pipeline_config=config)
     except (ValueError, RuntimeError) as exc:
         parser.error(str(exc))
     payload = {"status": "complete", "passed": True, "exit_code": 0, "export": export_res}
@@ -731,57 +676,68 @@ def _handle_export(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     return 0
 
 
+def normalize_argv(argv: list[str]) -> list[str]:
+    """Allow omitting ``run``: ``python -m core paper.pdf`` == ``run paper.pdf``."""
+    if not argv:
+        return list(argv)
+    first = argv[0]
+    if first.startswith("-") or first in _COMMANDS:
+        return list(argv)
+    return ["run", *argv]
+
+
 def main(argv: list[str] | None = None, *, prog: str = "python -m core") -> int:
     parser = build_parser(prog=prog)
-    args = parser.parse_args(argv)
-    if args.kb_stats or args.command == "kb-stats":
-        return _handle_kb_stats(args)
-    if args.validate or args.command == "validate":
-        return _handle_validate(args, parser)
-    if args.save or args.command == "save":
-        return _handle_save(args, parser)
-    if args.promote or args.command == "promote":
-        return _handle_promote(args, parser)
-    if args.revalidate or args.command == "revalidate":
-        return _handle_revalidate(args, parser)
-    if args.queue or args.command == "queue":
-        return _handle_queue(args, parser)
-    if args.show or args.command == "show":
-        return _handle_show(args, parser)
-    if args.redraft or args.command == "redraft":
-        return _handle_redraft(args, parser)
-    if args.propagate or args.command == "propagate":
-        return _handle_propagate(args, parser)
-    if args.export_decisions_only or args.command == "export-decisions":
-        return _handle_export_decisions(args, parser)
-    if args.export_only or args.command == "export":
-        return _handle_export(args, parser)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(normalize_argv(raw_argv))
+    handlers = {
+        "kb-stats": lambda: _handle_kb_stats(args),
+        "validate": lambda: _handle_validate(args, parser),
+        "save": lambda: _handle_save(args, parser),
+        "promote": lambda: _handle_promote(args, parser),
+        "revalidate": lambda: _handle_revalidate(args, parser),
+        "queue": lambda: _handle_queue(args, parser),
+        "show": lambda: _handle_show(args, parser),
+        "redraft": lambda: _handle_redraft(args, parser),
+        "propagate": lambda: _handle_propagate(args, parser),
+        "export-decisions": lambda: _handle_export_decisions(args, parser),
+        "export": lambda: _handle_export(args, parser),
+    }
+    if args.command in handlers:
+        return handlers[args.command]()
 
-    if args.source_path is None:
-        parser.error("--source (or --source-pdf) is required unless --export-only is set")
-    source_path = args.source_path.resolve()
-    ext = source_path.suffix.lower()
-    if ext not in SUPPORTED_EXTENSIONS:
-        parser.error(
-            f"Unsupported file extension {ext!r}; supported: "
-            f"{', '.join(sorted(SUPPORTED_EXTENSIONS))}"
-        )
-    project = args.project.resolve() if args.project is not None else source_path.with_suffix("")
+    target = getattr(args, "target", None)
+    if target is None:
+        parser.error("'run' requires an input document or project directory positional argument")
+    target_path = Path(target).resolve()
+    source_path: Path | None
+    if target_path.is_dir():
+        project = target_path
+        source_path = None
+    elif target_path.is_file():
+        source_path = target_path
+        ext = source_path.suffix.lower()
+        if ext not in SUPPORTED_EXTENSIONS:
+            parser.error(
+                f"Unsupported file extension {ext!r}; supported: "
+                f"{', '.join(sorted(SUPPORTED_EXTENSIONS))}"
+            )
+        project = source_path.with_suffix("")
+    else:
+        parser.error(f"Target not found: {target_path}")
     project.mkdir(parents=True, exist_ok=True)
-    if not args.mock_mode and not args.model:
+    args.source_path = source_path
+    config = build_config(args)
+    if source_path is None:
+        restore_source_config(project, config)
+        if not config.get("source_document"):
+            parser.error(f"No source document recorded in project ingest artifacts: {project}")
+    if not config.get("mock_mode") and not config.get("llm_model"):
         parser.error(
             "No provider configured: pass --model with credentials or --mock-mode "
             "for offline skeleton mode"
         )
-    config = build_config(args)
-    config["source_document"] = str(source_path)
-    config["source_pdf"] = str(source_path)
-    config["source_format"] = ext.lstrip(".")
-    config["strict_source_lock"] = (
-        False if args.no_strict_lock else ext in {".pdf", ".tex"}
-    )
-    if not config.get("mock_mode"):
-        config.update(build_provider_callables(config, project))
+    _attach_providers(config, project)
     human_tsv = project / "project" / "review" / "translate_human_review.tsv"
     if args.resume and human_tsv.is_file() and not config.get("review_tsv_path"):
         config["review_tsv_path"] = str(human_tsv)

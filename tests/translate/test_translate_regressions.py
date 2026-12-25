@@ -25,19 +25,20 @@ from core.quality_adapter import _GenericLinguisticValidator, quality_hard_issue
 from core.redaction import collect_secret_values, is_secret_key
 from core.tex_utils import TEX_UNICODE_FALLBACK_PREAMBLE, UNSAFE_TEX_RE, is_equation_line
 from core.semantic_qa import evaluate_semantic_qa
-from core import usage_tracker
-from core.usage_tracker import aggregate_api_usage, invoke_tracked_callable, run_bounded
+from core import budget
+from core.budget import aggregate_api_usage
+from core.execution import invoke_tracked_callable, run_bounded
 from core.budget import budget_ledger
 from core.run_log import append_event
-from export.build_qa import evaluate as build_qa_evaluate
-from export.build_validator import validate as build_validate
+from export.validator import evaluate_build as build_qa_evaluate
+from export.validator import validate_build as build_validate
 from export.assembler import _compile_target_pdf
 from ingest.reconstruct_implementation import render_latex
-from export.implementation import LayoutOverflowError, _layout_reflow_entries, render_target_latex
+from export.reflow_latex import LayoutOverflowError, _layout_reflow_entries, render_target_latex
 from export.reflow_latex import _collect_fixed_anchors
 from export.pdf_verifier import _check_figure_refs
-from export.md_validator import _validate_markdown
-from export.implementation import _verify_pdf
+from export.validator import _validate_markdown
+from export.pdf_verifier import _verify_pdf
 from ingest.verify_implementation import _check_verification_text, _missing_numbers
 from _fixtures import MINIMAL_PDF, fake_tex_compiler
 
@@ -55,14 +56,15 @@ class AuditRegressionTests(unittest.TestCase):
             phase_config_fingerprint("translate", {"translator": functools.partial(translator, a="new")}),
         )
 
-    def test_translator_closure_change_invalidates_resume(self):
+    def test_translator_callable_change_invalidates_resume(self):
         regions = [{"id": "p1_b1", "kind": "paragraph",
                     "text": "Original value 42", "bbox": [36, 36, 500, 100]}]
 
-        def make_translator(text):
-            def translator(seg, glossary):
-                return text
-            return translator
+        def translator_original(seg, glossary):
+            return "Eredeti érték 42"
+
+        def translator_updated(seg, glossary):
+            return "Új érték 42"
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -73,9 +75,9 @@ class AuditRegressionTests(unittest.TestCase):
             base = {"source_pdf": str(pdf), "pdf_mode": "not_requested", "mock_mode": True,
                     "tex_compiler": fake_tex_compiler,
                     "vision_caller": lambda p: {"regions": regions}}
-            cfg1 = {**base, "translator": make_translator("Eredeti érték 42")}
+            cfg1 = {**base, "translator": translator_original}
             self.assertEqual(PhaseOrchestrator(project, config=cfg1).run().status, "complete")
-            cfg2 = {**base, "translator": make_translator("Új érték 42")}
+            cfg2 = {**base, "translator": translator_updated}
             rerun = PhaseOrchestrator(project, config=cfg2, resume=True).run()
             self.assertEqual(rerun.status, "complete", rerun.to_dict())
             by_phase = {r.phase: r.skipped for r in rerun.records}
@@ -168,7 +170,7 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_cli_strong_model_and_review_tsv_flags(self):
         args = build_parser().parse_args([
-            "run", "--source-pdf", "x.pdf", "--model", "weak-model",
+            "run", "x.pdf", "--model", "weak-model",
             "--strong-model", "strong-model", "--review-tsv", "review.tsv",
             "--strong-provider", "openrouter", "--strong-api-key-env", "OTHER_KEY",
         ])
@@ -370,7 +372,7 @@ class AuditRegressionTests(unittest.TestCase):
                     init_calls.append(str(args[0]) if args else "")
                     super().__init__(*args, **kwargs)
 
-            with patch("core.knowledge_home.KnowledgeStore", CountingKnowledgeStore):
+            with patch("translate.translation_implementation.KnowledgeStore", CountingKnowledgeStore):
                 result = translate(
                     project,
                     out_dir,

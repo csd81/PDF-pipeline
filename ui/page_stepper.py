@@ -18,6 +18,7 @@ from typing import Any
 
 from core.cli import build_config as build_pipeline_config
 from core.cli import build_parser as build_pipeline_parser
+from core.cli import normalize_argv
 from core.concurrency import locked_path
 from core.decisions import decisions_file
 from core.io_utils import read_json, write_json
@@ -25,6 +26,7 @@ from core.learned_memory import resolve_learned_jsonl
 from core.llm import build_provider_callables, llm_translate_callable
 from core.orchestrator import PhaseOrchestrator
 from core.phase_contract import CONTRACT_PHASES
+from core.phase_helpers import resolve_translation_path
 from ui.knowledge_db import KnowledgeDB
 from ui.server import create_server
 from ui.store import ReviewStore
@@ -87,12 +89,8 @@ def lock_page_translations(
     """
     project_path = Path(project).resolve()
     cfg = dict(config or {})
-    trans_candidates = (
-        project_path / "project" / "artifacts" / "translate" / "proofread_final.json",
-        project_path / "project" / "artifacts" / "translate" / "translation.json",
-    )
-    trans_path = next((path for path in trans_candidates if path.is_file()), None)
-    if trans_path is None:
+    trans_path = resolve_translation_path(project_path)
+    if not trans_path.is_file():
         return {"locked_segments": 0, "decisions_path": str(decisions_file(project_path, cfg))}
 
     doc = read_json(trans_path)
@@ -385,24 +383,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    source_arg = getattr(args, "source_path", None) or getattr(args, "source_pdf", None)
-    if source_arg is None:
-        build_parser().error("--source (or --source-pdf) is required")
-    source_pdf = Path(source_arg).resolve()
-    project = args.project.resolve() if args.project is not None else source_pdf.with_suffix("")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(normalize_argv(raw_argv))
+    target = getattr(args, "target", None)
+    if target is None:
+        build_parser().error("An input document positional argument is required")
+    source_pdf = Path(target).resolve()
+    if not source_pdf.is_file():
+        build_parser().error(f"Input document not found: {source_pdf}")
+    project = source_pdf.with_suffix("")
     project.mkdir(parents=True, exist_ok=True)
-    if not args.mock_mode and not args.model:
-        build_parser().error("Pass --model with credentials or --mock-mode.")
-
+    args.source_path = source_pdf
     cfg = build_pipeline_config(args)
+    if not args.mock_mode and not cfg.get("llm_model"):
+        build_parser().error("Pass --model with credentials or --mock-mode.")
     if not cfg.get("mock_mode"):
         cfg.update(build_provider_callables(cfg, project))
 
     pages = cfg.get("pages")
     if not pages:
-        from pypdf import PdfReader
-        pages = list(range(1, len(PdfReader(str(source_pdf)).pages) + 1))
+        import pymupdf
+        with pymupdf.open(str(source_pdf)) as doc:
+            pages = list(range(1, doc.page_count + 1))
 
     report = step_pages(
         project,

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections import Counter, deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -51,11 +51,7 @@ HU_NUMBER_WORDS: dict[str, str] = {
     "tíz": "10",
 }
 
-_NUM_KM = re.compile(r"(?<![\w.])(\d+(?:[.,]\d+)*)([KkMm])\b")
 _YEAR_RE = re.compile(r"(?:1[89]|20)\d{2}")
-_NUM_KM_LIMIT = 64
-_PROOFREAD_KM = _NUM_KM
-_TRANSLATE_KM = _NUM_KM
 
 
 def _auto_canonical_spelling(text: str) -> str:
@@ -206,218 +202,6 @@ def md__numbers(s: str) -> Iterator[str]:
         yield num.replace("−", "-")
 
 
-def _num_km_forms(match: re.Match[str]) -> tuple[str, str] | None:
-    raw, suffix = match.group(1), match.group(2).lower()
-    parts = re.split(r"[.,]", raw)
-
-    def _fmt(number: float) -> str:
-        return str(int(number)) if float(number).is_integer() else str(number)
-
-    try:
-        if len(parts) == 2 and len(parts[1]) != 3:
-            value = float(parts[0] + "." + parts[1])
-            value_form = parts[0] + "." + parts[1]
-        else:
-            value = float(raw.replace(",", ""))
-            value_form = _fmt(value)
-        mult = 1000 if suffix == "k" else 1_000_000
-        return value_form, _fmt(value * mult)
-    except (ValueError, OverflowError):
-        return None
-
-
-def num__km_expand(text: str, limit: int = _NUM_KM_LIMIT) -> list[str]:
-    """Expand K/M abbreviations without combinatorial blowup (deterministic cap)."""
-    if not _NUM_KM.search(text):
-        return [text]
-    cap = max(1, int(limit or _NUM_KM_LIMIT))
-    out: list[str] = []
-    seen: set[str] = set()
-    stack: list[str] = [text]
-    while stack and len(out) < cap:
-        current = stack.pop()
-        if current in seen:
-            continue
-        seen.add(current)
-        match = _NUM_KM.search(current)
-        if not match:
-            out.append(current)
-            continue
-        forms = _num_km_forms(match)
-        if forms is None:
-            out.append(current)
-            continue
-        for form in reversed(list(dict.fromkeys(forms))):
-            stack.append(current[: match.start()] + form + current[match.end() :])
-    return out
-
-
-def num__km_split(text: str) -> tuple[str, list[tuple[str, str]]]:
-    """Separate K/M tokens: fixed text plus per-token (raw, expanded) choices."""
-    accepted: list[tuple[int, int, tuple[str, str]]] = []
-    for match in _NUM_KM.finditer(text):
-        forms = _num_km_forms(match)
-        if forms is None:
-            continue
-        tail_match = re.match(r"[.,]\d+(?:[.,]\d+)*", text[match.end() :])
-        tail = tail_match.group(0) if tail_match else ""
-        sign = ""
-        if (
-            (match.start() > 0 and text[match.start() - 1] in "+-−")
-            and (match.start() < 2 or not re.match(r"\w", text[match.start() - 2]))
-        ):
-            sign = text[match.start() - 1]
-        accepted.append(
-            (match.start(), match.end() + len(tail), (sign + forms[0] + tail, sign + forms[1] + tail))
-        )
-    if not accepted:
-        return text, []
-
-    pieces: list[str] = []
-    options: list[tuple[str, str]] = []
-    last = 0
-    for start, end, choice in accepted:
-        pieces.append(text[last:start])
-        pieces.append("x")
-        last = end
-        options.append(choice)
-    pieces.append(text[last:])
-    return "".join(pieces), options
-
-
-def _num_maxflow(graph: list[list[list[int]]], source: int, sink: int) -> int:
-    flow = 0
-    n = len(graph)
-    while True:
-        level = [-1] * n
-        level[source] = 0
-        queue = deque([source])
-        while queue:
-            u = queue.popleft()
-            for v, cap, _rev in graph[u]:
-                if cap > 0 and level[v] < 0:
-                    level[v] = level[u] + 1
-                    queue.append(v)
-        if level[sink] < 0:
-            return flow
-
-        index = [0] * n
-
-        def _dfs(u: int, pushed: int, index: list[int] = index, level: list[int] = level) -> int:
-            if u == sink:
-                return pushed
-            while index[u] < len(graph[u]):
-                edge = graph[u][index[u]]
-                v, cap, rev = edge
-                if cap > 0 and level[v] == level[u] + 1:
-                    got = _dfs(v, min(pushed, cap))
-                    if got:
-                        edge[1] -= got
-                        graph[v][rev][1] += got
-                        return got
-                index[u] += 1
-            return 0
-
-        while True:
-            pushed = _dfs(source, 10**18)
-            if not pushed:
-                break
-            flow += pushed
-
-
-def num__assignments_feasible(
-    fixed: Mapping[str, int] | Iterable[str],
-    options: Sequence[Iterable[str | None]],
-    low: Mapping[str, int],
-    high: Mapping[str, int],
-) -> bool:
-    """Check fixed + per-token choice counts stay inside [low, high] per number."""
-    fixed_counts = Counter(fixed)
-    folded: list[tuple[str, ...]] = []
-    for option in options:
-        keys = tuple(dict.fromkeys(k for k in option if k is not None))
-        if not keys:
-            continue
-        if len(keys) == 1:
-            fixed_counts[keys[0]] += 1
-        else:
-            folded.append(keys)
-
-    keyset = set(fixed_counts) | set(low) | set(high)
-    for option in folded:
-        keyset.update(option)
-
-    low_need: dict[str, int] = {}
-    high_cap: dict[str, int] = {}
-    for key in keyset:
-        base = fixed_counts.get(key, 0)
-        lo = max(0, int(low.get(key, 0)) - base)
-        hi = int(high.get(key, 0)) - base
-        if hi < 0 or hi < lo:
-            return False
-        low_need[key] = lo
-        high_cap[key] = hi
-
-    item_count = len(folded)
-    if item_count == 0:
-        return all(need == 0 for need in low_need.values())
-
-    keys = sorted(keyset)
-    key_node = {key: 2 + item_count + i for i, key in enumerate(keys)}
-    sink = 2 + item_count + len(keys)
-    source = 0
-    super_source, super_sink = sink + 1, sink + 2
-    graph: list[list[list[int]]] = [[] for _ in range(super_sink + 1)]
-    balance: Counter[int] = Counter()
-
-    def _add_edge(u: int, v: int, cap: int) -> None:
-        graph[u].append([v, cap, len(graph[v])])
-        graph[v].append([u, 0, len(graph[u]) - 1])
-
-    def _add_bounded(u: int, v: int, lo: int, hi: int) -> None:
-        if hi > lo:
-            _add_edge(u, v, hi - lo)
-        balance[u] -= lo
-        balance[v] += lo
-
-    for i, option in enumerate(folded):
-        node = 1 + i
-        _add_bounded(source, node, 1, 1)
-        for key in option:
-            _add_bounded(node, key_node[key], 0, 1)
-    for key in keys:
-        _add_bounded(key_node[key], sink, low_need[key], high_cap[key])
-    _add_bounded(sink, source, 0, item_count)
-
-    total = 0
-    for node in range(sink + 1):
-        value = balance.get(node, 0)
-        if value > 0:
-            _add_edge(super_source, node, value)
-            total += value
-        elif value < 0:
-            _add_edge(node, super_sink, -value)
-    return _num_maxflow(graph, super_source, super_sink) == total
-
-
-def numeric__counter(plain: Any) -> Counter[str]:
-    """Counter of canonical numeric tokens in mixed EN/HU plain text."""
-    source = unicodedata.normalize("NFKC", str(plain or ""))
-
-    def _join_thousands(match: re.Match[str]) -> str:
-        j = match.start()
-        while j > 0 and source[j - 1].isdigit():
-            j -= 1
-        if j >= 2 and source[j - 1] in "-‐‑‒–—−" and source[j - 2].isalpha():
-            return match.group(0)
-        return ""
-
-    source = re.sub(r"(?<=\d)[   ](?=\d{3}(?!\d))", _join_thousands, source)
-    counts: Counter[str] = Counter()
-    for match in re.finditer(r"(?:(?<!\w)[+−\-])?\d+(?:[.,]\d+)*", source):
-        counts[numeric__canonical(match.group(0), "auto")] += 1
-    return counts
-
 
 def numeric__number_words_count(
     text: Any,
@@ -435,49 +219,18 @@ def numeric__number_words_count(
     return out
 
 
-def numeric__translations_match(plain: str, out: str) -> bool:
-    oc = numeric__counter(out)
-    word_counts = numeric__number_words_count(out, HU_NUMBER_WORDS)
-    fixed_text, km_options = num__km_split(plain)
-
-    def _key_of(value: str) -> str | None:
-        return next(iter(numeric__counter(value)), None)
-
-    fixed = numeric__counter(fixed_text)
-    options = [
-        tuple(key for key in (_key_of(val) for val in choice) if key is not None)
-        for choice in km_options
-    ]
-    en_words = numeric__number_words_count(plain, EN_NUMBER_WORDS, trailing=True)
-    low = Counter({key: 1 for key in oc if not en_words.get(key, 0)})
-    high = Counter(oc)
-    high.update(word_counts)
-    return num__assignments_feasible(fixed, options, low, high)
-
-
 __all__ = [
     "EN_NUMBER_WORDS",
     "HU_NUMBER_WORDS",
     "NUMBER_CITATION",
     "NUMBER_EN",
     "NUMBER_HU",
-    "_NUM_KM",
-    "_NUM_KM_LIMIT",
-    "_PROOFREAD_KM",
-    "_TRANSLATE_KM",
-    "_num_km_forms",
-    "_num_maxflow",
     "md__numbers",
-    "num__assignments_feasible",
-    "num__km_expand",
-    "num__km_split",
     "numeric__canonical",
     "numeric__compare",
-    "numeric__counter",
     "numeric__counts",
     "numeric__equal",
     "numeric__number_words_count",
-    "numeric__translations_match",
     "numeric__values",
     "reconcile_numeric_deltas",
 ]

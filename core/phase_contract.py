@@ -2,31 +2,31 @@
 from __future__ import annotations
 
 import functools
-import importlib.util
+import importlib
 import math
 import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, TypedDict, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from core.artifact_contract import ArtifactManifest
 from core.gates import GateReport
-from core.io_utils import canonical_json_hash, sha256_bytes, sha256_file, sha256_text
+from core.io_utils import canonical_json_hash, sha256_file, sha256_text
+from core.progress import ProgressCallback
 from core.page_selection import parse_page_selection
 from core.redaction import is_secret_key
-from core.usage_tracker import DEFAULT_MAX_WORKERS
+from core.execution import DEFAULT_MAX_WORKERS
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 @dataclass(frozen=True)
 class PhaseSpec:
-    """Authoritative per-phase metadata: implementation version, dependencies, and wave group."""
+    """Authoritative per-phase metadata: implementation version and dependencies."""
 
     version: int = 1
     dependencies: tuple[str, ...] = ()
-    parallel_group: str | None = None
 
 
 # Canonical 3-phase pipeline DAG.
@@ -37,62 +37,22 @@ PHASE_SPECS: dict[str, PhaseSpec] = {
 }
 
 CONTRACT_PHASES: tuple[str, ...] = tuple(PHASE_SPECS.keys())
-PHASE_VERSIONS: dict[str, int] = {name: spec.version for name, spec in PHASE_SPECS.items()}
-PHASE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
-    name: spec.dependencies for name, spec in PHASE_SPECS.items()
-}
-
-
-def parallel_wave_groups() -> tuple[frozenset[str], ...]:
-    """Derive independent multi-phase wave sets from the phase specs."""
-    grouped: dict[str, list[str]] = {}
-    for name, spec in PHASE_SPECS.items():
-        if spec.parallel_group:
-            grouped.setdefault(spec.parallel_group, []).append(name)
-    return tuple(frozenset(members) for members in grouped.values() if len(members) > 1)
 
 
 def phase_ancestors(phase_name: str) -> set[str]:
     """Return all transitive dependency phase names for a phase."""
     ancestors: set[str] = set()
-    stack = list(PHASE_DEPENDENCIES.get(phase_name, ()))
+    spec = PHASE_SPECS.get(phase_name)
+    stack = list(spec.dependencies) if spec is not None else []
     while stack:
         dep = stack.pop()
         if dep in ancestors:
             continue
         ancestors.add(dep)
-        stack.extend(PHASE_DEPENDENCIES.get(dep, ()))
+        dep_spec = PHASE_SPECS.get(dep)
+        if dep_spec is not None:
+            stack.extend(dep_spec.dependencies)
     return ancestors
-
-
-class PipelineConfig(TypedDict, total=False):
-    source_document: str
-    source_pdf: str  # Backwards-compatible alias for source_document
-    source_format: str
-    strict_source_lock: bool
-    source_language: str
-    target_language: str
-    pdf_mode: str
-    mock_mode: bool
-    llm_model: str
-    llm_base_url: str
-    llm_provider: str
-    llm_api: str
-    llm_service_tier: str
-    llm_effort: str
-    llm_max_output_tokens: int
-    provider_max_workers: int
-    cpu_max_workers: int
-    gpu_max_workers: int
-    provider_max_retries: int
-    provider_timeout_s: float
-    budget_usd: float
-    max_expansion_ratio: float
-    max_repair_attempts: int
-    decisions_path: str
-    review_tsv_path: str
-    glossary: Mapping[str, Any]
-    style: Mapping[str, Any]
 
 
 # Configuration keys whose values can change a phase's outputs. Each phase
@@ -101,14 +61,12 @@ class PipelineConfig(TypedDict, total=False):
 @functools.lru_cache(maxsize=None)
 def phase_config_keys(phase_name: str) -> tuple[str, ...]:
     """Load and deduplicate declared CONFIG_KEYS from <phase>.contracts."""
-    contracts_path = Path(__file__).resolve().parent.parent / phase_name / "contracts.py"
-    if not contracts_path.is_file():
-        raise ValueError(f"Missing contracts module for phase {phase_name!r}")
-    spec = importlib.util.spec_from_file_location(f"_phase_contracts_{phase_name}", contracts_path)
-    if spec is None or spec.loader is None:
-        raise ValueError(f"Cannot load contracts module for phase {phase_name!r}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    if phase_name not in PHASE_SPECS:
+        raise ValueError(f"Unknown phase {phase_name!r}")
+    try:
+        mod = importlib.import_module(f"{phase_name}.contracts")
+    except ModuleNotFoundError as exc:
+        raise ValueError(f"Missing contracts module for phase {phase_name!r}") from exc
     raw = getattr(mod, "CONFIG_KEYS", None)
     if not isinstance(raw, (tuple, list)) or not all(isinstance(k, str) and k for k in raw):
         raise ValueError(f"{phase_name}.contracts must define CONFIG_KEYS as a tuple of strings")
@@ -124,7 +82,6 @@ PHASE_CONFIG_KEYS: dict[str, tuple[str, ...]] = {
 
 
 def _fingerprint_value(key: str, value: Any, _seen: set[int] | None = None, _depth: int = 0) -> Any:
-    import types
     if is_secret_key(key):
         # Never persist the secret itself; a digest still detects changes.
         return {"kind": "secret", "sha256": sha256_text(str(value))}
@@ -150,46 +107,14 @@ def _fingerprint_value(key: str, value: Any, _seen: set[int] | None = None, _dep
                     for k, v in sorted((value.keywords or {}).items(), key=lambda kv: str(kv[0]))
                 },
             }
-        if isinstance(value, types.CodeType):
-            return {
-                "kind": "code",
-                "name": str(value.co_name),
-                "code": sha256_bytes(value.co_code)[:16],
-                "consts": [_fingerprint_value(key, item, seen, _depth + 1) for item in value.co_consts],
-                "names": list(value.co_names),
-            }
         if callable(value):
-            code = getattr(value, "__code__", None)
-            defaults = getattr(value, "__defaults__", None) or ()
-            kwdefaults = getattr(value, "__kwdefaults__", None) or {}
-            closure_items: dict[str, Any] = {}
-            closure = getattr(value, "__closure__", None)
-            if closure:
-                freevars = list(getattr(code, "co_freevars", ()) or ())
-                for index, cell in enumerate(closure):
-                    try:
-                        content = cell.cell_contents
-                    except ValueError:
-                        content = None
-                    name = freevars[index] if index < len(freevars) else str(index)
-                    closure_items[name] = _fingerprint_value(name, content, seen, _depth + 1)
             base: dict[str, Any] = {
                 "kind": "callable",
                 "name": f"{getattr(value, '__module__', '')}.{getattr(value, '__qualname__', type(value).__qualname__)}",
-                "defaults": [_fingerprint_value(key, item, seen, _depth + 1) for item in defaults],
-                "kwdefaults": {str(k): _fingerprint_value(str(k), v, seen, _depth + 1) for k, v in sorted(kwdefaults.items(), key=lambda kv: str(kv[0]))},
-                "closure": closure_items,
             }
-            if code is not None:
-                base["code"] = _fingerprint_value(key, code, seen, _depth + 1)
-            else:
-                call_method = getattr(type(value), "__call__", None)
-                base["call"] = _fingerprint_value(key, call_method, seen, _depth + 1) if callable(call_method) else ""
-                state = getattr(value, "__dict__", None)
-                base["state"] = _fingerprint_value(key, state, seen, _depth + 1) if isinstance(state, Mapping) else None
-                version = getattr(value, "__version__", None)
-                if version is not None:
-                    base["version"] = _fingerprint_value(key, version, seen, _depth + 1)
+            version = getattr(value, "__version__", None)
+            if version is not None:
+                base["version"] = _fingerprint_value(key, version, seen, _depth + 1)
             return base
         if isinstance(value, Mapping):
             return {str(k): _fingerprint_value(str(k), v, seen, _depth + 1) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
@@ -215,9 +140,10 @@ def config_fingerprint(config: Mapping[str, Any], keys: tuple[str, ...] | list[s
 def phase_config_fingerprint(phase: str, config: Mapping[str, Any]) -> str:
     keys = PHASE_CONFIG_KEYS.get(phase, ())
     config_digest = config_fingerprint(config, keys)
+    spec = PHASE_SPECS.get(phase)
     return canonical_json_hash({
         "config": config_digest,
-        "implementation_version": int(PHASE_VERSIONS.get(phase, 1)),
+        "implementation_version": int(spec.version if spec is not None else 1),
     })
 
 
@@ -244,6 +170,7 @@ class PhaseRequest:
     inputs: Mapping[str, ArtifactRef | Path | str] = field(default_factory=dict)
     config: Mapping[str, Any] = field(default_factory=dict)
     request_id: str = ""
+    progress: ProgressCallback | None = None
 
     def __init__(
         self,
@@ -252,12 +179,14 @@ class PhaseRequest:
         inputs: Mapping[str, ArtifactRef | Path | str] | None = None,
         config: Mapping[str, Any] | None = None,
         request_id: str = "",
+        progress: ProgressCallback | None = None,
     ) -> None:
         object.__setattr__(self, "phase", str(phase))
         object.__setattr__(self, "project", Path(project))
         object.__setattr__(self, "inputs", dict(inputs) if inputs is not None else {})
         object.__setattr__(self, "config", dict(config) if config is not None else {})
         object.__setattr__(self, "request_id", str(request_id))
+        object.__setattr__(self, "progress", progress if callable(progress) else None)
 
     def input_ref(self, name: str) -> ArtifactRef | None:
         value = self.inputs.get(name)

@@ -28,9 +28,6 @@ def required_phase_outputs(phase: str) -> tuple[str, ...]:
     return REQUIRED_PHASE_OUTPUTS.get(phase, ())
 
 
-def _atomic_write_json(path: Path, payload: Any) -> None:
-    write_json(path, payload)
-
 
 def _is_valid_sha256(value: Any) -> bool:
     return isinstance(value, str) and _SHA256_RE.fullmatch(value) is not None

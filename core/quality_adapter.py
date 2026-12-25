@@ -40,16 +40,13 @@ from quality import (
     TerminologyValidator,
 )
 from core.terminology_loader import (  # noqa: F401 - re-export
-    _DEFAULT_KB_DIR,
     DEFAULT_KB_DIR,
-    _kb_dir,
-    _knowledge_base,
     kb_dir,
     load_knowledge_base,
     terminology_hints,
     terminology_input_files,
 )
-from core.usage_tracker import run_bounded
+from core.execution import run_bounded
 
 
 class _GenericLinguisticValidator:
@@ -349,6 +346,26 @@ def _issue_dict(issue: Any, segment_ids: set[str]) -> dict[str, Any]:
     return payload
 
 
+def _collect_filtered_issues(
+    merged_issues: Any,
+    segment_ids: set[str],
+    predicate: Any,
+    key_fn: Any,
+) -> tuple[list[dict[str, Any]], set[tuple[Any, ...]]]:
+    issues: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for merged in merged_issues:
+        primary = merged.primary
+        if not predicate(primary):
+            continue
+        payload = _issue_dict(primary, segment_ids)
+        key = key_fn(payload, primary)
+        if key not in seen:
+            seen.add(key)
+            issues.append(payload)
+    return issues, seen
+
+
 def quality_hard_issues(
     segments: list[dict[str, Any]],
     config: dict[str, Any] | None = None,
@@ -367,19 +384,15 @@ def quality_hard_issues(
         return []
     segment_ids = {str(s.get("segment_id")) for s in segments if s.get("segment_id")}
     override_ids = set((decisions or {}).keys())
-    issues: list[dict[str, Any]] = []
-    seen: set[tuple[Any, ...]] = set()
-    for merged in result.report.issues:
-        primary = merged.primary
-        if primary.category is Category.TERMINOLOGY and primary.segment_id in override_ids:
-            continue
-        if not (primary.is_hard_gate or primary.category in {Category.MATHEMATICS, Category.TERMINOLOGY}):
-            continue
-        payload = _issue_dict(primary, segment_ids)
-        key = (payload["code"], payload.get("id"), primary.subtype, primary.target_span[:60])
-        if key not in seen:
-            seen.add(key)
-            issues.append(payload)
+    issues, _seen = _collect_filtered_issues(
+        result.report.issues,
+        segment_ids,
+        lambda p: (
+            not (p.category is Category.TERMINOLOGY and p.segment_id in override_ids)
+            and (p.is_hard_gate or p.category in {Category.MATHEMATICS, Category.TERMINOLOGY})
+        ),
+        lambda payload, p: (payload["code"], payload.get("id"), p.subtype, p.target_span[:60]),
+    )
     if not result.report.validation_complete:
         issues.append({"code": "QUALITY_VALIDATION_INCOMPLETE", "source": "quality"})
     return issues
@@ -401,19 +414,12 @@ def quality_qa_issues(
     if result is None:
         return []
     segment_ids = {str(s.get("segment_id")) for s in segments if s.get("segment_id")}
-    issues: list[dict[str, Any]] = []
-    seen: set[tuple[Any, ...]] = set()
-    for merged in result.report.issues:
-        primary = merged.primary
-        if primary.category not in {Category.LINGUISTIC, Category.STYLE}:
-            continue
-        if primary.severity is Severity.NEUTRAL:
-            continue
-        payload = _issue_dict(primary, segment_ids)
-        key = (payload["code"], payload.get("id"), primary.target_span[:60])
-        if key not in seen:
-            seen.add(key)
-            issues.append(payload)
+    issues, seen = _collect_filtered_issues(
+        result.report.issues,
+        segment_ids,
+        lambda p: p.category in {Category.LINGUISTIC, Category.STYLE} and p.severity is not Severity.NEUTRAL,
+        lambda payload, p: (payload["code"], payload.get("id"), p.target_span[:60]),
+    )
     if include_linguistic_register_validation(target_language):
         triples = [
             (str(seg.get("segment_id") or ""), str(seg.get("source_text") or ""),

@@ -125,6 +125,13 @@
       border-bottom: 1px solid var(--accent); font-size: 13px;
     }
     .job-banner.active { display: flex; }
+    .job-log {
+      display: none; max-height: 180px; overflow-y: auto; padding: 8px 16px;
+      background: #0f1117; border-bottom: 1px solid var(--border);
+      font-family: var(--mono); font-size: 11px; line-height: 1.5;
+      color: var(--muted); white-space: pre-wrap;
+    }
+    .job-log.active { display: block; }
     .toast {
       position: fixed; bottom: 16px; right: 16px; background: var(--panel-2); border: 1px solid var(--ok);
       color: var(--text); padding: 8px 14px; border-radius: 6px; font-size: 13px; display: none;
@@ -142,9 +149,12 @@
       <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
       <span id="progressText">0 / 0 resolved</span>
       <input id="fileInput" type="file" accept=".pdf,.md,.docx,.txt" style="display:none" />
+      <input id="folderInput" type="file" webkitdirectory directory multiple style="display:none" />
+      <button id="openProjectBtn" title="Open an existing project folder">Open Project</button>
       <button id="uploadBtn" class="primary" title="Drop or select a .pdf, .md, .docx, or .txt file to draft &amp; review">+ Drop / Upload File</button>
       <button id="exportBtn" title="Export resolved segments to decisions.json">Export decisions.json</button>
       <button id="finalizeBtn" class="primary" title="Lock approved segments into central KB and export target.docx / target.md / target.pdf / TSV">Finalize &amp; Export</button>
+      <button id="closeProjectBtn" title="Save pending changes and close the active project">Save &amp; Close Project</button>
     </div>
   </header>
 
@@ -152,13 +162,14 @@
     <span id="jobText">Processing upload...</span>
     <span id="jobStage" class="pill warn">working</span>
   </div>
+  <div id="jobLog" class="job-log"></div>
   <div id="exportBanner" class="job-banner" style="background:rgba(46,204,113,0.12);border-color:var(--ok)">
     <span id="exportSummary">Export ready</span>
     <div id="exportLinks" style="display:flex;gap:8px;flex-wrap:wrap"></div>
   </div>
   <div id="dropOverlay" class="drop-overlay">
-    <div style="font-size:22px;font-weight:600;color:var(--text)">Drop .PDF, .MD, .DOCX, or .TXT to auto-draft &amp; review</div>
-    <div style="font-size:13px;color:var(--muted)">Uses centralized Knowledge DB automatically</div>
+    <div style="font-size:22px;font-weight:600;color:var(--text)">Drop .PDF, .MD, .DOCX, .TXT or a project folder</div>
+    <div style="font-size:13px;color:var(--muted)">Files are auto-drafted for review; folders are opened as existing projects</div>
   </div>
   <main>
     <aside>
@@ -252,6 +263,7 @@ async function loadQueue(keepSelection = true) {
     : "No file loaded";
   document.getElementById("exportBtn").disabled = !loaded;
   document.getElementById("finalizeBtn").disabled = !loaded;
+  document.getElementById("closeProjectBtn").disabled = !loaded;
   updateProgress(data.total, data.resolved);
 
   const sel = document.getElementById("issueFilter");
@@ -467,6 +479,14 @@ async function runLiveValidate() {
     .map((i) => `<div>&bull; <strong>${esc(i.code)}</strong>: ${esc(i.message)}</div>`).join("");
 }
 
+function editorHasUnsavedChanges() {
+  const item = state.currentItem;
+  const editor = document.getElementById("editor");
+  if (!item || !editor) return false;
+  const baseline = String(item.proposed_target_text || item.target_text || "");
+  return editor.value.trim() !== baseline.trim();
+}
+
 window.saveCurrent = async (advance) => {
   const item = state.currentItem;
   const editor = document.getElementById("editor");
@@ -539,6 +559,49 @@ function renderExportBanner(data) {
   ).join("");
   banner.classList.add("active");
 }
+
+document.getElementById("closeProjectBtn").onclick = async () => {
+  const btn = document.getElementById("closeProjectBtn");
+  const payload = {};
+  if (state.currentItem && editorHasUnsavedChanges()) {
+    payload.alignment_id = state.currentItem.alignment_id;
+    payload.proposed_target_text = document.getElementById("editor").value;
+  }
+  const prevLabel = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Saving...";
+  try {
+    const res = await fetch("/api/close-project", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast("Close failed: " + (data.error || "error"));
+      btn.disabled = false;
+      return;
+    }
+    state.selectedId = null;
+    state.currentItem = null;
+    state.compareIdx = 0;
+    state.queue = [];
+    state.filtered = [];
+    document.getElementById("workspace").innerHTML =
+      `<div class="card"><div class="prose" style="color:var(--muted)">Project closed. Drop or upload a new .pdf, .md, .docx, or .txt file to start a review.</div></div>`;
+    document.getElementById("exportBanner").classList.remove("active");
+    document.getElementById("jobLog").classList.remove("active");
+    document.getElementById("jobBanner").classList.remove("active");
+    await loadQueue(false);
+    await loadKbStats();
+    showToast("Project saved & closed");
+  } catch (err) {
+    showToast("Close failed: " + String(err));
+    btn.disabled = false;
+  } finally {
+    btn.textContent = prevLabel;
+  }
+};
 
 document.getElementById("finalizeBtn").onclick = async () => {
   const btn = document.getElementById("finalizeBtn");
@@ -718,14 +781,153 @@ window.propagateCurrent = async (extraPayload = {}) => {
 };
 
 
+function resetWorkspaceView(message) {
+  state.selectedId = null;
+  state.currentItem = null;
+  state.compareIdx = 0;
+  state.queue = [];
+  state.filtered = [];
+  document.getElementById("workspace").innerHTML =
+    `<div class="card"><div class="prose" style="color:var(--muted)">${esc(message)}</div></div>`;
+}
+
+async function openProjectByPayload(payload, fallbackName) {
+  let res;
+  try {
+    res = await fetch("/api/open-project", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    showToast("Open project failed: " + String(err));
+    return false;
+  }
+  let data = {};
+  try { data = await res.json(); } catch (_) {}
+  if (!res.ok) {
+    if (fallbackName && res.status === 404) {
+      const entered = window.prompt(
+        `Project folder "${fallbackName}" was not found under workspaces. Enter its full folder path:`,
+        "",
+      );
+      if (entered && entered.trim()) {
+        return openProjectByPayload({path: entered.trim()});
+      }
+    }
+    showToast("Open project failed: " + (data.error || res.status));
+    return false;
+  }
+  document.getElementById("exportBanner").classList.remove("active");
+  document.getElementById("jobBanner").classList.remove("active");
+  document.getElementById("jobLog").classList.remove("active");
+  resetWorkspaceView(`Opened project: ${data.project || ""}`);
+  await loadQueue(false);
+  await loadKbStats();
+  const name = String(data.project || "").split("/").filter(Boolean).slice(-1)[0] || "project";
+  showToast(`Opened project: ${name}`);
+  return true;
+}
+
+document.getElementById("openProjectBtn").onclick = () => {
+  document.getElementById("folderInput").click();
+};
+document.getElementById("folderInput").onchange = (e) => {
+  const f = e.target.files && e.target.files[0];
+  const rel = f && f.webkitRelativePath ? String(f.webkitRelativePath) : "";
+  const folderName = rel.split("/")[0] || "";
+  e.target.value = "";
+  if (folderName) openProjectByPayload({folder_name: folderName}, folderName);
+};
+
+function droppedDirectoryName(dataTransfer) {
+  if (!dataTransfer || !dataTransfer.items) return "";
+  for (const item of Array.from(dataTransfer.items)) {
+    if (item.kind !== "file") continue;
+    const entry = item.webkitGetAsEntry ? item.webkitGetAsEntry() : null;
+    if (entry && entry.isDirectory) return entry.name || "";
+  }
+  return "";
+}
+
+function renderJobLogs(jLog, cur) {
+  const logs = Array.isArray(cur.logs) ? cur.logs : [];
+  if (!logs.length) return;
+  jLog.innerHTML = logs.map((line) => `<div>${esc(line)}</div>`).join("");
+  jLog.scrollTop = jLog.scrollHeight;
+}
+
+function trackUploadJob(job) {
+  if (!job || !job.job_id) return;
+  const banner = document.getElementById("jobBanner");
+  const jText = document.getElementById("jobText");
+  const jStage = document.getElementById("jobStage");
+  const jLog = document.getElementById("jobLog");
+  banner.classList.add("active");
+  jLog.classList.add("active");
+  renderJobLogs(jLog, job);
+  jText.textContent = `${job.filename || "upload"} — ${job.detail || job.stage || "working"}`;
+  if (job.status === "failed") {
+    jStage.textContent = "failed";
+    jStage.className = "pill err";
+    jText.textContent = `${job.filename} failed: ${job.error}`;
+    return;
+  }
+  if (job.status === "ready_for_review") {
+    jStage.textContent = "ready";
+    jStage.className = "pill ok";
+    return;
+  }
+  jStage.textContent = "working";
+  jStage.className = "pill warn";
+
+  const poll = async () => {
+    const r = await fetch(`/api/job/${encodeURIComponent(job.job_id)}`);
+    if (!r.ok) return;
+    const cur = await r.json();
+    renderJobLogs(jLog, cur);
+    jText.textContent = `${cur.filename} — ${cur.detail || cur.stage}`;
+    if (cur.status === "ready_for_review") {
+      jStage.textContent = "ready";
+      jStage.className = "pill ok";
+      showToast(`Draft ready: ${cur.filename}`);
+      state.selectedId = null;
+      await loadQueue(false);
+      await loadKbStats();
+      setTimeout(() => banner.classList.remove("active"), 3000);
+      return;
+    }
+    if (cur.status === "failed") {
+      jStage.textContent = "failed";
+      jStage.className = "pill err";
+      jText.textContent = `${cur.filename} failed: ${cur.error}`;
+      return;
+    }
+    setTimeout(poll, 500);
+  };
+  poll();
+}
+
+async function resumeActiveJob() {
+  try {
+    const res = await fetch("/api/active-job");
+    if (!res.ok) return;
+    const job = await res.json();
+    if (job && job.job_id) trackUploadJob(job);
+  } catch (_) {}
+}
+
 async function uploadFileObj(file) {
   if (!file) return;
   const banner = document.getElementById("jobBanner");
   const jText = document.getElementById("jobText");
   const jStage = document.getElementById("jobStage");
+  const jLog = document.getElementById("jobLog");
   const exportBanner = document.getElementById("exportBanner");
   if (exportBanner) exportBanner.classList.remove("active");
   banner.classList.add("active");
+  jLog.classList.add("active");
+  jLog.innerHTML = `<div>[upload] Uploading ${esc(file.name)} (${Math.max(1, Math.round((file.size || 0) / 1024))} KB)...</div>`;
   jText.textContent = `Uploading ${file.name}...`;
   jStage.textContent = "uploading";
   jStage.className = "pill warn";
@@ -747,36 +949,14 @@ async function uploadFileObj(file) {
   });
   const job = await resp.json();
   if (!resp.ok) {
-    jText.textContent = `Upload failed: ${job.error || "error"}`;
+    const msg = `Upload failed: ${job.error || "error"}`;
+    jText.textContent = msg;
+    jLog.innerHTML += `<div>[upload] ${esc(msg)}</div>`;
     jStage.textContent = "failed";
     jStage.className = "pill err";
     return;
   }
-
-  const poll = async () => {
-    const r = await fetch(`/api/job/${encodeURIComponent(job.job_id)}`);
-    if (!r.ok) return;
-    const cur = await r.json();
-    jText.textContent = `${cur.filename} — ${cur.stage}`;
-    if (cur.status === "ready_for_review") {
-      jStage.textContent = "ready";
-      jStage.className = "pill ok";
-      showToast(`Draft ready: ${cur.filename}`);
-      state.selectedId = null;
-      await loadQueue(false);
-      await loadKbStats();
-      setTimeout(() => banner.classList.remove("active"), 3000);
-      return;
-    }
-    if (cur.status === "failed") {
-      jStage.textContent = "failed";
-      jStage.className = "pill err";
-      jText.textContent = `${cur.filename} failed: ${cur.error}`;
-      return;
-    }
-    setTimeout(poll, 500);
-  };
-  poll();
+  trackUploadJob(job);
 }
 
 document.getElementById("uploadBtn").onclick = () => document.getElementById("fileInput").click();
@@ -802,12 +982,18 @@ window.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
   document.getElementById("dropOverlay").classList.remove("active");
+  const folderName = droppedDirectoryName(e.dataTransfer);
+  if (folderName) {
+    openProjectByPayload({folder_name: folderName}, folderName);
+    return;
+  }
   const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
   if (f) uploadFileObj(f);
 });
 
 loadQueue(false);
 loadKbStats();
+resumeActiveJob();
 </script>
 </body>
 </html>

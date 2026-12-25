@@ -1,10 +1,9 @@
-"""Five-stage Hungarian terminology validator and backwards-compatible re-exports."""
+"""Deterministic Hungarian terminology validator and backwards-compatible re-exports."""
 from __future__ import annotations
 
 import re
 from collections.abc import Sequence
 from functools import lru_cache
-from typing import Protocol
 
 from quality.models import Category, Detector, QualityIssue, Severity
 from core.text_utils import fold_accents
@@ -17,9 +16,6 @@ from quality.morphology import (
 from quality.morphology import (
     is_keep_english_inflection as _is_keep_english_inflection,
 )
-from quality.morphology import (
-    strip_hungarian_suffixes as _strip_hungarian_suffixes,
-)
 from quality.terminology_kb import (
     AcceptedVariantEntry,
     DomainRuleEntry,
@@ -28,21 +24,6 @@ from quality.terminology_kb import (
     KeepEnglishEntry,
     TerminologyKnowledgeBase,
 )
-
-
-class TerminologyAdjudicator(Protocol):
-    """Step 5 fallback: LLM adjudication for unresolved morphological/context cases."""
-
-    def is_acceptable_translation(
-        self,
-        *,
-        source_text: str,
-        target_text: str,
-        source_term: str,
-        expected_hu: str,
-    ) -> bool | None:
-        """Return True if acceptable, False if incorrect, None if uncertain."""
-        ...
 
 
 @lru_cache(maxsize=1024)
@@ -169,14 +150,13 @@ def _context_matches(
 
 
 class TerminologyValidator:
-    """Five-stage Hungarian terminology validator."""
+    """Deterministic Hungarian terminology validator."""
 
     def __init__(
         self,
         kb: TerminologyKnowledgeBase,
         *,
         analyzer: MorphologicalAnalyzer | None = None,
-        adjudicator: TerminologyAdjudicator | None = None,
         domain: str = "general",
         require_morphology_backend: bool = False,
     ) -> None:
@@ -184,7 +164,6 @@ class TerminologyValidator:
         self._analyzer = (
             analyzer if analyzer is not None else NullMorphologicalAnalyzer()
         )
-        self._adjudicator = adjudicator
         self._domain = domain
         self._require_morphology = require_morphology_backend
         self._variants_by_source: dict[str, list[str]] = {}
@@ -343,15 +322,6 @@ class TerminologyValidator:
                     for variant in variants
                 ):
                     continue
-            if self._adjudicator is not None:
-                verdict = self._adjudicator.is_acceptable_translation(
-                    source_text=source_text,
-                    target_text=target_text,
-                    source_term=entry.source_term,
-                    expected_hu=expected_hu,
-                )
-                if verdict is True:
-                    continue
             issues.append(
                 QualityIssue(
                     segment_id=segment_id,
@@ -389,7 +359,6 @@ __all__ = [
     "MorphologicalAnalyzer",
     "MorphologicalToken",
     "NullMorphologicalAnalyzer",
-    "TerminologyAdjudicator",
     "TerminologyKnowledgeBase",
     "TerminologyValidator",
     "_english_term_variants",
@@ -397,5 +366,4 @@ __all__ = [
     "_find_exact_phrase_span",
     "_find_lemma_sequence_span",
     "_is_keep_english_inflection",
-    "_strip_hungarian_suffixes",
 ]

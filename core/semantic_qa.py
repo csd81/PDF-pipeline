@@ -15,7 +15,7 @@ from core.gates import evaluator_verdict_failure
 from core.numeric_validation import numeric__equal
 from core.pre_translation import extract_protected_tokens
 from core.text_utils import NEG_EN_RE, NEG_HU_RE, word_tokens
-from core.usage_tracker import invoke_tracked_callable, invoke_tracked_mapping, run_bounded
+from core.execution import invoke_tracked_callable, invoke_tracked_mapping, run_bounded
 
 
 def _token_similarity(a: str, b: str) -> float:

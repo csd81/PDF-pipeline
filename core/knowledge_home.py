@@ -26,7 +26,7 @@ from core.io_utils import iter_jsonl_objects, write_text_atomic
 from core.text_utils import alnum_tokens
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-BUILTIN_TERMINOLOGY_DIR = Path(__file__).resolve().parent.parent / "terminology"
+BUILTIN_TERMINOLOGY_DIR = REPO_ROOT / "kb" / "terminology"
 DEFAULT_KB_HOME = REPO_ROOT / "kb"
 
 TRUST_TIER_HUMAN = 1
@@ -96,11 +96,7 @@ def _coerce_trust_tier(raw: Any, default: int) -> int:
 
 
 class KnowledgeStore:
-    """Zero-dependency JSONL translation memory with trust-tier protection and token-overlap retrieval.
-
-    The historical ``sqlite_store`` attribute referenced by callers is kept as an alias
-    to this store; all persistence is a single ``memory.jsonl`` file with atomic locked writes.
-    """
+    """Zero-dependency JSONL translation memory with trust-tier protection and token-overlap retrieval."""
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = (

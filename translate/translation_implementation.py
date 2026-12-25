@@ -4,17 +4,18 @@ import re
 from pathlib import Path
 from typing import Any
 
+from core.config import RuntimeConfig
 from core.decisions import decisions_file, load_decisions
 from core.errors import BudgetExceededError
 from core.io_utils import read_json, write_json
+from core.knowledge_home import KnowledgeStore, resolve_knowledge_db_path
 from core.learned_memory import (
-    LearnedExample,
-    load_learned_examples,
     resolve_learned_jsonl,
     retrieve_central_few_shot,
 )
 from core.numeric_validation import numeric__equal
 from core.phase_helpers import committed_artifact_path
+from core.progress import ProgressCallback, notify_progress
 from core.pre_translation import (
     analyze_segments,
     check_protected_and_glossary,
@@ -24,18 +25,12 @@ from core.protocols import TranslationProvider
 from core.quality_adapter import quality_hard_issues, terminology_hints
 from core.schema import copy_object_metadata, flatten_table_rows, table_rows
 from core.semantic_qa import evaluate_semantic_qa
-from core.usage_tracker import (
+from core.execution import (
     invoke_tracked_callable,
     invoke_tracked_mapping,
     run_bounded,
 )
-from translate.prose_groups import assemble_prose_groups as _assemble_prose_groups  # noqa: F401 - backwards-compatible alias
-from translate.prose_groups import (
-    parse_tagged_translation as _parse_tagged_translation,  # noqa: F401 - backwards-compatible alias
-)
 from translate.prose_groups import translate_prose_groups as _translate_prose_groups
-
-_load_decisions = load_decisions
 
 
 def _mine_glossary(project: Path, config: dict[str, Any], segments: list[dict[str, Any]],
@@ -44,8 +39,9 @@ def _mine_glossary(project: Path, config: dict[str, Any], segments: list[dict[st
     miner = config.get("glossary_miner")
     if not callable(miner):
         return {}, {"status": "not_configured", "entries": 0}
-    max_chars = max(200, int(config.get("glossary_mining_max_chars") or 12000))
-    max_terms = max(1, int(config.get("glossary_mining_max_terms") or 30))
+    rt = RuntimeConfig.from_mapping(config)
+    max_chars = rt.glossary_mining_max_chars
+    max_terms = rt.glossary_mining_max_terms
     chunks: list[str] = []
     used = 0
     for seg in segments:
@@ -98,9 +94,10 @@ def _mine_glossary(project: Path, config: dict[str, Any], segments: list[dict[st
 
 
 def _prepare_context(project: Path, config: dict[str, Any], rich: dict[str, Any]) -> dict[str, Any]:
-    decisions = _load_decisions(project, config)
-    source_lang = str(config.get("source_language") or "en")
-    target_lang = str(config.get("target_language") or "hu")
+    decisions = load_decisions(project, config)
+    rt = RuntimeConfig.from_mapping(config)
+    source_lang = rt.source_language
+    target_lang = rt.target_language
     kb_hints = terminology_hints(config)
     config_glossary = dict(config.get("glossary") or {})
     mined_glossary, mining_info = _mine_glossary(
@@ -148,12 +145,13 @@ def _looks_like_target_language(text: str, target_lang: str) -> bool:
 def _build_segments(
     rich: dict[str, Any], pre_analysis: dict[str, Any], decisions: dict[str, str],
     translator: TranslationProvider | None, config: dict[str, Any], target_lang: str,
-    learned_examples: tuple[LearnedExample, ...] = (),
-    knowledge_store: Any = None,
+    knowledge_store: KnowledgeStore | None = None,
+    fallback_store: KnowledgeStore | None = None,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
            list[str | None], list[tuple[int, dict[str, Any]]],
            list[tuple[int, dict[str, Any], list[list[str]]]], bool]:
     pre_by_id = {item["segment_id"]: item for item in pre_analysis["segments"]}
+    rt = RuntimeConfig.from_mapping(config)
     mock_mode = bool(config.get("mock_mode"))
     provider_missing = False
     items: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
@@ -175,9 +173,9 @@ def _build_segments(
                 src,
                 config,
                 domain=str(config.get("terminology_domain") or config.get("domain") or ""),
-                max_examples=int(config.get("few_shot_max_examples", 3) or 0),
-                fallback_examples=learned_examples,
+                max_examples=rt.few_shot_max_examples,
                 store=knowledge_store,
+                fallback_store=fallback_store,
             ),
         }
         items.append((seg, seg_meta, enriched_seg))
@@ -264,33 +262,6 @@ def _prepare_table_jobs(
             target_rows.append(out_row)
         table_targets[index] = {"rows": target_rows}
     return table_targets, cell_jobs
-
-
-def _translate_tables(
-    table_pending: list[tuple[int, dict[str, Any], list[list[str]]]],
-    targets: list[str | None], translator: TranslationProvider | None, glossary: dict[str, str],
-    project: Path, config: dict[str, Any], target_lang: str,
-) -> dict[int, dict[str, Any]]:
-    """Compatibility helper: translate table cells in one bounded worker pool."""
-    table_targets, cell_jobs = _prepare_table_jobs(table_pending, translator, target_lang)
-    if cell_jobs:
-        assert callable(translator)
-        active_translator: TranslationProvider = translator
-
-        def _translate_cell(job: tuple[int, int, int, dict[str, Any]]) -> str:
-            _index, _row, _col, payload = job
-            return str(invoke_tracked_callable(
-                active_translator, payload, glossary, project=project, phase="translate",
-                config=config, default_provider="translator", default_model="translator",
-            ))
-
-        results = run_bounded(_translate_cell, cell_jobs, config.get("provider_max_workers"))
-        for (index, row_index, col_index, _payload), result in zip(cell_jobs, results):
-            table_targets[index]["rows"][row_index][col_index] = result
-
-    for index, _enriched, _rows in table_pending:
-        targets[index] = flatten_table_rows(table_targets[index]["rows"])
-    return table_targets
 
 
 def _record_candidate(
@@ -910,27 +881,31 @@ def _load_source_segments(project: Path, *, model_path: Path | None = None) -> d
 
 def translate(
     project: Path, out_dir: Path, config: dict[str, Any],
-    *, model_path: Path | None = None,
+    *, model_path: Path | None = None, progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
+    notify_progress(progress, "Loading source segments...")
     rich = _load_source_segments(project, model_path=model_path)
     translator: TranslationProvider | None = config.get("translator")
+    notify_progress(progress, "Preparing glossary, pre-translation analysis, and KB examples...")
     ctx = _prepare_context(project, config, rich)
     decisions, glossary = ctx["decisions"], ctx["glossary"]
     source_lang, target_lang = ctx["source_lang"], ctx["target_lang"]
     pre_analysis, pre_path = ctx["pre_analysis"], out_dir / "pre_translation.json"
     write_json(pre_path, pre_analysis)
 
-    learned_examples = load_learned_examples(
-        resolve_learned_jsonl(config),
-        domain=str(config.get("terminology_domain") or config.get("domain") or ""),
-    )
-    from core.knowledge_home import KnowledgeStore, resolve_knowledge_db_path
     _kb_db_path = resolve_knowledge_db_path(config)
     knowledge_store = KnowledgeStore(_kb_db_path) if _kb_db_path.is_file() else None
+    _learned_path = resolve_learned_jsonl(config)
+    fallback_store = KnowledgeStore(_learned_path) if _learned_path.is_file() and _learned_path.resolve() != _kb_db_path else None
     items, targets, pending, table_pending, provider_missing = _build_segments(
         rich, pre_analysis, decisions, translator, config, target_lang,
-        learned_examples=learned_examples,
         knowledge_store=knowledge_store,
+        fallback_store=fallback_store,
+    )
+    notify_progress(
+        progress,
+        f"Prepared {len(items)} segment(s): {len(pending)} prose segment(s) and "
+        f"{len(table_pending)} table block(s) pending translation",
     )
     if provider_missing:
         return {
@@ -942,7 +917,14 @@ def translate(
                     "segments": []},
         }
     candidates_by_id: dict[str, list[dict[str, str]]] = {}
-    _translate_prose_groups(pending, targets, translator, glossary, project, config)
+    notify_progress(progress, f"Translating {len(pending)} pending prose segment(s)...")
+    _translate_prose_groups(
+        pending, targets, translator, glossary, project, config, progress=progress,
+    )
+    notify_progress(
+        progress,
+        f"Prose translation complete; translating {len(table_pending)} table block(s) and repairing flags...",
+    )
     table_targets = _translate_unified_and_repair(
         pending, table_pending, targets, translator, glossary, project, config,
         source_lang, target_lang, decisions, candidates_by_id=candidates_by_id,
@@ -952,6 +934,7 @@ def translate(
         *pending,
         *((index, enriched) for index, enriched, _rows in table_pending),
     ]
+    notify_progress(progress, "Running semantic QA and strong-model escalation for flagged segments...")
     translated, semantic_qa, flags, all_fallback_decisions = _run_escalation_rounds(
         translated, all_translatable_pending, glossary, decisions, project, config,
         source_lang, target_lang, candidates_by_id,
@@ -962,6 +945,7 @@ def translate(
     if all_fallback_decisions and not flags:
         staged_decisions_path = out_dir / "decisions_fallback.json"
         write_json(staged_decisions_path, decisions)
+    notify_progress(progress, "Translation QA complete; writing translation artifacts...")
     human_review_path = _write_human_review(project, translated, flags, config=config)
     _write_human_review_candidates(project, flags, candidates_by_id)
 

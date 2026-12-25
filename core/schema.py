@@ -34,6 +34,16 @@ def is_visual_kind(kind: Any) -> bool:
     return str(kind or "").strip().casefold() in VISUAL_KINDS
 
 
+def is_visual_object(obj: Mapping[str, Any]) -> bool:
+    """True for visual objects, excluding unlabelled/undescribed raw 'visual' hints."""
+    kind = str(obj.get("kind") or "").strip().casefold()
+    if kind not in VISUAL_KINDS:
+        return False
+    if kind == "visual":
+        return bool(str(obj.get("text") or "").strip() or obj.get("labels"))
+    return True
+
+
 def kind_group(kind: Any) -> str:
     """Map a raw object kind or role to a coarse layout/rendering group."""
     value = str(kind or "").strip().casefold()
@@ -163,6 +173,6 @@ def ordered_page_objects(page: Mapping[str, Any]) -> list[dict[str, Any]]:
 __all__ = [
     "CAPTION_KINDS", "EQUATION_KINDS", "HEADING_KINDS", "NOTE_KINDS",
     "NOTE_METADATA_KEYS", "TABLE_KINDS", "TABLE_METADATA_KEYS", "VISUAL_KINDS",
-    "copy_object_metadata", "flatten_table_rows", "is_visual_kind", "kind_group",
+    "copy_object_metadata", "flatten_table_rows", "is_visual_kind", "is_visual_object", "kind_group",
     "ordered_page_objects", "table_rows",
 ]

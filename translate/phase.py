@@ -10,16 +10,16 @@ from core.page_gate import apply_segment_page_gate
 from core.phase_contract import PhaseRequest, PhaseResult
 from core.phase_helpers import (
     commit_phase_result,
-    committed_artifact_path,
     gate_path_for,
     require_upstream,
+    resolve_document_model_path,
     staging_phase_dir,
     upstream_failed_result,
 )
 from core.quality_adapter import terminology_input_files
 from core.review_tsv import segment_statuses, write_review_tsv
 
-from . import contracts, implementation, qa, validator
+from . import contracts, implementation, validator
 
 
 class TranslatePhase:
@@ -36,10 +36,17 @@ class TranslatePhase:
             )
 
         staged = staging_phase_dir(request.project, str(cfg.get("run_id") or "manual"), self.phase)
-        res = implementation.run_translation(request.project, staged, cfg)
+        progress = request.progress
+        translate_progress = (
+            (lambda message: progress(f"translate: {message}"))
+            if callable(progress) else None
+        )
+        res = implementation.run_translation(request.project, staged, cfg, progress=translate_progress)
+        if callable(progress):
+            progress("translate: validating outputs and page gates")
         v = validator.validate(res, cfg)
         q = (
-            qa.evaluate(res, cfg)
+            validator.evaluate(res, cfg)
             if res.get("passed")
             else {"status": "not_evaluated", "passed": False, "issues": []}
         )
@@ -87,11 +94,8 @@ class TranslatePhase:
                     staged / "final_approved.tsv", segments, self.phase, statuses,
                 )
 
-        p1_dir = committed_artifact_path(request.project, "ingest")
-        locked_model = p1_dir / "locked" / "document_model.json"
-        model_input = locked_model if locked_model.is_file() else (p1_dir / "document_model.json")
         inputs: dict[str, Path] = {
-            "document_model": model_input,
+            "document_model": resolve_document_model_path(request.project),
             **{f"terminology_{p.name}": p for p in terminology_input_files(cfg)},
         }
         return commit_phase_result(

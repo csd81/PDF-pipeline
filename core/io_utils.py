@@ -69,26 +69,6 @@ def sha256_text(text: str) -> str:
     return sha256_bytes(text.encode("utf-8"))
 
 
-class Sha256Hasher:
-    """Incremental SHA-256 wrapper for streaming copy/extract operations."""
-
-    __slots__ = ("_digest",)
-
-    def __init__(self) -> None:
-        self._digest = hashlib.sha256()
-
-    def update(self, data: bytes | bytearray | memoryview) -> "Sha256Hasher":
-        self._digest.update(data)
-        return self
-
-    def hexdigest(self) -> str:
-        return self._digest.hexdigest()
-
-
-def new_sha256_hasher() -> Sha256Hasher:
-    return Sha256Hasher()
-
-
 def sha256_file(
     path: Path | str,
     chunk_size: int = 1024 * 1024,
@@ -202,7 +182,6 @@ __all__ = [
     "canonical_json_text",
     "clear_file_hash_cache",
     "iter_jsonl_objects",
-    "new_sha256_hasher",
     "read_json",
     "sha256_bytes",
     "sha256_file",

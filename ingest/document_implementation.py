@@ -2,10 +2,14 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Any
+from core.config import RuntimeConfig
 from core.io_utils import read_json, write_json
 from core.furniture import is_page_furniture
 from core.geometry import (
-    bbox_area as _area, bbox_overlap_ratio as _overlap, parse_bbox as _bbox,
+    bbox_area as _area, bbox_iou as _bbox_iou,
+    bbox_overlap_ratio as _overlap,
+    normalize_page_origin as _normalize_extracted_page_origin,
+    parse_bbox as _bbox,
 )
 from core.phase_helpers import committed_artifact_path
 from core.schema import kind_group
@@ -108,7 +112,7 @@ def _visual_omissions(page: dict[str, Any], page_no: int, regions: list[dict[str
     page_area = width * height
     if page_area <= 0:
         return []
-    min_ratio = float(config.get("min_visual_reconcile_area_ratio") or 0.002)
+    min_ratio = RuntimeConfig.from_mapping(config).min_visual_reconcile_area_ratio
     omitted: list[dict[str, Any]] = []
     visual_regions = [
         r for r in regions
@@ -293,16 +297,6 @@ _IMAGE_LAYER_KINDS = frozenset({
 })
 
 
-def _bbox_iou(a: list[float] | None, b: list[float] | None) -> float:
-    if not a or not b:
-        return 0.0
-    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
-    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
-    inter = ix * iy
-    union = _area(a) + _area(b) - inter
-    return inter / union if union > 0 else 0.0
-
-
 def _box_center_in(box: list[float] | None, outer: list[float] | None) -> bool:
     if not box or not outer:
         return False
@@ -442,49 +436,6 @@ def _attach_native_font_metadata(
         for key in ("font_names", "font_sizes", "primary_font_size", "primary_font_name"):
             if best[1].get(key) is not None:
                 region[key] = best[1][key]
-
-
-def _normalize_extracted_page_origin(page: dict[str, Any]) -> dict[str, Any]:
-    if page.get("origin_normalized"):
-        return page
-    origin = page.get("origin")
-    if not (isinstance(origin, (list, tuple)) and len(origin) == 2):
-        return page
-    try:
-        dx, dy = float(origin[0]), float(origin[1])
-    except (TypeError, ValueError):
-        return page
-    if dx == 0.0 and dy == 0.0:
-        return page
-
-    def _shift_items(items: Any) -> list[Any]:
-        if not isinstance(items, list):
-            return []
-        shifted: list[Any] = []
-        for item in items:
-            if not isinstance(item, dict):
-                shifted.append(item)
-                continue
-            box = _bbox(item.get("bbox"))
-            if box is not None:
-                item = {
-                    **item,
-                    "bbox": [
-                        round(box[0] - dx, 3),
-                        round(box[1] - dy, 3),
-                        round(box[2] - dx, 3),
-                        round(box[3] - dy, 3),
-                    ],
-                }
-            shifted.append(item)
-        return shifted
-
-    return {
-        **page,
-        "origin_normalized": True,
-        "blocks": _shift_items(page.get("blocks")),
-        "images": _shift_items(page.get("images")),
-    }
 
 
 def _reconcile_page(

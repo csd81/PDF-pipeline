@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from core.artifact_contract import _atomic_write_json
 from core.gates import report_passed
+from core.io_utils import write_json
 
 PAGE_REPORT_VERSION = 1
 
@@ -116,22 +116,6 @@ def _report_dict(report: Any) -> dict[str, Any]:
     return data
 
 
-def page_report_passed(report: Any) -> bool:
-    if isinstance(report, PageReport):
-        return bool(
-            report.passed
-            and report_passed(report.validator)
-            and report_passed(report.qa)
-        )
-    if isinstance(report, Mapping):
-        return bool(
-            report.get("passed") is True
-            and report_passed(report.get("validator"))
-            and report_passed(report.get("qa"))
-        )
-    return False
-
-
 def document_page_gate(
     phase: str,
     reports: Iterable[PageReport | Mapping[str, Any]],
@@ -169,13 +153,15 @@ def document_page_gate(
             issues.append({"code": "missing_page_report", "page": page_no,
                            "message": f"Page {page_no} has no validator/QA report"})
             continue
-        if not report_passed(report.validator):
+        val_ok = report_passed(report.validator)
+        qa_ok = report_passed(report.qa)
+        if not val_ok:
             issues.append({"code": "page_validator_failed", "page": page_no,
                            "message": f"Page {page_no} structural validation failed"})
-        if not report_passed(report.qa):
+        if not qa_ok:
             issues.append({"code": "page_qa_failed", "page": page_no,
                            "message": f"Page {page_no} QA failed"})
-        if not page_report_passed(report):
+        if not (report.passed and val_ok and qa_ok):
             issues.append({"code": "page_gate_failed", "page": page_no,
                            "message": f"Page {page_no} did not pass both gates"})
     for page_no in sorted(set(entries) - set(expected)):
@@ -256,10 +242,10 @@ def write_page_reports(
     root.mkdir(parents=True, exist_ok=True)
     report_list = sorted(list(reports), key=lambda r: r.page)
     for report in report_list:
-        _atomic_write_json(root / f"page_{report.page:03d}.json", report.to_dict())
+        write_json(root / f"page_{report.page:03d}.json", report.to_dict())
     summary = document_page_gate(phase, report_list, expected_pages)
     summary_path = root / "page_gate.json"
-    _atomic_write_json(summary_path, summary)
+    write_json(summary_path, summary)
     return summary_path, summary
 
 

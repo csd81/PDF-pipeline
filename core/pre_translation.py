@@ -5,12 +5,12 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from core.text_utils import fold_accents
+from core.text_utils import MATH_SPAN_RE, fold_accents
 
 # Protected token patterns (order matters: display math before inline math)
 _PROTECTED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("math_display", re.compile(r"\$\$(?:\\.|[^\\$]|(?<!\$)\$(?!\$))+?\$\$|\\\[.+?\\\]", re.DOTALL)),
-    ("math_inline", re.compile(r"(?<!\\)(?<!\$)\$(?!\$)(?:\\.|[^$\\])+?(?<!\\)\$|\\\(.+?\\\)")),
+    ("math_display", re.compile(r"\$\$(?:\\.|[^\\])*?\$\$|\\\[(?:\\.|[^\\])*?\\\]")),
+    ("math_inline", MATH_SPAN_RE),
     ("url", re.compile(r"https?://[^\s\)\]>\"']+")),
     ("reference", re.compile(r"\\(?:cite[a-zA-Z]*|ref|eqref|pageref|autoref|label)\*?(?:\[[^\]]*\])?\{[^{}]*\}")),
     ("footnote_anchor", re.compile(r"\[\^[^\]\n]+\]")),
@@ -98,13 +98,17 @@ def extract_named_entities(text: str) -> list[str]:
     return entities
 
 
+def has_translatable_letters(text: Any) -> bool:
+    """Return True when text contains at least one letter outside protected tokens."""
+    return bool(_LETTER_RE.search(mask_protected(text)))
+
+
 def classify_segment(seg: Mapping[str, Any]) -> str:
     """Classify a segment as ``protected`` or ``translatable`` deterministically."""
     kind = str(seg.get("kind") or "").strip().casefold()
     if kind in _NON_TRANSLATABLE_KINDS:
         return "protected"
-    masked = mask_protected(seg.get("source_text") or "")
-    return "translatable" if _LETTER_RE.search(masked) else "protected"
+    return "translatable" if has_translatable_letters(seg.get("source_text") or "") else "protected"
 
 
 def scan_leaked_instructions(text: Any) -> list[dict[str, Any]]:

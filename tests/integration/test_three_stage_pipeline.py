@@ -143,11 +143,11 @@ class ThreeStagePipelineTests(unittest.TestCase):
             tmp = Path(td)
             source = tmp / "input.md"
             source.write_text("The model uses 16 GB of memory.\n", encoding="utf-8")
-            project = tmp / "ws"
+            project = tmp / "input"
             wrong = {"translator": lambda seg, g=None: "A modell 32 GB memóriát használ."}
             with patch("core.cli.build_provider_callables", return_value=wrong):
                 rc = cli_main([
-                    "run", "--source", str(source), "--project", str(project),
+                    "run", str(source),
                     "--kb-dir", str(tmp / "kb"), "--model", "fake-model", "--json",
                 ])
             self.assertEqual(rc, 1)
@@ -161,7 +161,7 @@ class ThreeStagePipelineTests(unittest.TestCase):
 
             with patch("core.cli.build_provider_callables", return_value=wrong):
                 rc2 = cli_main([
-                    "run", "--source", str(source), "--project", str(project),
+                    "run", str(source),
                     "--kb-dir", str(tmp / "kb"), "--model", "fake-model",
                     "--resume", "--json",
                 ])

@@ -55,7 +55,6 @@ class KnowledgeDB:
         else:
             memory_path = resolve_knowledge_db_path(cfg)
         self.memory_store = KnowledgeStore(memory_path)
-        self.sqlite_store = self.memory_store  # Backwards-compatible alias
         self.learned_jsonl = self.memory_store.db_path
 
     def _read_tsv_rows(self, path: Path, columns: tuple[str, ...]) -> list[dict[str, str]]:
@@ -81,61 +80,63 @@ class KnowledgeDB:
             writer.writerow([_clean_cell(row.get(col)) for col in columns])
         write_text_atomic(path, buf.getvalue())
 
+    def _promote_tsv_entry(
+        self,
+        kind: str,
+        key_cols: tuple[str, ...],
+        entry: dict[str, str],
+        *,
+        update_fields: tuple[str, ...] = (),
+        optional_update_fields: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        filename, cols = _TSV_SCHEMAS[kind]
+        path = self.terminology_dir / filename
+        target_key = tuple(entry[col].casefold() for col in key_cols)
+        action = "added"
+        with locked_path(path):
+            rows = self._read_tsv_rows(path, cols)
+            for row in rows:
+                if tuple(row[col].casefold() for col in key_cols) == target_key:
+                    if update_fields or optional_update_fields:
+                        for col in update_fields:
+                            row[col] = entry[col]
+                        for col in optional_update_fields:
+                            if entry[col]:
+                                row[col] = entry[col]
+                        action = "updated"
+                    else:
+                        action = "exists"
+                    break
+            if action == "added":
+                rows.append(dict(entry))
+            if action != "exists":
+                self._write_tsv_rows(path, cols, rows)
+        return {"kind": kind, "action": action, "path": str(path), "entry": dict(entry)}
+
     def promote_glossary(
         self, source_term: str, canonical_hu: str, *, domain: str = "ml"
     ) -> dict[str, Any]:
-        src = _clean_cell(source_term)
-        tgt = _clean_cell(canonical_hu)
-        dom = _clean_cell(domain) or "ml"
+        src, tgt, dom = _clean_cell(source_term), _clean_cell(canonical_hu), _clean_cell(domain) or "ml"
         if not src or not tgt:
             raise ValueError("source_term and canonical_hu are required.")
-        filename, cols = _TSV_SCHEMAS["glossary"]
-        path = self.terminology_dir / filename
-        with locked_path(path):
-            rows = self._read_tsv_rows(path, cols)
-            key = (src.casefold(), dom.casefold())
-            updated = False
-            for row in rows:
-                if (row["source_term"].casefold(), row["domain"].casefold()) == key:
-                    row["canonical_hu"] = tgt
-                    updated = True
-                    break
-            if not updated:
-                rows.append({"source_term": src, "canonical_hu": tgt, "domain": dom})
-            self._write_tsv_rows(path, cols, rows)
-        return {
-            "kind": "glossary",
-            "action": "updated" if updated else "added",
-            "path": str(path),
-            "entry": {"source_term": src, "canonical_hu": tgt, "domain": dom},
-        }
+        return self._promote_tsv_entry(
+            "glossary",
+            ("source_term", "domain"),
+            {"source_term": src, "canonical_hu": tgt, "domain": dom},
+            update_fields=("canonical_hu",),
+        )
 
     def promote_variant(
         self, source_term: str, variant_hu: str, *, domain: str = "ml"
     ) -> dict[str, Any]:
-        src = _clean_cell(source_term)
-        var = _clean_cell(variant_hu)
-        dom = _clean_cell(domain) or "ml"
+        src, var, dom = _clean_cell(source_term), _clean_cell(variant_hu), _clean_cell(domain) or "ml"
         if not src or not var:
             raise ValueError("source_term and variant_hu are required.")
-        filename, cols = _TSV_SCHEMAS["variant"]
-        path = self.terminology_dir / filename
-        with locked_path(path):
-            rows = self._read_tsv_rows(path, cols)
-            key = (src.casefold(), var.casefold(), dom.casefold())
-            exists = any(
-                (r["source_term"].casefold(), r["variant_hu"].casefold(), r["domain"].casefold()) == key
-                for r in rows
-            )
-            if not exists:
-                rows.append({"source_term": src, "variant_hu": var, "domain": dom})
-                self._write_tsv_rows(path, cols, rows)
-        return {
-            "kind": "variant",
-            "action": "exists" if exists else "added",
-            "path": str(path),
-            "entry": {"source_term": src, "variant_hu": var, "domain": dom},
-        }
+        return self._promote_tsv_entry(
+            "variant",
+            ("source_term", "variant_hu", "domain"),
+            {"source_term": src, "variant_hu": var, "domain": dom},
+        )
 
     def promote_false_friend(
         self,
@@ -146,55 +147,18 @@ class KnowledgeDB:
         context_keywords: str = "",
         domain: str = "ml",
     ) -> dict[str, Any]:
-        src = _clean_cell(source_term)
-        forb = _clean_cell(forbidden_hu)
-        pref = _clean_cell(preferred_hu)
-        ctx = ",".join(
-            part.strip().lower()
-            for part in str(context_keywords or "").split(",")
-            if part.strip()
-        )
+        src, forb, pref = _clean_cell(source_term), _clean_cell(forbidden_hu), _clean_cell(preferred_hu)
+        ctx = ",".join(part.strip().lower() for part in str(context_keywords or "").split(",") if part.strip())
         dom = _clean_cell(domain) or "ml"
         if not src or not forb or not pref:
             raise ValueError("source_term, forbidden_hu, and preferred_hu are required.")
-        filename, cols = _TSV_SCHEMAS["false_friend"]
-        path = self.terminology_dir / filename
-        with locked_path(path):
-            rows = self._read_tsv_rows(path, cols)
-            key = (src.casefold(), forb.casefold(), dom.casefold())
-            updated = False
-            for row in rows:
-                if (
-                    row["source_term"].casefold(),
-                    row["forbidden_hu"].casefold(),
-                    row["domain"].casefold(),
-                ) == key:
-                    row["preferred_hu"] = pref
-                    if ctx:
-                        row["context_keywords"] = ctx
-                    updated = True
-                    break
-            if not updated:
-                rows.append({
-                    "source_term": src,
-                    "forbidden_hu": forb,
-                    "preferred_hu": pref,
-                    "context_keywords": ctx,
-                    "domain": dom,
-                })
-            self._write_tsv_rows(path, cols, rows)
-        return {
-            "kind": "false_friend",
-            "action": "updated" if updated else "added",
-            "path": str(path),
-            "entry": {
-                "source_term": src,
-                "forbidden_hu": forb,
-                "preferred_hu": pref,
-                "context_keywords": ctx,
-                "domain": dom,
-            },
-        }
+        return self._promote_tsv_entry(
+            "false_friend",
+            ("source_term", "forbidden_hu", "domain"),
+            {"source_term": src, "forbidden_hu": forb, "preferred_hu": pref, "context_keywords": ctx, "domain": dom},
+            update_fields=("preferred_hu",),
+            optional_update_fields=("context_keywords",),
+        )
 
     def record_learned_example(
         self,
@@ -240,7 +204,6 @@ class KnowledgeDB:
             counts[kind] = len(self._read_tsv_rows(self.terminology_dir / filename, cols))
         memory_stats = self.memory_store.stats()
         counts["memory_examples"] = memory_stats["examples"]
-        counts["sqlite_examples"] = memory_stats["examples"]
         counts["learned_examples"] = memory_stats["examples"]
         counts["projects_seen"] = memory_stats["projects_seen"]
         return {

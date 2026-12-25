@@ -1,7 +1,6 @@
 """Central orchestrator with strict inter-phase gate barriers and resume."""
 from __future__ import annotations
 
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import importlib
 import time
 import uuid
@@ -19,9 +18,7 @@ from core.execution import release_run_api_semaphore
 from core.gates import GateManifest, GateReport, report_passed
 from core.phase_contract import (
     CONTRACT_PHASES,
-    PHASE_DEPENDENCIES,
     PHASE_SPECS,
-    parallel_wave_groups,
     phase_ancestors,
     PhaseRequest,
     PhaseResult,
@@ -31,6 +28,7 @@ from core.phase_contract import (
     validate_request_inputs,
 )
 from core.phase_helpers import discard_phase_staging
+from core.progress import ProgressCallback, notify_progress
 from core.redaction import collect_secret_values, redact_text
 from core import publication
 from core.run_log import append_event
@@ -43,11 +41,6 @@ __all__ = [
     "default_phase_registry",
     "resolve_phase",
 ]
-
-
-# Contiguous phase groups with disjoint dependencies and artifacts that can
-# safely execute concurrently when all members are present in required_phases.
-_PARALLEL_WAVES: tuple[frozenset[str], ...] = parallel_wave_groups()
 
 
 @dataclass
@@ -106,11 +99,10 @@ def default_phase_registry() -> dict[str, Any]:
 
 
 def _registry_for(required_phases: tuple[str, ...], phases: Mapping[str, Any] | None) -> dict[str, Any]:
-    if phases is not None:
-        return dict(phases)
-    if set(required_phases) == set(CONTRACT_PHASES):
-        return default_phase_registry()
-    return {name: resolve_phase(name) for name in required_phases}
+    return {
+        name: (phases[name] if phases is not None and name in phases else resolve_phase(name))
+        for name in required_phases
+    }
 
 
 class PhaseOrchestrator:
@@ -123,8 +115,10 @@ class PhaseOrchestrator:
         config: Mapping[str, Any] | None = None,
         resume: bool = False,
         run_id: str | None = None,
+        progress_callback: ProgressCallback | None = None,
     ) -> None:
         self.project = Path(project).resolve()
+        self.progress_callback = progress_callback if callable(progress_callback) else None
         self.required_phases = tuple(required_phases or (phases.keys() if phases is not None else CONTRACT_PHASES))
         self.phases = _registry_for(self.required_phases, phases)
         self.config = dict(config or {})
@@ -143,6 +137,9 @@ class PhaseOrchestrator:
         safe_reason = redact_text(reason, collect_secret_values(self.config))
         GateManifest.load(self.gate_path).fail(phase_name, safe_reason, secret_values=collect_secret_values(self.config))
         discard_phase_staging(self.project, self.run_id, phase_name)
+
+    def _emit_progress(self, message: str) -> None:
+        notify_progress(self.progress_callback, message)
 
     def _can_resume(self, phase_name: str) -> PhaseResult | None:
         gates = GateManifest.load(self.gate_path)
@@ -257,6 +254,7 @@ class PhaseOrchestrator:
             )
             if stale:
                 stale_issues = [{"code": "stale_upstream_artifacts", "phase": dep} for dep in stale]
+                self._emit_progress(f"{phase_name}: cannot resume — stale upstream artifacts: {', '.join(stale)}")
                 self._record_failure(phase_name, f"stale upstream artifacts: {stale}")
                 return (
                     phase_name,
@@ -269,6 +267,7 @@ class PhaseOrchestrator:
             if deps_current:
                 resumed = self._can_resume(phase_name)
                 if resumed is not None:
+                    self._emit_progress(f"{phase_name}: reusing cached artifacts (resume)")
                     return (
                         phase_name,
                         PhaseRunRecord(phase_name, "skipped", True, skipped=True),
@@ -276,10 +275,15 @@ class PhaseOrchestrator:
                     )
 
         phase_cfg = self._effective_config(phase_name)
-        request = PhaseRequest(phase=phase_name, project=self.project, config=phase_cfg)
+        self._emit_progress(f"{phase_name}: starting")
+        request = PhaseRequest(
+            phase=phase_name, project=self.project, config=phase_cfg,
+            progress=self.progress_callback,
+        )
         preflight_issues = list(validate_request_inputs(request).get("issues") or [])
         preflight_issues.extend(validate_phase_config(phase_name, phase_cfg))
         if preflight_issues:
+            self._emit_progress(f"{phase_name}: preflight configuration failed")
             self._record_failure(phase_name, f"preflight failed: {preflight_issues}")
             return (
                 phase_name,
@@ -292,6 +296,7 @@ class PhaseOrchestrator:
 
         result, failure_record, kind = self._call_phase(phase_name, request, secrets, t0)
         if kind != "ok":
+            self._emit_progress(f"{phase_name}: {kind}")
             return (
                 phase_name,
                 failure_record,  # type: ignore[return-value]
@@ -305,11 +310,20 @@ class PhaseOrchestrator:
             "passed": passed, "duration_s": round(dur, 4),
         }, secret_values=secrets)
         if not passed:
+            codes = ", ".join(
+                str(issue.get("code") or "issue")
+                for issue in failure_issues
+                if isinstance(issue, Mapping)
+            )
+            self._emit_progress(
+                f"{phase_name}: failed in {dur:.1f}s" + (f" ({codes})" if codes else "")
+            )
             return (
                 phase_name,
                 PhaseRunRecord(phase_name, "failed", False, duration_s=dur, issues=failure_issues),
                 None, True, False,
             )
+        self._emit_progress(f"{phase_name}: passed in {dur:.1f}s")
         return (
             phase_name,
             PhaseRunRecord(phase_name, "passed", True, duration_s=dur),
@@ -374,58 +388,20 @@ class PhaseOrchestrator:
         rerun_phases: set[str] = set()
 
         try:
-            outcomes_by_phase: dict[str, tuple[str, PhaseRunRecord, PhaseResult | None, bool, bool]] = {}
-            pending_phases = list(self.required_phases)
-            required_set = set(pending_phases)
-            in_flight: dict[Any, str] = {}
-            completed_ok: set[str] = set()
-            stop_scheduling = False
-            pool = ThreadPoolExecutor(max_workers=max(1, len(pending_phases)))
-            try:
-                while pending_phases or in_flight:
-                    if not stop_scheduling:
-                        ready = [
-                            name for name in pending_phases
-                            if all(
-                                dep in completed_ok
-                                for dep in PHASE_DEPENDENCIES.get(name, ())
-                                if dep in required_set
-                            )
-                        ]
-                        for name in ready:
-                            pending_phases.remove(name)
-                            fut = pool.submit(self._run_one_phase, name, set(rerun_phases), secrets)
-                            in_flight[fut] = name
-                    if not in_flight:
-                        break
-                    done, _ = wait(list(in_flight), return_when=FIRST_COMPLETED)
-                    for fut in done:
-                        phase_name = in_flight.pop(fut)
-                        outcome = fut.result()
-                        outcomes_by_phase[phase_name] = outcome
-                        _name, record, _result, failed, was_interrupted = outcome
-                        if not record.skipped:
-                            rerun_phases.add(phase_name)
-                        if failed:
-                            if was_interrupted:
-                                stop_scheduling = True
-                        else:
-                            completed_ok.add(phase_name)
-            finally:
-                pool.shutdown(wait=True)
-
-            # Emit records and results in canonical required_phases order.
             for phase_name in self.required_phases:
-                outcome = outcomes_by_phase.get(phase_name)
-                if outcome is None:
-                    continue
-                _name, record, result, failed, was_interrupted = outcome
+                _name, record, result, failed, was_interrupted = self._run_one_phase(
+                    phase_name, set(rerun_phases), secrets,
+                )
                 records.append(record)
                 if result is not None:
                     results.append(result)
-                if failed and failed_phase is None:
-                    failed_phase = phase_name
-                    interrupted = was_interrupted
+                if not record.skipped:
+                    rerun_phases.add(phase_name)
+                if failed:
+                    if failed_phase is None:
+                        failed_phase = phase_name
+                        interrupted = was_interrupted
+                    break
 
             all_passed = failed_phase is None and len(records) == len(self.required_phases)
             if interrupted:

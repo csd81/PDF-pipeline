@@ -1,0 +1,18 @@
+{
+  "provider": "openai",
+  "model": "gpt-6-luna",
+  "api": "responses",
+  "service_tier": "flex",
+  "effort": "low",
+  "api_key_env": "OPENAI_API_KEY",
+  "source_lang": "en",
+  "target_lang": "hu",
+  "pdf_mode": "not_requested",
+  "provider_max_workers": 10,
+  "few_shot_max_examples": 3,
+  "tex_engine": "tectonic",
+  "tex_timeout_s": 120.0,
+  "host": "127.0.0.1",
+  "port": 8765,
+  "workspaces_dir": "workspaces"
+}

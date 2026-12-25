@@ -10,7 +10,6 @@ readme = "CONTRACT.md"
 requires-python = ">=3.10"
 dependencies = [
     "pymupdf>=1.24",
-    "pypdf>=4.0",
 ]
 
 [project.optional-dependencies]
@@ -20,10 +19,8 @@ test = ["pytest>=7"]
 pdf-pipeline = "core.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["core*", "quality*", "terminology*", "ingest*", "translate*", "export*", "ui*", "benchmarks*"]
+include = ["core*", "quality*", "ingest*", "translate*", "export*", "ui*", "benchmarks*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
-[tool.setuptools.package-data]
-terminology = ["*.tsv"]

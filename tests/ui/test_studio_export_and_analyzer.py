@@ -14,6 +14,7 @@ from core.knowledge_home import KnowledgeStore, resolve_knowledge_db_path
 from core.multiformat_ingest import ingest_to_document_model
 from core.quality_adapter import quality_hard_issues, resolve_hungarian_analyzer
 from core.review_tsv import write_review_tsv
+from ui.exporter import finalize_and_export
 from ui.knowledge_db import KnowledgeDB
 from ui.server import create_server
 from ui.store import ReviewStore
@@ -240,13 +241,13 @@ class TestStudioExportAndAnalyzer(unittest.TestCase):
                 knowledge_db=KnowledgeDB(kb_dir=kb_dir),
             )
             with self.assertRaises(ValueError):
-                store.finalize_and_export()
+                finalize_and_export(store, )
             self.assertFalse((project / "results" / "target.docx").exists())
             store_db = resolve_knowledge_db_path({"kb_dir": str(kb_dir)})
             self.assertEqual(KnowledgeStore(store_db).stats()["by_tier"]["tier_1_human"], 0)
 
             store.save_proposal("p1_b2:s1", "Beta helyes.")
-            result = store.finalize_and_export()
+            result = finalize_and_export(store, )
             self.assertTrue(result["exported"])
             self.assertEqual(KnowledgeStore(store_db).stats()["by_tier"]["tier_1_human"], 2)
 
@@ -263,7 +264,7 @@ class TestStudioExportAndAnalyzer(unittest.TestCase):
             tier1_before = KnowledgeStore(store_db).stats()["by_tier"]["tier_1_human"]
             (project / "project" / "artifacts" / "ingest" / "source.md").unlink()
             with self.assertRaises(RuntimeError) as ctx:
-                store.finalize_and_export(pipeline_config={"mock_mode": True})
+                finalize_and_export(store, pipeline_config={"mock_mode": True})
             self.assertIn("ingest", str(ctx.exception))
             self.assertFalse((project / "results" / "target.docx").exists())
             self.assertEqual(

@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from core.text_utils import MATH_SPAN_RE as _MATH_SPAN_RE, sanitize_text
+
 UNSAFE_TEX_RE = re.compile(
     r"\\(?:write18|input|include|includeonly|openout|openin|read|catcode|def|edef|gdef|xdef|"
     r"let|newcommand|renewcommand|providecommand|directlua|shellescape|special|"
@@ -63,16 +65,15 @@ _LATEX_ESCAPES = {
 
 def escape_latex(text: Any) -> str:
     """Escape plain text so it renders literally under XeTeX/fontspec."""
-    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
-    escaped = "".join(_LATEX_ESCAPES.get(ch, ch) for ch in raw)
+    raw = sanitize_text(str(text or "").replace("\r\n", "\n").replace("\r", "\n"))
+    escaped = "".join(
+        TEX_TEXT_SYMBOLS.get(ch, _LATEX_ESCAPES.get(ch, ch)) for ch in raw
+    )
     # Blank lines become paragraph breaks; single newlines become spaces.
     paragraphs = [part.replace("\n", " ") for part in escaped.split("\n\n")]
     return "\\par\n".join(paragraphs)
 
 
-_MATH_SPAN_RE = re.compile(
-    r"\$\$.*?\$\$|\\\[.*?\\\]|\\\(.*?\\\)|(?<!\\)\$[^$\n]+\$", re.DOTALL
-)
 _UNSAFE_MATH_RE = re.compile(
     r"\\(?:input|include|write18|write|openout|openin|read|catcode|def|edef|gdef|xdef|let|"
     r"futurelet|newcommand|renewcommand|providecommand|directlua|shellescape|special|"
@@ -98,6 +99,10 @@ def math_safety_issues(expr: Any) -> list[str]:
     for match in re.finditer(r"\\(begin|end)\s*\{([^{}]*)\}", raw):
         if match.group(2).strip() not in _ALLOWED_MATH_ENVS:
             issues.append(f"unsafe_math_environment:{match.group(2).strip()}")
+    if re.search(r"_(?:\{[^{}]*\}|[A-Za-z0-9])\s*_", raw):
+        issues.append("unsafe_math_double_subscript")
+    if re.search(r"\^(?:\{[^{}]*\}|[A-Za-z0-9])\s*\^", raw):
+        issues.append("unsafe_math_double_superscript")
     return issues
 
 
@@ -160,7 +165,10 @@ def _escape_with_ascii_scripts(line: str) -> str:
     for match in _ASCII_SCRIPT_RE.finditer(line):
         pieces.append(escape_latex(line[cursor:match.start()]))
         converted = unicode_math_to_latex(match.group(0)).strip()
-        pieces.append(f"${converted}$" if converted else escape_latex(match.group(0)))
+        if converted and not math_safety_issues(converted):
+            pieces.append(f"${converted}$")
+        else:
+            pieces.append(escape_latex(match.group(0)))
         cursor = match.end()
     pieces.append(escape_latex(line[cursor:]))
     return "".join(pieces)
@@ -169,14 +177,14 @@ _MATH_MARKER_RE = re.compile("[" + re.escape("".join(_MATH_MARKER_CHARS)) + "]")
 _SUB_RUN_RE = re.compile("[" + re.escape("".join(_SUBSCRIPT_MAP)) + "]+")
 _SUP_RUN_RE = re.compile("[" + re.escape("".join(_SUPERSCRIPT_MAP)) + "]+")
 _MATH_ESCAPE_MAP = {
-    "\\": r"\textbackslash{}", "{": r"\{", "}": r"\}", "_": r"\_",
+    k: v for k, v in _LATEX_ESCAPES.items() if k not in {"^", "<", ">"}
+} | {
     "^": r"\^{}", "&": r"\&", "#": r"\#", "%": r"\%", "$": r"\$",
     "~": r"\textasciitilde{}",
 }
 
 
 def _parse_script(raw: str, start: int) -> tuple[str, int] | None:
-    marker = raw[start]
     index = start + 1
     if index >= len(raw):
         return None
@@ -270,12 +278,8 @@ def _convert_inline_math(line: str, *, markdown: bool = False) -> str:
     return _MATH_EXPR_RE.sub(_repl, line)
 
 
-def _is_equation_chunk_line(line: str) -> bool:
-    return is_equation_line(line)
-
-
 def _render_plain_latex(raw: str, *, inline_equations: bool = False) -> str:
-    if not _MATH_MARKER_RE.search(raw) and not _is_equation_chunk_line(raw):
+    if not _MATH_MARKER_RE.search(raw) and not is_equation_line(raw):
         if _ASCII_SCRIPT_RE.search(raw):
             return "\n\n".join(
                 "\n".join(_escape_with_ascii_scripts(line) for line in paragraph.split("\n"))
@@ -326,7 +330,10 @@ def _escape_prose_with_inline_math(line: str) -> str:
             return expr
         pieces.append(escape_latex(line[cursor:match.start()]))
         converted = unicode_math_to_latex(expr).strip()
-        pieces.append(f"${converted}$" if converted else escape_latex(expr))
+        if converted and not math_safety_issues(converted):
+            pieces.append(f"${converted}$")
+        else:
+            pieces.append(escape_latex(expr))
         cursor = match.end()
         return ""
 
@@ -337,7 +344,7 @@ def _escape_prose_with_inline_math(line: str) -> str:
 
 def render_text_with_math(text: Any, *, inline_equations: bool = False) -> str:
     """Escape prose for LaTeX while preserving/promoting math to math mode."""
-    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    raw = sanitize_text(str(text or "").replace("\r\n", "\n").replace("\r", "\n"))
     pieces: list[str] = []
     cursor = 0
     for match in _MATH_SPAN_RE.finditer(raw):
@@ -356,7 +363,7 @@ def render_text_with_math(text: Any, *, inline_equations: bool = False) -> str:
 
 def render_markdown_with_math(text: Any) -> str:
     """Convert Unicode math in plain Markdown text to LaTeX math delimiters."""
-    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    raw = sanitize_text(str(text or "").replace("\r\n", "\n").replace("\r", "\n"))
     if not _MATH_MARKER_RE.search(raw):
         return raw
     pieces: list[str] = []
@@ -408,7 +415,10 @@ TEX_TEXT_SYMBOLS: dict[str, str] = {
     "∈": r"$\in$",
     "∉": r"$\notin$",
     "⊂": r"$\subset$",
+    "⊃": r"$\supset$",
     "⊆": r"$\subseteq$",
+    "⊇": r"$\supseteq$",
+    "Ω": r"$\Omega$",
 }
 from core.tex_compiler import compile_tex_to_pdf, find_executable  # noqa: E402,F401 - re-export
 

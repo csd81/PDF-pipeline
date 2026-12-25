@@ -5,10 +5,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from core.config import RuntimeConfig, is_pure_mock
 from core.decisions import decisions_file
 from core.io_utils import read_json
 from core.knowledge_home import TRUST_TIER_HUMAN
 from core.orchestrator import PhaseOrchestrator
+from core.phase_helpers import resolve_document_model_path, resolve_translation_path, restore_source_config
 from core.review_tsv import row_segment_ids
 from ui.validator_api import validate_candidate_text
 
@@ -37,17 +39,10 @@ def assemble_export_document(
     project: Path, decisions: Mapping[str, str],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str]]:
     """Build target document, segment list, and original machine drafts from canonical stage artifacts."""
-    trans_root = project / "project" / "artifacts" / "translate"
-    trans_candidates = (trans_root / "proofread_final.json", trans_root / "translation.json")
-    ingest_root = project / "project" / "artifacts" / "ingest"
-    model_candidates = (
-        ingest_root / "locked" / "document_model.json",
-        ingest_root / "document_model.json",
-    )
-    trans_path = next((p for p in trans_candidates if p.is_file()), None)
-    model_path = next((p for p in model_candidates if p.is_file()), None)
-    trans_doc = read_json(trans_path) if trans_path is not None else {}
-    model_doc = read_json(model_path) if model_path is not None else {}
+    trans_path = resolve_translation_path(project)
+    model_path = resolve_document_model_path(project)
+    trans_doc = read_json(trans_path) if trans_path.is_file() else {}
+    model_doc = read_json(model_path) if model_path.is_file() else {}
 
     trans_by_id: dict[str, dict[str, Any]] = {
         str(s.get("segment_id") or ""): dict(s)
@@ -105,42 +100,6 @@ def assemble_export_document(
     return {"schema_version": 1, "pages": pages}, segments, drafts_by_id
 
 
-def _restore_source_config(project: Path, cfg: dict[str, Any]) -> None:
-    """Restore ingest source input config so resumed stages fingerprint-match."""
-    if cfg.get("source_document") and cfg.get("source_pdf"):
-        return
-    manifest_path = project / "project" / "artifacts" / "ingest" / "manifest.json"
-    source_path = ""
-    if manifest_path.is_file():
-        try:
-            manifest = read_json(manifest_path)
-            entry = ((manifest.get("inputs") or {}).get("source_document") or {})
-            if isinstance(entry, Mapping):
-                raw = str(entry.get("path") or "")
-                if raw:
-                    candidate = Path(raw)
-                    if not candidate.is_absolute():
-                        candidate = project / candidate
-                    if candidate.is_file():
-                        source_path = str(candidate.resolve())
-        except (OSError, ValueError, TypeError):
-            source_path = ""
-    if not source_path:
-        ingest_dir = project / "project" / "artifacts" / "ingest"
-        for candidate in sorted(ingest_dir.glob("source.*")):
-            if candidate.is_file():
-                source_path = str(candidate.resolve())
-                break
-    if source_path:
-        cfg.setdefault("source_document", source_path)
-        cfg.setdefault("source_pdf", source_path)
-        suffix = Path(source_path).suffix.lower()
-        if suffix:
-            cfg.setdefault("source_format", suffix.lstrip("."))
-        if "strict_source_lock" not in cfg:
-            cfg["strict_source_lock"] = suffix in {".pdf", ".tex"}
-
-
 def _effective_glossary(project: Path, config: Mapping[str, Any]) -> dict[str, Any]:
     glossary: dict[str, Any] = {}
     translate_root = project / "project" / "artifacts" / "translate"
@@ -167,9 +126,9 @@ def _validate_human_overrides(
     config: Mapping[str, Any],
 ) -> None:
     """Fail closed if human-approved targets violate deterministic QA gates."""
-    pure_mock = bool(config.get("mock_mode")) and not callable(config.get("translator"))
-    if pure_mock:
+    if is_pure_mock(config):
         return
+    rt = RuntimeConfig.from_mapping(config)
     glossary = _effective_glossary(store.project, config)
     failures: list[str] = []
     for seg in segments:
@@ -180,8 +139,8 @@ def _validate_human_overrides(
             segment_id=sid,
             source_text=str(seg.get("source_text") or ""),
             candidate_text=str(seg.get("target_text") or ""),
-            source_language=str(config.get("source_language") or "en"),
-            target_language=str(config.get("target_language") or "hu"),
+            source_language=rt.source_language,
+            target_language=rt.target_language,
             glossary=glossary,
             terminology_dir=store.knowledge_db.terminology_dir,
         )
@@ -232,7 +191,7 @@ def finalize_and_export(
 
     cfg = {**dict(pipeline_config or {}), "review_tsv_path": str(store.tsv_path)}
     _validate_human_overrides(store, segments, decisions, cfg)
-    _restore_source_config(store.project, cfg)
+    restore_source_config(store.project, cfg)
     orch_res = PhaseOrchestrator(store.project, config=cfg, resume=True).run()
     if not orch_res.passed:
         failed_phase = getattr(orch_res, "failed_phase", None)

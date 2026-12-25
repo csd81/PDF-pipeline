@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from core.llm import build_provider_callables
-from core.orchestrator import CONTRACT_PHASES, _PARALLEL_WAVES
+from core.orchestrator import CONTRACT_PHASES
 from core.phase_contract import CONTRACT_PHASES as CONTRACT_PHASES_DIRECT
 from core.phase_contract import PHASE_CONFIG_KEYS, PHASE_SPECS, phase_ancestors
 
@@ -96,14 +96,6 @@ class ArchitectureTests(unittest.TestCase):
                 name for name in inspect.signature(proto.__call__).parameters if name != "self"
             ]
             self.assertEqual(impl_params, proto_params, f"{key} signature drifted from {proto.__name__}")
-
-    def test_parallel_waves_are_dependency_independent(self) -> None:
-        for wave in _PARALLEL_WAVES:
-            for phase in wave:
-                self.assertNotIn(phase, phase_ancestors(phase))
-                for other in wave:
-                    if other != phase:
-                        self.assertNotIn(phase, phase_ancestors(other))
 
     def test_stage_behavioral_interface_and_zero_cross_stage_imports(self) -> None:
         stage_set = set(CONTRACT_PHASES)

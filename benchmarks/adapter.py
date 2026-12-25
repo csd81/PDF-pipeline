@@ -23,7 +23,6 @@ from quality import (
     QualityPolicy,
     Register,
     RegisterPolicy,
-    SegmentValidatorHook,
     StructuralValidator,
     TerminologyValidator,
 )
@@ -98,7 +97,7 @@ class QualityEngineAdapter:
         *,
         policy: QualityPolicy | None = None,
         config: Mapping[str, Any] | None = None,
-        semantic_hooks: tuple[SegmentValidatorHook, ...] = (),
+        semantic_hooks: tuple[Any, ...] = (),
         repair_hook: RepairHook | None = None,
         cache: BenchmarkCache | None = None,
         model_id: str = "deterministic",
@@ -138,7 +137,7 @@ class QualityEngineAdapter:
             else None
         )
         linguistic = LinguisticValidator(_resolve_register_policy(case.register))
-        extra: tuple[SegmentValidatorHook, ...] = (linguistic,)
+        extra: tuple[Any, ...] = (linguistic,)
         if mode == "full":
             if self._semantic_hooks:
                 extra = (*extra, *self._semantic_hooks)

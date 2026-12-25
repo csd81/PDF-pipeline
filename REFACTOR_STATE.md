@@ -4,7 +4,7 @@
 
 ## Current Architecture
 
-Canonical 3-stage linear DAG (`core/`, `quality/`, `terminology/`, `ingest/`, `translate/`, `export/`, `ui/`, `benchmarks/`, `tests/` at repository root; no phase-numbered packages):
+Canonical 3-stage linear DAG (`core/`, `quality/`, `kb/terminology/`, `ingest/`, `translate/`, `export/`, `ui/`, `benchmarks/`, `tests/` at repository root; no phase-numbered packages):
 
 | Stage | Responsibility | Main outputs |
 |---|---|---|
@@ -21,6 +21,7 @@ Canonical 3-stage linear DAG (`core/`, `quality/`, `terminology/`, `ingest/`, `t
 - **Fail-closed gates:** atomic commit, validator + QA + required artifact manifest, strict evaluator verdicts, finite/bounded scores.
 - **Stage-level resume:** `PHASE_SPECS`/`PHASE_DEPENDENCIES` in `core/phase_contract.py`; config keys owned by each stage `contracts.py`; `PhaseRequest.input_path()` supports `source_document`/`source_pdf`.
 - **Zero heavy infrastructure:** translation memory is single-file JSONL (`kb/memory.jsonl`) with atomic locked writes; no SQLite/FTS5/WAL. Hungarian analysis is the cached deterministic suffix analyzer (no spaCy/HuSpaCy loading). Benchmark cache is JSON (`cache.json`).
+- **Validation consolidation:** each stage owns one `validator.py` exposing structural validation and QA evaluation (`validate`/`evaluate` plus page-level and component helpers); `qa.py` is a thin re-export shim. Removed unused numeric max-flow/K/M helpers, `run_segment_phase`, duplicate reconstruction OCR verification, and bytecode/closure callable fingerprint reflection.
 - **Runtime speedups:** proofreading semantic QA skips unchanged drafts (already judged in translate); PDF snapshots skipped unless vision caller actually needs them; reconstruction snapshots skipped without verification caller; visual similarity skipped unless configured; reflow layout uses binary search; extract ingest no longer rasterizes 18-DPI thumbnails.
 - **Test speedups:** consolidated tests by phase under `tests/{core,ingest,translate,export,ui,integration,benchmarks}/`; offline fake TeX compiler preserves textblock geometry; HTTP test servers poll at 10ms; fsync skipped under pytest; session conftest fixes test import path.
 

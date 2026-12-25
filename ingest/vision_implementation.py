@@ -1,8 +1,8 @@
 from __future__ import annotations
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from core.config import RuntimeConfig
 from core.errors import BudgetExceededError
 from core.geometry import bbox_overlap_ratio
-from core.usage_tracker import DEFAULT_MAX_WORKERS, invoke_tracked_mapping, run_bounded
+from core.execution import invoke_tracked_mapping, run_bounded
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -10,6 +10,7 @@ from core.io_utils import read_json, sha256_bytes, write_bytes_atomic, write_jso
 from core.pdf_access import PdfAccessError, open_authenticated_pdf, resolve_pdf_password
 from core.page_strategy import analyze_page, normalize_strategy
 from core.phase_helpers import committed_artifact_path
+from core.progress import ProgressCallback, notify_progress
 from core.protocols import VisionProvider
 from core.text_utils import alnum_tokens as _tokens, coverage_key
 
@@ -140,7 +141,7 @@ def _render_page_payloads(
 
     p1_root = Path(p1_dir) if p1_dir is not None else committed_artifact_path(project, "ingest")
     source_pdf = p1_root / "source.pdf"
-    dpi = int(config.get("render_dpi") or 72)
+    dpi = RuntimeConfig.from_mapping(config).render_dpi
     snapshots_dir = out_dir / "snapshots"
     snapshots_dir.mkdir(parents=True, exist_ok=True)
     allow_snapshot = callable(config.get("vision_caller"))
@@ -266,7 +267,7 @@ def _verify_single_page(
 
 def run_vision(
     project: Path, out_dir: Path, config: dict[str, Any],
-    *, p1_dir: Path | None = None,
+    *, p1_dir: Path | None = None, progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     p1_root = Path(p1_dir) if p1_dir is not None else committed_artifact_path(project, "ingest")
     extracted = read_json(p1_root / "extracted.json")
@@ -275,6 +276,7 @@ def run_vision(
     payloads, render_error = _render_page_payloads(project, out_dir, extracted, config, p1_dir=p1_root)
     if render_error:
         return render_error
+    notify_progress(progress, f"vision: prepared {len(payloads)} page payload(s)")
     if any(bool(payload.get("needs_vision")) for payload in payloads) and not callable(caller) and not mock_mode:
         return {"passed": False, "error": "vision_provider_missing"}
 
@@ -284,71 +286,33 @@ def run_vision(
     if not callable(verifier):
         verifier = config.get("vision_caller")
 
-    try:
-        max_workers = max(1, int(config.get("provider_max_workers") or DEFAULT_MAX_WORKERS))
-    except (TypeError, ValueError):
-        max_workers = DEFAULT_MAX_WORKERS
+    total_pages = len(payloads)
 
-    pages_by_idx: list[dict[str, Any] | None] = [None] * len(payloads)
-    verify_issues_by_idx: list[list[dict[str, Any]]] = [[] for _ in payloads]
+    def _process_page(payload: dict[str, Any]) -> dict[str, Any]:
+        page_no = int(payload.get("page") or 0)
+        outcome = _analyze_payload(project, config, payload, caller)
+        if outcome.get("error"):
+            notify_progress(progress, f"vision: page {page_no}/{total_pages} failed ({outcome['error']})")
+            return {"error_result": {**{k: v for k, v in outcome.items() if k != "error"}, "passed": False, "error": outcome["error"]}}
+        page_doc, uncertain, needs_verify = _build_page_record(payload, outcome)
+        issues: list[dict[str, Any]] = []
+        if callable(verifier) and needs_verify:
+            v_out = _verify_single_page(project, config, verifier, payload, uncertain)
+            if v_out.get("error"):
+                notify_progress(progress, f"vision: page {page_no}/{total_pages} verification failed ({v_out['error']})")
+                return {"error_result": {**{k: v for k, v in v_out.items() if k != "error"}, "passed": False, "error": v_out["error"]}}
+            issues = list(v_out.get("issues") or [])
+        strategy = str(outcome.get("strategy") or payload.get("strategy") or "native")
+        notify_progress(progress, f"vision: page {page_no}/{total_pages} processed ({strategy})")
+        return {"page_doc": page_doc, "issues": issues}
 
-    # Stream each page's verification on a dedicated verify pool so queued
-    # primary analyses cannot delay it behind other primary calls.
-    analyze_workers = max(1, min(len(payloads), max_workers)) if payloads else 1
-    verify_workers = max(1, min(len(payloads), max_workers)) if payloads else 1
-    analyze_pool = ThreadPoolExecutor(max_workers=analyze_workers)
-    verify_pool = ThreadPoolExecutor(max_workers=verify_workers)
-    futures: dict[Any, tuple[str, int]] = {}
+    outcomes = run_bounded(_process_page, payloads, config.get("provider_max_workers"))
+    for item in outcomes:
+        if "error_result" in item:
+            return item["error_result"]
 
-    def _abort_pools() -> None:
-        for pending in list(futures):
-            pending.cancel()
-        futures.clear()
-        analyze_pool.shutdown(wait=False, cancel_futures=True)
-        verify_pool.shutdown(wait=False, cancel_futures=True)
-
-    try:
-        for idx, payload in enumerate(payloads):
-            fut = analyze_pool.submit(_analyze_payload, project, config, payload, caller)
-            futures[fut] = ("analyze", idx)
-
-        while futures:
-            done, _ = wait(list(futures), return_when=FIRST_COMPLETED)
-            for fut in done:
-                kind, idx = futures.pop(fut)
-                try:
-                    outcome = fut.result()
-                except BaseException:
-                    _abort_pools()
-                    raise
-
-                if outcome.get("error"):
-                    error_result = {
-                        **{k: v for k, v in outcome.items() if k != "error"},
-                        "passed": False,
-                        "error": outcome["error"],
-                    }
-                    _abort_pools()
-                    return error_result
-
-                if kind == "analyze":
-                    page_doc, uncertain, needs_verify = _build_page_record(payloads[idx], outcome)
-                    pages_by_idx[idx] = page_doc
-                    if callable(verifier) and needs_verify:
-                        v_fut = verify_pool.submit(
-                            _verify_single_page, project, config, verifier, payloads[idx], uncertain,
-                        )
-                        futures[v_fut] = ("verify", idx)
-                else:
-                    verify_issues_by_idx[idx] = list(outcome.get("issues") or [])
-    except BaseException:
-        _abort_pools()
-        raise
-    analyze_pool.shutdown(wait=True)
-    verify_pool.shutdown(wait=True)
-
-    pages = [page for page in pages_by_idx if page is not None]
-    verification_issues = [issue for group in verify_issues_by_idx for issue in group]
+    pages = [item["page_doc"] for item in outcomes]
+    verification_issues = [issue for item in outcomes for issue in item["issues"]]
 
     doc = {
         "schema_version": 1, "source_sha256": extracted["source_sha256"],

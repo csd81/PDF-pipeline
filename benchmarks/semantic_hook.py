@@ -1,4 +1,4 @@
-"""SegmentValidatorHook adapter bridging core.semantic_qa into quality."""
+"""Segment validator hook adapter bridging core.semantic_qa into quality."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -38,7 +38,7 @@ _SEVERITY_MAP: dict[str, Severity] = {
 
 
 class SemanticQAHook:
-    """Adapter exposing core.semantic_qa.evaluate_semantic_qa as a SegmentValidatorHook."""
+    """Adapter exposing core.semantic_qa.evaluate_semantic_qa as a quality segment validator hook."""
 
     def __init__(
         self,

@@ -3,19 +3,16 @@ from __future__ import annotations
 
 import csv
 import io
-from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from core.concurrency import locked_path
 from core.decisions import decisions_file
 from core.io_utils import read_json, write_json, write_text_atomic
+from core.phase_helpers import resolve_translation_path
 from core.pre_translation import extract_named_entities, extract_protected_tokens
 from core.review_tsv import REVIEW_TSV_COLUMNS, row_segment_ids, sentence_order
-from ui.exporter import finalize_and_export as _finalize_and_export
 from ui.knowledge_db import KnowledgeDB
-from ui.redraft import propagate_fixes as _propagate_fixes
-from ui.redraft import redraft_item as _redraft_item
 from ui.validator_api import validate_candidate_text
 
 
@@ -94,12 +91,7 @@ class ReviewStore:
 
     @staticmethod
     def _resolve_translation_path(project: Path) -> Path:
-        root = project / "project" / "artifacts" / "translate"
-        for name in ("proofread_final.json", "translation.json"):
-            candidate = root / name
-            if candidate.is_file():
-                return candidate
-        return root / "translation.json"
+        return resolve_translation_path(project)
 
     @staticmethod
     def _resolve_snapshots_dir(project: Path) -> Path:
@@ -455,54 +447,3 @@ class ReviewStore:
             "now_clean_ids": now_clean_ids,
             "still_failing_count": len(still_failing_ids),
         }
-
-    def redraft_item(
-        self,
-        alignment_id: str,
-        translator_fn: Callable[..., Any],
-        *,
-        max_examples: int = 3,
-        candidate_label: str = "Live Redraft (KB)",
-        config: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return _redraft_item(
-            self,
-            alignment_id,
-            translator_fn,
-            max_examples=max_examples,
-            candidate_label=candidate_label,
-            config=config,
-        )
-
-    def propagate_fixes(
-        self,
-        *,
-        source_alignment_id: str = "",
-        source_term: str = "",
-        forbidden_hu: str = "",
-        translator_fn: Callable[..., Any] | None = None,
-        auto_apply_clean: bool = False,
-        max_items: int = 20,
-        min_similarity: float = 0.15,
-        max_workers: int = 4,
-        config: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return _propagate_fixes(
-            self,
-            source_alignment_id=source_alignment_id,
-            source_term=source_term,
-            forbidden_hu=forbidden_hu,
-            translator_fn=translator_fn,
-            auto_apply_clean=auto_apply_clean,
-            max_items=max_items,
-            min_similarity=min_similarity,
-            max_workers=max_workers,
-            config=config,
-        )
-
-    def finalize_and_export(
-        self,
-        *,
-        pipeline_config: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return _finalize_and_export(self, pipeline_config=pipeline_config)

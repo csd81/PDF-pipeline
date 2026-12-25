@@ -1,26 +1,19 @@
 """Deterministic LaTeX mathematics validation for EN -> HU translation QA.
 
-Three complementary layers are applied to every mathematical expression:
+Two complementary layers are applied to every mathematical expression:
 
 * L1 raw protected TeX comparison (whitespace-normalized, with optional
   masking of explicitly translatable prose inside ``\\text{...}`` macros).
 * L2 ordered normalized math-token comparison, which preserves operators,
   exponents, subscripts, grouping, matrix dimensions, invariant labels and
   token multiplicity.  This layer is mandatory and fully standard-library.
-* L3 best-effort AST equivalence via an injectable :class:`AstComparator`
-  (defaults to a guarded ``sympy`` / ``latex2sympy2`` backend).  L3 may
-  downgrade an L2 failure to a major issue for an algebraically equivalent
-  rewrite, but it never suppresses an L2 failure.
 """
 
 from __future__ import annotations
 
-import functools
-
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
 
 from quality.models import Category, Detector, QualityIssue, Severity
 
@@ -126,53 +119,6 @@ class MathSpan:
     inner: str
     char_span: tuple[int, int]
     kind: str
-
-
-class AstComparator(Protocol):
-    """Injectable L3 symbolic equivalence backend."""
-
-    def are_equivalent(self, source_tex: str, target_tex: str) -> bool | None:
-        """Return True if equivalent, False if non-equivalent, None if unparsable."""
-        ...
-
-
-@functools.lru_cache(maxsize=1)
-def _sympy_backend() -> tuple[Any, Any] | None:
-    """Load optional symbolic backend once; skip sympy import when parser is absent."""
-    import importlib.util
-    if importlib.util.find_spec("sympy") is None or importlib.util.find_spec("latex2sympy2") is None:
-        return None
-    try:
-        import sympy  # type: ignore[import-not-found]
-        from latex2sympy2 import latex2sympy  # type: ignore[import-not-found]
-    except ImportError:
-        return None
-    return sympy, latex2sympy
-
-
-class SymPyAstComparator:
-    """Best-effort L3 comparator backed by latex2sympy2 and sympy if installed."""
-
-    def __init__(self) -> None:
-        backend = _sympy_backend()
-        self._sympy, self._parse = backend if backend is not None else (None, None)
-
-    @property
-    def available(self) -> bool:
-        return self._sympy is not None and self._parse is not None
-
-    def are_equivalent(self, source_tex: str, target_tex: str) -> bool | None:
-        if not self.available:
-            return None
-        try:
-            lhs = self._parse(source_tex)
-            rhs = self._parse(target_tex)
-            if isinstance(lhs, list) or isinstance(rhs, list):
-                return None
-            diff = self._sympy.simplify(lhs - rhs)
-            return bool(diff == 0)
-        except Exception:  # noqa: BLE001 - best-effort L3; unparsable input falls back to L2
-            return None
 
 
 def extract_math_spans(text: str) -> tuple[MathSpan, ...]:
@@ -395,18 +341,14 @@ def _classify_token_mismatch(
 
 
 class MathValidator:
-    """Three-layer mathematical validator: L1 raw TeX, L2 ordered tokens, L3 best-effort AST."""
+    """Two-layer mathematical validator: L1 raw TeX and L2 ordered tokens."""
 
     def __init__(
         self,
         *,
         allow_translatable_text_macros: bool = True,
-        ast_comparator: AstComparator | None = None,
     ) -> None:
         self._allow_text = allow_translatable_text_macros
-        self._ast = (
-            ast_comparator if ast_comparator is not None else SymPyAstComparator()
-        )
 
     def validate_segment(
         self,
@@ -460,32 +402,12 @@ class MathValidator:
             if src_tokens == tgt_tokens:
                 continue
             subtype, explanation = _classify_token_mismatch(src_tokens, tgt_tokens)
-            # L3: Best-effort AST equivalence check (never suppresses an L2 hard failure,
-            # but distinguishes algebraically equivalent rewrites from true math errors).
-            try:
-                ast_equiv = self._ast.are_equivalent(src.inner, tgt.inner)
-            except Exception:  # noqa: BLE001 - failing L3 must never suppress L2
-                ast_equiv = None
-            if ast_equiv is True:
-                severity = Severity.MAJOR
-                rule_id = "MATH_L3_EQUIVALENT_REWRITE"
-                explanation = (
-                    f"{explanation} SymPy AST indicates algebraic equivalence, "
-                    "but textbook notation should preserve the original expression."
-                )
-            else:
-                severity = Severity.CRITICAL
-                rule_id = "MATH_L2_TOKEN_MISMATCH"
-                if ast_equiv is False:
-                    explanation = (
-                        f"{explanation} Confirmed non-equivalent by AST comparison."
-                    )
             issues.append(
                 QualityIssue(
                     segment_id=segment_id,
                     category=Category.MATHEMATICS,
                     subtype=subtype,
-                    severity=severity,
+                    severity=Severity.CRITICAL,
                     detector=Detector.DETERMINISTIC_RULE,
                     source_span=src.raw,
                     target_span=tgt.raw,
@@ -494,7 +416,7 @@ class MathValidator:
                     explanation=f"[expr #{idx + 1}] {explanation}",
                     suggested_fix=src.raw,
                     confidence=1.0,
-                    rule_id=rule_id,
+                    rule_id="MATH_L2_TOKEN_MISMATCH",
                     document_revision=document_revision,
                     is_hard_gate=True,
                     is_repairable=True,

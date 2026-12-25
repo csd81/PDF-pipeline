@@ -1,13 +1,14 @@
 from __future__ import annotations
 from pathlib import Path
 from typing import Any
+from core.geometry import page_origin_offset
 from core.io_utils import read_json, sha256_bytes, write_bytes_atomic, write_json
 from core.pdf_access import PdfAccessError, open_authenticated_pdf, resolve_pdf_password
 from core.furniture import is_page_furniture
-from core.layout_render import rules_in_bbox
+from core.layout_render import extract_drawing_rules, rules_in_bbox
 from core.phase_helpers import committed_artifact_path
 from core.page_strategy import analyze_page
-from core.text_utils import coverage_key
+from core.text_utils import coverage_key, sanitize_text
 
 
 _MATH_FONT_HINTS = (
@@ -16,6 +17,7 @@ _MATH_FONT_HINTS = (
     "TEXGYRE", "EUCID", "MTMI", "MTSY", "DSMT", "RSFS", "EUFM", "EUSM",
 )
 _MATH_TEXT_SYMBOLS = frozenset("∂ΔΣ∑∏∫√∞≈≠≤≥±∓×÷·½¼¾⅓⅔αβγδεζηθικλμνξπρστυφχψωℓ")
+_MAX_EQUATION_FRAGMENT_CHARS = 160
 
 
 def _base_font_name(name: Any) -> str:
@@ -25,14 +27,6 @@ def _base_font_name(name: Any) -> str:
 def _is_math_font(name: Any) -> bool:
     base = _base_font_name(name).upper()
     return any(hint in base for hint in _MATH_FONT_HINTS)
-
-
-def _page_origin(page: Any) -> tuple[float, float]:
-    try:
-        rect = page.rect
-        return float(rect.x0), float(rect.y0)
-    except (AttributeError, TypeError, ValueError, RuntimeError):
-        return 0.0, 0.0
 
 
 def _page_span_metadata(page: Any, *, dx: float = 0.0, dy: float = 0.0) -> list[dict[str, Any]]:
@@ -65,7 +59,7 @@ def _page_span_metadata(page: Any, *, dx: float = 0.0, dy: float = 0.0) -> list[
                 )
                 is_small = base_size > 0 and size < base_size * 0.85
                 spans.append({
-                    "text": str(sp.get("text") or ""),
+                    "text": sanitize_text(sp.get("text") or ""),
                     "font": str(sp.get("font") or ""),
                     "size": size,
                     "bbox": [
@@ -77,27 +71,6 @@ def _page_span_metadata(page: Any, *, dx: float = 0.0, dy: float = 0.0) -> list[
                     "subscript": bool(is_small and oy > base_y + 1.5),
                 })
     return spans
-
-
-def _drawing_rules(page: Any, *, dx: float = 0.0, dy: float = 0.0) -> list[list[float]]:
-    try:
-        drawings = page.get_drawings()
-    except (RuntimeError, ValueError, TypeError, AttributeError):
-        return []
-    rules: list[list[float]] = []
-    for drawing in drawings:
-        rect = drawing.get("rect") if isinstance(drawing, dict) else None
-        if rect is None:
-            continue
-        try:
-            x0, y0 = float(rect.x0) - dx, float(rect.y0) - dy
-            x1, y1 = float(rect.x1) - dx, float(rect.y1) - dy
-        except (AttributeError, TypeError, ValueError):
-            continue
-        w, h = abs(x1 - x0), abs(y1 - y0)
-        if (h <= 2.5 and w >= 2.0) or (w <= 2.5 and h >= 2.0):
-            rules.append([min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)])
-    return rules
 
 
 def _block_math_metadata(block: dict[str, Any], spans: list[dict[str, Any]],
@@ -174,6 +147,31 @@ def _block_math_metadata(block: dict[str, Any], spans: list[dict[str, Any]],
         "has_math": bool(math_fonts or math_spans or superscripts or subscripts or vector_rules or horizontal_rules),
         "math_candidate": bool(math_fonts or ratio >= 0.5 or (horizontal_rules >= 1 and math_spans >= 1)),
     }
+
+
+def _is_math_fragment_block(block: dict[str, Any]) -> bool:
+    """Identify short display-math fragments extracted as separate native blocks."""
+    text = str(block.get("text") or "").strip()
+    if not text or len(text) > _MAX_EQUATION_FRAGMENT_CHARS:
+        return False
+    if not block.get("math_candidate"):
+        return False
+    try:
+        ratio = float(block.get("math_span_ratio") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if ratio < 0.5:
+        return False
+    math_fonts = [str(name) for name in (block.get("math_fonts") or ()) if str(name).strip()]
+    primary_font = str(block.get("primary_font_name") or "")
+    # Require either a math-primary font, three distinct math fonts, or a very
+    # high math-span ratio with at least two math fonts so author names,
+    # footnotes, and prose with inline symbols stay paragraphs.
+    return (
+        _is_math_font(primary_font)
+        or len(math_fonts) >= 3
+        or (ratio >= 0.75 and len(math_fonts) >= 2)
+    )
 
 
 def _round_bbox(raw: Any, *, dx: float = 0.0, dy: float = 0.0) -> list[float]:
@@ -303,15 +301,15 @@ def _extract_page(
     doc: Any, page: Any, idx: int, assets_dir: Path, asset_paths: list[tuple[str, Path]],
     extraction_errors: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    dx, dy = _page_origin(page)
+    dx, dy = page_origin_offset(page)
     blocks: list[dict[str, Any]] = []
     spans = _page_span_metadata(page, dx=dx, dy=dy)
-    rules = _drawing_rules(page, dx=dx, dy=dy)
+    rules = extract_drawing_rules(page, dx=dx, dy=dy)
     page_height = float(page.rect.height)
     for raw in page.get_text("blocks"):
         if len(raw) < 7 or int(raw[6]) != 0:
             continue
-        text = str(raw[4] or "").strip()
+        text = sanitize_text(raw[4] or "").strip()
         if not text:
             continue
         block = {
@@ -319,6 +317,8 @@ def _extract_page(
             "text": text, "bbox": _round_bbox(raw[:4], dx=dx, dy=dy),
         }
         block.update(_block_math_metadata(block, spans, rules))
+        if _is_math_fragment_block(block):
+            block["kind"] = "equation"
         block["furniture"] = bool(is_page_furniture(block, {"height": page_height}))
         blocks.append(block)
     raw_font_list = [str(font[3]) for font in page.get_fonts() if len(font) > 3 and font[3]]
@@ -328,7 +328,7 @@ def _extract_page(
     )
     links = _extract_links(page, idx, extraction_errors, dx=dx, dy=dy)
     assets = [{"page": idx, **asset} for asset in images]
-    raw_text = str(page.get_text("text") or "")
+    raw_text = sanitize_text(page.get_text("text") or "")
     extracted_text = " ".join(str(block.get("text") or "") for block in blocks)
     raw_xrefs = {
         int(info[0]) for info in page.get_images(full=True)
@@ -410,7 +410,7 @@ def _extract_single_page(
 def extract_native(project: Path, out_dir: Path, config: dict[str, Any],
                    p1_dir: Path | None = None) -> dict[str, Any]:
     from core.phase_contract import resolve_resource_limits
-    from core.usage_tracker import run_bounded
+    from core.execution import run_bounded
 
     p1_dir = Path(p1_dir) if p1_dir is not None else committed_artifact_path(project, "ingest")
     inv = read_json(p1_dir / "inventory.json")

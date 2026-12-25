@@ -190,12 +190,66 @@ class VerificationConfig:
         )
 
 
+@dataclass(frozen=True)
+class RuntimeConfig:
+    """Shared stage and CLI runtime defaults (SSOT across ingest, translate, export)."""
+
+    source_language: str = "en"
+    target_language: str = "hu"
+    tex_engine: str = "tectonic"
+    tex_timeout_s: float = 120.0
+    max_expansion_ratio: float = 1.25
+    min_readable_font_size: float = 6.0
+    few_shot_max_examples: int = 3
+    render_dpi: int = 72
+    min_visual_reconcile_area_ratio: float = 0.002
+    glossary_mining_max_chars: int = 12000
+    glossary_mining_max_terms: int = 30
+
+    @classmethod
+    def from_mapping(cls, config: Mapping[str, Any] | None) -> "RuntimeConfig":
+        cfg = config or {}
+        raw_few_shot = cfg.get("few_shot_max_examples")
+        few_shot = (
+            cls.few_shot_max_examples
+            if raw_few_shot is None or raw_few_shot == ""
+            else max(0, _int(cfg, "few_shot_max_examples", cls.few_shot_max_examples))
+        )
+        return cls(
+            source_language=str(cfg.get("source_language") or cls.source_language),
+            target_language=str(cfg.get("target_language") or cls.target_language),
+            tex_engine=str(cfg.get("target_pdf_engine") or cfg.get("tex_engine") or cls.tex_engine),
+            tex_timeout_s=_float(cfg, "tex_timeout_s", cls.tex_timeout_s),
+            max_expansion_ratio=_float(cfg, "max_expansion_ratio", cls.max_expansion_ratio),
+            min_readable_font_size=_float(cfg, "min_readable_font_size", cls.min_readable_font_size),
+            few_shot_max_examples=few_shot,
+            render_dpi=max(1, _int(cfg, "render_dpi", cls.render_dpi)),
+            min_visual_reconcile_area_ratio=_float(
+                cfg, "min_visual_reconcile_area_ratio", cls.min_visual_reconcile_area_ratio
+            ),
+            glossary_mining_max_chars=max(
+                200, _int(cfg, "glossary_mining_max_chars", cls.glossary_mining_max_chars)
+            ),
+            glossary_mining_max_terms=max(
+                1, _int(cfg, "glossary_mining_max_terms", cls.glossary_mining_max_terms)
+            ),
+        )
+
+
+def is_pure_mock(config: Mapping[str, Any] | None, *, extra_callables: tuple[str, ...] = ()) -> bool:
+    """True when mock_mode is enabled and no active provider callables are configured."""
+    cfg = config or {}
+    return bool(cfg.get("mock_mode")) and not any(
+        callable(cfg.get(key)) for key in ("translator", *extra_callables)
+    )
+
+
 def field_names(cls: type) -> tuple[str, ...]:
     return tuple(item.name for item in fields(cls))
 
 
 __all__ = [
     "BUDGET_CONFIG_KEYS", "BudgetConfig", "LLM_CONFIG_KEYS", "PROVIDER_CONFIG_KEYS",
-    "ProviderConfig", "SEMANTIC_CONFIG_KEYS", "SemanticConfig",
-    "VERIFICATION_CONFIG_KEYS", "VerificationConfig", "field_names",
+    "ProviderConfig", "RuntimeConfig", "SEMANTIC_CONFIG_KEYS", "SemanticConfig",
+    "VERIFICATION_CONFIG_KEYS", "VerificationConfig", "field_names", "is_pure_mock",
 ]

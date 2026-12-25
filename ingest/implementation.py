@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from core.config import RuntimeConfig
 from core.io_utils import (
     canonical_json_hash,
     read_json,
@@ -13,14 +14,26 @@ from core.io_utils import (
     write_json,
 )
 from core.multiformat_ingest import DIGITAL_EXTENSIONS, ingest_to_document_model
+from core.progress import ProgressCallback, notify_progress
 from core.tex_utils import compile_tex_to_pdf
-from . import extract_implementation as p1_impl
+from . import extract_ingest as ingest_mod
+from . import extract_native as native_mod
 from . import vision_implementation as p2_impl
 from . import document_implementation as p3_impl
 from . import reconstruct_implementation as p4_impl
 from . import verify_implementation as p5_impl
 
 SUPPORTED_INGEST_EXTENSIONS = frozenset({".pdf", ".tex", *DIGITAL_EXTENSIONS})
+
+
+def _pdf_is_scanned(pages: list[dict[str, Any]]) -> bool:
+    """True when any non-blank page lacks a native text layer (scanned content)."""
+    for page in pages:
+        if not isinstance(page, dict) or page.get("is_blank"):
+            continue
+        if str(page.get("page_type") or "").casefold() == "scanned" or page.get("has_text_layer") is False:
+            return True
+    return False
 
 
 def _write_unverified_lock(
@@ -95,6 +108,8 @@ def ingest_document(
     out_dir: Path,
     source_path: Path,
     config: dict[str, Any],
+    *,
+    progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     ext = source_path.suffix.lower()
     if ext not in SUPPORTED_INGEST_EXTENSIONS:
@@ -108,6 +123,11 @@ def ingest_document(
     if ext in DIGITAL_EXTENSIONS:
         if not source_path.is_file() or source_path.stat().st_size == 0:
             return {"passed": False, "error": "empty_document", "mode": "digital"}
+        notify_progress(
+            progress,
+            f"Reading digital {ext.lstrip('.').upper()} document "
+            f"({source_path.stat().st_size / 1024.0:.1f} KB)",
+        )
         archived = out_dir / f"source{ext}"
         write_bytes_atomic(archived, source_path.read_bytes())
         os.chmod(archived, 0o444)
@@ -134,14 +154,16 @@ def ingest_document(
 
     working_pdf = source_path
     if ext == ".tex":
+        notify_progress(progress, "Compiling source TeX to PDF...")
+        rt = RuntimeConfig.from_mapping(config)
         compiled_pdf = out_dir / "compiled_source.pdf"
         ok, err = compile_tex_to_pdf(
             source_path,
             compiled_pdf,
             out_dir,
             compiler=config.get("tex_compiler"),
-            engine=str(config.get("tex_engine") or "tectonic"),
-            timeout_s=float(config.get("tex_timeout_s") or 120.0),
+            engine=str(config.get("tex_engine") or rt.tex_engine),
+            timeout_s=rt.tex_timeout_s,
         )
         if not ok:
             return {
@@ -153,22 +175,52 @@ def ingest_document(
             }
         working_pdf = compiled_pdf
 
-    strict = bool(config.get("strict_source_lock", True))
+    strict_requested = bool(config.get("strict_source_lock", True))
+    notify_progress(progress, "Inspecting source PDF (page inventory and readability)...")
 
-    p1_res = p1_impl.extract_document(project, out_dir, working_pdf, config)
-    if not p1_res.get("passed"):
+    ingest_res = ingest_mod.ingest_pdf(project, out_dir, working_pdf, config)
+    if not ingest_res.get("passed"):
         return {
-            "passed": False, "error": p1_res.get("error", "extract_failed"),
-            "mode": "pdf", "source_format": ext.lstrip("."), "p1": p1_res,
+            "passed": False, "error": ingest_res.get("error", "ingest_failed"),
+            "mode": "pdf", "source_format": ext.lstrip("."),
+            "p1": {"passed": False, "error": ingest_res.get("error", "ingest_failed"), "ingest": ingest_res, "extract": {}},
         }
+    notify_progress(progress, "Extracting native PDF text, fonts, images, and drawings...")
+    extract_res = native_mod.extract_native(project, out_dir, config, p1_dir=out_dir)
+    if not extract_res.get("passed"):
+        return {
+            "passed": False, "error": extract_res.get("error", "extract_failed"),
+            "mode": "pdf", "source_format": ext.lstrip("."),
+            "p1": {"passed": False, "error": extract_res.get("error", "extract_failed"), "ingest": ingest_res, "extract": extract_res},
+        }
+    extracted_pages = list(extract_res.get("doc", {}).get("pages", []))
+    scanned_pdf = _pdf_is_scanned(extracted_pages)
+    strict = strict_requested and not scanned_pdf
+    page_count = len(extracted_pages)
+    if scanned_pdf:
+        notify_progress(
+            progress,
+            f"Scanned PDF detected ({page_count} page(s)) — extracting text via vision OCR only; "
+            "strict source validation will be skipped",
+        )
+    else:
+        notify_progress(progress, f"Born-digital PDF detected ({page_count} page(s))")
+    p1_res = {
+        "passed": True, "ingest": ingest_res, "extract": extract_res,
+        "archived": ingest_res["archived"], "inventory_path": ingest_res["inventory_path"],
+        "inventory": ingest_res["inventory"], "path": extract_res["path"],
+        "doc": extract_res["doc"], "out_dir": out_dir, "asset_paths": extract_res.get("asset_paths", []),
+    }
 
-    p2_res = p2_impl.run_vision(project, out_dir, config, p1_dir=out_dir)
+    notify_progress(progress, "Running vision analysis and layout pass...")
+    p2_res = p2_impl.run_vision(project, out_dir, config, p1_dir=out_dir, progress=progress)
     if not p2_res.get("passed"):
         return {
             "passed": False, "error": p2_res.get("error", "vision_failed"),
             "mode": "pdf", "source_format": ext.lstrip("."), "p1": p1_res, "p2": p2_res,
         }
 
+    notify_progress(progress, "Reconciling native and vision content into DocumentModel...")
     p3_res = p3_impl.build_document(
         project, out_dir, config,
         p1_dir=out_dir, p2_dir=out_dir,
@@ -184,6 +236,8 @@ def ingest_document(
     model = p3_res["doc"]
     model_path = p3_res["path"]
     reconciled_path = p3_res["reconcile"]["path"]
+    object_count = sum(len(p.get("objects", [])) for p in model.get("pages", []))
+    notify_progress(progress, f"DocumentModel ready: {page_count} page(s), {object_count} object(s)")
 
     asset_paths: list[tuple[str, Path]] = []
     for key, path in p1_res.get("asset_paths", []):
@@ -192,13 +246,19 @@ def ingest_document(
         asset_paths.append((f"page_snapshot_{idx:03d}", snapshot))
 
     if not strict:
+        if scanned_pdf:
+            notify_progress(progress, "Scanned text-only extraction complete; sealing source lock without strict validation")
+        else:
+            notify_progress(progress, "Strict source lock disabled; sealing unverified source lock")
+        lock_method = "scanned_text_only" if scanned_pdf else "pdf_unverified_fast"
         lock_path, locked_model, lock_payload = _write_unverified_lock(
-            out_dir, model_path, model, model["source_sha256"], method="pdf_unverified_fast",
+            out_dir, model_path, model, model["source_sha256"], method=lock_method,
         )
         return {
             "passed": True,
             "mode": "pdf",
             "strict": False,
+            "scanned_pdf": scanned_pdf,
             "source_format": ext.lstrip("."),
             "archived": p1_res["archived"],
             "inventory_path": p1_res["inventory_path"],
@@ -219,6 +279,7 @@ def ingest_document(
             "asset_paths": asset_paths,
         }
 
+    notify_progress(progress, "Reconstructing LaTeX and compiling reconstruction PDF...")
     p4_res = p4_impl.reconstruct(
         project, out_dir, config, p1_dir=out_dir, p3_dir=out_dir,
     )
@@ -234,9 +295,11 @@ def ingest_document(
     for key, path in p4_res.get("asset_paths", []):
         asset_paths.append((key, path))
 
+    notify_progress(progress, f"Verifying reconstruction via independent OCR ({page_count} page(s))...")
     p5_res = p5_impl.verify_and_lock(
         project, out_dir, config,
         p1_dir=out_dir, p3_dir=out_dir, p4_dir=out_dir,
+        progress=progress,
     )
     if not p5_res.get("passed"):
         return {
@@ -249,12 +312,14 @@ def ingest_document(
     for key, path in p5_res.get("verification_paths", []):
         asset_paths.append((key, path))
 
+    notify_progress(progress, "Source lock verified and sealed; exporting rich text...")
     rich_res = p5_impl.export_rich_text(project, out_dir, config, verify_dir=out_dir)
 
     return {
         "passed": True,
         "mode": "pdf_strict" if strict else "pdf",
         "strict": True,
+        "scanned_pdf": False,
         "source_format": ext.lstrip("."),
         "archived": p1_res["archived"],
         "inventory_path": p1_res["inventory_path"],

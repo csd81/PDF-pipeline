@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from core.artifact_contract import (
     validate_artifact_manifest,
 )
 from core.gates import GateManifest, GateReport
+from core.io_utils import read_json
 from core.redaction import collect_secret_values, redact_structure
 from core.phase_contract import PhaseRequest, PhaseResult, phase_config_fingerprint
 
@@ -24,6 +25,38 @@ STAGING_DIR_NAME = "_staging"
 def committed_artifact_path(project: Path | str, phase: str, *parts: str) -> Path:
     """Resolve a read-only artifact written by a previously committed phase."""
     return Path(project) / "project" / "artifacts" / phase / Path(*parts)
+
+
+def resolve_document_model_path(project: Path | str, *, ingest_dir: Path | None = None) -> Path:
+    """Return locked/document_model.json if present, else document_model.json."""
+    root = Path(ingest_dir) if ingest_dir is not None else committed_artifact_path(project, "ingest")
+    locked = root / "locked" / "document_model.json"
+    return locked if locked.is_file() else (root / "document_model.json")
+
+
+def resolve_translation_path(project: Path | str, *, translate_dir: Path | None = None) -> Path:
+    """Return proofread_final.json if present, else translation.json."""
+    root = Path(translate_dir) if translate_dir is not None else committed_artifact_path(project, "translate")
+    proof = root / "proofread_final.json"
+    return proof if proof.is_file() else (root / "translation.json")
+
+
+def collect_issue_codes(*reports: Any, include_messages: bool = False) -> list[str]:
+    """Return deduplicated issue codes across one or more validator/QA reports."""
+    codes: list[str] = []
+    for report in reports:
+        if not isinstance(report, Mapping):
+            continue
+        raw_issues = report.get("issues")
+        if not isinstance(raw_issues, (list, tuple)):
+            continue
+        for issue in raw_issues:
+            if not isinstance(issue, Mapping):
+                continue
+            code = str(issue.get("code") or (issue.get("message") if include_messages else "") or "").strip()
+            if code and code not in codes:
+                codes.append(code)
+    return codes
 
 
 def gate_path_for(request: PhaseRequest) -> Path:
@@ -218,62 +251,6 @@ def commit_phase_result(
     return PhaseResult(phase, True, manifest, gate, str(committed), safe_detail)
 
 
-def run_segment_phase(
-    *,
-    phase: str,
-    request: PhaseRequest,
-    upstream_phase: str,
-    execute_fn: Callable[[Path, Path, dict[str, Any]], dict[str, Any]],
-    validate_fn: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]],
-    evaluate_fn: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]],
-    inputs_fn: Callable[[Path, dict[str, Any]], Mapping[str, Path]],
-    collect_outputs_fn: Callable[[dict[str, Any], Path, dict[str, Any], dict[str, Any]], dict[str, Path]],
-    tsv_stage: str,
-    tsv_output_key: str,
-    tsv_filename: str,
-) -> PhaseResult:
-    """Shared lifecycle for segment-oriented translation and proofreading phases."""
-    from core.decisions import optional_decision_inputs
-    from core.page_gate import apply_segment_page_gate
-    from core.review_tsv import segment_statuses, write_review_tsv
-
-    gp = gate_path_for(request)
-    cfg = dict(request.config)
-    _, up_err = require_upstream(request.project, gp, upstream_phase)
-    if up_err:
-        return upstream_failed_result(
-            phase=phase, project=request.project, gate_path=gp, issues=up_err, config=cfg,
-        )
-    staged = staging_phase_dir(request.project, str(cfg.get("run_id") or "manual"), phase)
-    res = execute_fn(request.project, staged, cfg)
-    v = validate_fn(res, cfg)
-    q = (
-        evaluate_fn(res, cfg)
-        if res.get("passed", True)
-        else {"status": "not_evaluated", "passed": False, "issues": []}
-    )
-    outputs: dict[str, Any] = {}
-    segments = (res.get("doc") or {}).get("segments") or []
-    if res.get("passed", True):
-        v = apply_segment_page_gate(staged, phase, segments, v, q, outputs)
-        outputs.update(collect_outputs_fn(res, staged, v, q))
-        if v.get("passed") and q.get("passed"):
-            statuses = segment_statuses(segments, v, q)
-            outputs[tsv_output_key] = write_review_tsv(staged / tsv_filename, segments, tsv_stage, statuses)
-    return commit_phase_result(
-        phase=phase,
-        project=request.project,
-        gate_path=gp,
-        validator_report=v,
-        qa_report=q,
-        inputs=inputs_fn(request.project, cfg),
-        optional_inputs=optional_decision_inputs(request.project, cfg),
-        outputs=outputs,
-        staged_dir=staged,
-        config=cfg,
-        detail={"segment_count": len(segments)},
-    )
-
 
 def upstream_failed_result(
     *,
@@ -294,3 +271,43 @@ def upstream_failed_result(
         outputs={},
         config=config,
     )
+
+def restore_source_config(project: Path | str, config: dict[str, Any]) -> None:
+    """Populate source_document/source_pdf from ingest artifacts so resumed runs match fingerprints."""
+    if config.get("source_document") and config.get("source_pdf"):
+        return
+    root = Path(project)
+    ingest_dir = root / "project" / "artifacts" / "ingest"
+    source_path: Path | None = None
+    manifest_path = ingest_dir / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = read_json(manifest_path)
+            inputs = manifest.get("inputs") if isinstance(manifest, Mapping) else None
+            entry = inputs.get("source_document") if isinstance(inputs, Mapping) else None
+            raw = entry.get("path") if isinstance(entry, Mapping) else entry
+            if isinstance(raw, str) and raw:
+                candidate = Path(raw)
+                if not candidate.is_absolute():
+                    candidate = root / candidate
+                if candidate.is_file():
+                    source_path = candidate.resolve()
+        except (OSError, ValueError, TypeError):
+            source_path = None
+    if source_path is None and ingest_dir.is_dir():
+        for ext in (".pdf", ".tex", ".docx", ".md", ".txt"):
+            candidate = ingest_dir / f"source{ext}"
+            if candidate.is_file():
+                source_path = candidate.resolve()
+                break
+    if source_path is None:
+        return
+    src_str = str(source_path)
+    ext = source_path.suffix.lower()
+    config.setdefault("source_document", src_str)
+    config.setdefault("source_pdf", src_str)
+    if ext:
+        config.setdefault("source_format", ext.lstrip("."))
+    if "strict_source_lock" not in config:
+        config["strict_source_lock"] = ext in {".pdf", ".tex"}
+

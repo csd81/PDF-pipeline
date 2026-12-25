@@ -6,10 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.learned_memory import (
-    load_learned_examples,
-    retrieve_few_shot_examples,
-)
+from core.knowledge_home import KnowledgeStore
 from core.llm import llm_translate_callable
 from translate.translation_implementation import translate
 
@@ -40,12 +37,12 @@ class TestLearnedMemory(unittest.TestCase):
                 "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
                 encoding="utf-8",
             )
-            examples = load_learned_examples(jsonl, domain="ml")
-            self.assertEqual(len(examples), 2)
+            store = KnowledgeStore(jsonl)
+            self.assertEqual(store.stats()["examples"], 2)
 
-            hits = retrieve_few_shot_examples(
+            hits = store.retrieve_few_shot(
                 "Adding L2 regularization reduces model variance with slight bias.",
-                examples,
+                domain="ml",
                 max_examples=2,
             )
             self.assertEqual(len(hits), 1)
@@ -115,6 +112,7 @@ class TestLearnedMemory(unittest.TestCase):
                     "mock_mode": True,
                     "translator": llm_fn,
                     "learned_jsonl": str(learned),
+                    "kb_dir": str(tmp_path / "kb"),
                     "few_shot_max_examples": 2,
                     "max_repair_attempts": 0,
                 },

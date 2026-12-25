@@ -5,7 +5,7 @@ from core.page_gate import PageReport, apply_page_gate
 from core.phase_contract import PhaseRequest, PhaseResult
 from core.phase_helpers import commit_phase_result, gate_path_for, staging_phase_dir
 
-from . import contracts, implementation, qa, validator
+from . import contracts, implementation, validator
 
 
 class IngestPhase:
@@ -28,9 +28,16 @@ class IngestPhase:
             )
 
         staged = staging_phase_dir(request.project, str(cfg.get("run_id") or "manual"), self.phase)
-        res = implementation.ingest_document(request.project, staged, src, cfg)
+        progress = request.progress
+        ingest_progress = (
+            (lambda message: progress(f"ingest: {message}"))
+            if callable(progress) else None
+        )
+        res = implementation.ingest_document(request.project, staged, src, cfg, progress=ingest_progress)
+        if callable(progress):
+            progress("ingest: validating outputs and page gates")
         v = validator.validate(res)
-        q = qa.evaluate(res, cfg)
+        q = validator.evaluate(res, cfg)
         outputs: dict = {}
         detail: dict = {}
 
@@ -42,7 +49,7 @@ class IngestPhase:
                 PageReport.evaluate(
                     self.phase, p["page"],
                     validator.validate_page(res, p),
-                    qa.evaluate_page(res, p, cfg),
+                    validator.evaluate_page(res, p, cfg),
                 )
                 for p in pages
             ]
@@ -71,6 +78,7 @@ class IngestPhase:
             detail = {
                 "mode": res.get("mode"),
                 "strict": bool(res.get("strict")),
+                "scanned_pdf": bool(res.get("scanned_pdf")),
                 "source_format": res.get("source_format"),
                 "page_count": len(pages),
                 "object_count": sum(len(p.get("objects", [])) for p in pages),

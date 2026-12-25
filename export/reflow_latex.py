@@ -14,7 +14,7 @@ from core.layout_render import (
 )
 from core.schema import kind_group, table_rows
 from core.tex_utils import LATEX_POSTAMBLE, is_equation_line, render_text_with_math
-from core.usage_tracker import run_bounded
+from core.execution import run_bounded
 from core.text_utils import coverage_key, safe_filename_stem, token_overlap_ratio
 
 class LayoutOverflowError(RuntimeError):

@@ -20,6 +20,9 @@ htmlcov/
 benchmarks/reports/*
 !benchmarks/reports/.gitkeep
 
-# Runtime studio state (central KB database/seed copies + uploaded workspaces)
-kb/
+# Runtime studio state (central KB database + uploaded workspaces)
+kb/*
+!kb/terminology/
+kb/terminology/*
+!kb/terminology/*.tsv
 workspaces/

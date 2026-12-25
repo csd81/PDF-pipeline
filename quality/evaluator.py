@@ -5,14 +5,12 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 from quality.consistency import ChapterConsistencyAnalyzer, ChapterConsistencyResult
 from quality.deduplication import deduplicate_issues
 from quality.math_validation import MathValidator
 from quality.models import (
-    Category,
-    DiagnosticScores,
     QualityIssue,
     QualityReport,
     RepairState,
@@ -31,19 +29,6 @@ from quality.terminology import TerminologyValidator
 _WORD_TOKEN_RE = re.compile(r"[0-9A-Za-z]+")
 
 
-class SegmentValidatorHook(Protocol):
-    """Extension point for P1 validators (e.g., semantic.py, linguistic.py)."""
-
-    def validate_segment(
-        self,
-        segment_id: str,
-        source_text: str,
-        target_text: str,
-        *,
-        document_revision: str | None = None,
-    ) -> tuple[QualityIssue, ...]: ...
-
-
 @dataclass(frozen=True, slots=True)
 class EvaluationResult:
     """Full pipeline output: authoritative QualityReport plus chapter canonical term map."""
@@ -58,43 +43,6 @@ def count_source_words(text: str) -> int:
     return len(_WORD_TOKEN_RE.findall(text))
 
 
-def _compute_p0_diagnostics(
-    *,
-    total_segments: int,
-    issues: tuple[QualityIssue, ...],
-    consistency: ChapterConsistencyResult | None,
-) -> DiagnosticScores:
-    """Compute diagnostic-only percentage metrics from P0 signals (never used for routing)."""
-    if total_segments <= 0:
-        return DiagnosticScores(
-            completeness=100.0,
-            terminology_consistency=100.0,
-            mathematical_correctness=100.0,
-            structural_preservation=100.0,
-        )
-    missing_or_empty = {
-        i.segment_id
-        for i in issues
-        if i.rule_id in {"STRUCT_MISSING_SEGMENT", "STRUCT_EMPTY_TRANSLATION"}
-    }
-    math_failed = {i.segment_id for i in issues if i.category is Category.MATHEMATICS}
-    struct_failed = {i.segment_id for i in issues if i.category is Category.STRUCTURE}
-
-    def pct(failed_count: int) -> float:
-        return round(max(0.0, (1.0 - failed_count / total_segments) * 100.0), 2)
-
-    return DiagnosticScores(
-        completeness=pct(len(missing_or_empty)),
-        terminology_consistency=(
-            round(consistency.consistency_ratio * 100.0, 2)
-            if consistency is not None
-            else None
-        ),
-        mathematical_correctness=pct(len(math_failed)),
-        structural_preservation=pct(len(struct_failed)),
-    )
-
-
 class QualityEvaluator:
     """Orchestrates deterministic structural, math, terminology and consistency evaluation."""
 
@@ -106,7 +54,7 @@ class QualityEvaluator:
         math_validator: MathValidator | None = None,
         terminology: TerminologyValidator | None = None,
         consistency: ChapterConsistencyAnalyzer | None = None,
-        extra_segment_validators: tuple[SegmentValidatorHook, ...] = (),
+        extra_segment_validators: tuple[Any, ...] = (),
     ) -> None:
         self._policy = policy
         self._structural = (
@@ -198,14 +146,12 @@ class QualityEvaluator:
 
         # 4. Chapter-level terminology consistency
         consistency_result: ChapterConsistencyResult | None = None
-        canonical_term_map: dict[str, str] | None = None
         if self._consistency is not None:
             consistency_result = self._consistency.analyze_chapter(
                 paired_segments,
                 document_revision=document_revision,
             )
             raw_issues.extend(consistency_result.issues)
-            canonical_term_map = consistency_result.as_prompt_dict()
 
         # 6. Deduplication -> 7. Scoring -> 8. Authoritative routing
         merged_issues = deduplicate_issues(raw_issues, self._policy)
@@ -213,11 +159,6 @@ class QualityEvaluator:
             seg_id: count_source_words(text) for seg_id, text in source_map.items()
         }
         scoring = score_issues(merged_issues, word_counts, self._policy)
-        diagnostics = _compute_p0_diagnostics(
-            total_segments=len(source_map),
-            issues=tuple(raw_issues),
-            consistency=consistency_result,
-        )
         report = build_quality_report(
             document_id=document_id,
             document_revision=document_revision,
@@ -225,7 +166,6 @@ class QualityEvaluator:
             scoring=scoring,
             policy=self._policy,
             validation_complete=validation_complete,
-            diagnostics=diagnostics,
             repair_state=repair_state,
         )
         return EvaluationResult(
@@ -234,45 +174,3 @@ class QualityEvaluator:
             mqm_parse_errors=(),
         )
 
-    def bind_for_repair(
-        self,
-        *,
-        document_id: str,
-        document_revision: str,
-        source_segments: Mapping[str, str],
-        chapter_id: str | None = None,
-    ) -> Any:
-        """Return a ReportEvaluator adapter for use with quality.repair.run_repair_cycle."""
-        return _BoundChapterEvaluator(
-            evaluator=self,
-            document_id=document_id,
-            document_revision=document_revision,
-            source_segments=source_segments,
-            chapter_id=chapter_id,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class _BoundChapterEvaluator:
-    """Adapter binding immutable source context so repair.py can re-evaluate candidates."""
-
-    evaluator: QualityEvaluator
-    document_id: str
-    document_revision: str
-    source_segments: Mapping[str, str]
-    chapter_id: str | None = None
-
-    def evaluate(
-        self,
-        candidate_segments: Mapping[str, str],
-        repair_state: RepairState,
-    ) -> QualityReport:
-        result = self.evaluator.evaluate_chapter(
-            document_id=self.document_id,
-            document_revision=self.document_revision,
-            source_segments=self.source_segments,
-            target_segments=candidate_segments,
-            chapter_id=self.chapter_id,
-            repair_state=repair_state,
-        )
-        return result.report

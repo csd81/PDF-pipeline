@@ -1,10 +1,11 @@
 from __future__ import annotations
 from pathlib import Path
 from typing import Any
+from core.config import RuntimeConfig
 from core.errors import InsufficientDiskSpaceError
 from core.io_utils import read_json, sha256_file, write_bytes_atomic, write_text_atomic
 from core.resources import ensure_disk_capacity
-from core.geometry import bbox_area, bbox_intersection
+from core.geometry import bbox_iou as _bbox_iou, page_origin_offset
 from core.layout_render import (
     VISUAL_KINDS,
     crop_vector_pdf,
@@ -39,7 +40,7 @@ def _crop_visual_asset(source_pdf: Path, page_number: int, bbox: list[float], ou
             if index < 0 or index >= doc.page_count:
                 return False
             src_page = doc[index]
-            dx, dy = float(src_page.rect.x0), float(src_page.rect.y0)
+            dx, dy = page_origin_offset(src_page)
             bx0, by0, bx1, by1 = (float(v) for v in bbox[:4])
             clip = pymupdf.Rect(bx0 + dx, by0 + dy, bx1 + dx, by1 + dy) & src_page.rect
             if clip.is_empty or clip.width < 1 or clip.height < 1:
@@ -48,17 +49,6 @@ def _crop_visual_asset(source_pdf: Path, page_number: int, bbox: list[float], ou
             return out_path.is_file()
     except Exception:  # noqa: BLE001 - renderer boundary
         return False
-
-
-def _bbox_iou(a: Any, b: Any) -> float:
-    if not (isinstance(a, list) and len(a) == 4 and isinstance(b, list) and len(b) == 4):
-        return 0.0
-    try:
-        inter = bbox_intersection(a, b)
-        union = bbox_area(a) + bbox_area(b) - inter
-    except (TypeError, ValueError):
-        return 0.0
-    return inter / union if union > 0 else 0.0
 
 
 def _match_embedded_visual_asset(
@@ -291,13 +281,14 @@ def reconstruct(
             "asset_paths": asset_paths,
             "disk": exc.to_dict(),
         }
+    rt = RuntimeConfig.from_mapping(config)
     ok, error = compile_tex_to_pdf(
         tex_path,
         pdf_path,
         out_dir,
         compiler=config.get("tex_compiler"),
-        engine=str(config.get("tex_engine") or "tectonic"),
-        timeout_s=float(config.get("tex_timeout_s") or 120.0),
+        engine=str(config.get("tex_engine") or rt.tex_engine),
+        timeout_s=rt.tex_timeout_s,
     )
     return {
         "passed": ok,

@@ -11,7 +11,7 @@ from quality import (
     TerminologyKnowledgeBase,
 )
 
-DEFAULT_KB_DIR = Path(__file__).resolve().parent.parent / "terminology"
+DEFAULT_KB_DIR = Path(__file__).resolve().parent.parent / "kb" / "terminology"
 
 
 def kb_dir(config: Mapping[str, Any]) -> Path:
@@ -97,12 +97,6 @@ def terminology_hints(config: Mapping[str, Any]) -> dict[str, str]:
         for entry in kb.glossary
         if entry.domain in {"general", domain}
     }
-
-
-# Compatibility aliases for callers that used the older private names.
-_DEFAULT_KB_DIR = DEFAULT_KB_DIR
-_kb_dir = kb_dir
-_knowledge_base = load_knowledge_base
 
 
 __all__ = [

@@ -15,7 +15,6 @@ find . -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete
 find . \( -path '*/.*' \
   -o -path '*/__pycache__' \
   -o -path '*/venv' \
-  -o -path '*/tests' \
   -o -path '*/node_modules' \
   -o -path './workspaces' \
   -o -path './kb' \
@@ -30,8 +29,8 @@ find . \( -path '*/.*' \
   ! -iname '*.pyo' \
   -exec head -n -0 {} + > "$ARCHIVE_PATH"
 
-find ./tests -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_tests.txt"
-find ./core ./quality ./terminology -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_core.txt"
+#find ./tests -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_tests.txt"
+find ./core ./quality ./kb/terminology -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_core.txt"
 find ./ingest ./translate ./export -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_phases.txt"
 #find ./benchmarks -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_bench.txt"
 find ./ui -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_UI.txt"

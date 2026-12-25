@@ -246,10 +246,10 @@ class ExtractionAndPageGateTests(PipelineCase):
             "page_count": 1, "pages": [{"page": 1, "width": 595.0, "height": 842.0}],
         })
         (p1_dir / "source.pdf").write_bytes(b"not a pdf")
-        impl = __import__("ingest.extract_implementation", fromlist=["extract_native"])
+        from ingest.extract_native import extract_native
         staging = self.tmp / "staging"
         staging.mkdir()
-        res = impl.extract_native(self.project, staging, {})
+        res = extract_native(self.project, staging, {})
         self.assertFalse(res.get("passed"))
         self.assertEqual(res.get("error"), "unreadable_pdf")
         self.assertFalse((staging / "extracted.json").exists())
@@ -299,14 +299,14 @@ class TranslationSchemaAndVerificationTests(PipelineCase):
         self.assertEqual(statuses["s1"], ("failed", "numeric_mismatch"))
 
     def test_language_config_is_passed_to_numeric_validation(self):
-        validator = __import__("translate.translation_validator", fromlist=["validate"])
+        validator = __import__("translate.validator", fromlist=["validate_translation"])
         res = {
             "rich": {"segments": [{"segment_id": "s1"}]},
             "doc": {"segments": [{"segment_id": "s1", "source_text": "1,5", "target_text": "1.5"}]},
         }
-        hu_en = validator.validate(res, {"source_language": "hu", "target_language": "en"})
+        hu_en = validator.validate_translation(res, {"source_language": "hu", "target_language": "en"})
         self.assertTrue(hu_en["passed"], hu_en)
-        default_en_hu = validator.validate(res, {})
+        default_en_hu = validator.validate_translation(res, {})
         self.assertFalse(default_en_hu["passed"])
         self.assertIn("numeric_mismatch", {i["code"] for i in default_en_hu["issues"]})
 
@@ -345,16 +345,15 @@ class CliTests(unittest.TestCase):
         from core.cli import main as cli_main
 
         with tempfile.TemporaryDirectory() as tmp:
-            project = Path(tmp) / "proj"
-            project.mkdir()
             pdf = Path(tmp) / "sample.pdf"
+            project = pdf.with_suffix("")
             pdf.write_bytes(MINIMAL_PDF)
             original_build_config = cli.build_config
 
             def patched_build_config(args):
                 return {**original_build_config(args), "tex_compiler": fake_tex_compiler}
 
-            base = ["run", "--project", str(project), "--source", str(pdf),
+            base = ["run", str(pdf),
                     "--pdf-mode", "not_requested", "--mock-mode", "--json"]
             with patch("core.cli.build_config", side_effect=patched_build_config):
                 buf = io.StringIO()

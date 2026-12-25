@@ -1,5 +1,5 @@
 from __future__ import annotations
-from core.config import VerificationConfig
+from core.config import RuntimeConfig, VerificationConfig
 from core.errors import BudgetExceededError
 import difflib
 import os
@@ -15,11 +15,12 @@ from core.io_utils import (
 )
 from core.numeric_validation import numeric__values
 from core.phase_helpers import committed_artifact_path
+from core.progress import ProgressCallback, notify_progress
 from core.protocols import VisionProvider
 from core.pre_translation import extract_protected_tokens
 from core.schema import EQUATION_KINDS, kind_group
 from core.text_utils import coverage_key, math_coverage_key, safe_filename_stem
-from core.usage_tracker import invoke_tracked_mapping, run_bounded
+from core.execution import invoke_tracked_mapping, run_bounded
 
 
 def _extract_numbers(text: Any, lang: str = "en") -> list[str]:
@@ -327,8 +328,12 @@ def _math_verification(
 def _verify_with_provider(
     project: Path, config: dict[str, Any], caller: VisionProvider,
     pages: list[dict[str, Any]], expected_source: str, base_failure: dict[str, Any],
+    progress: ProgressCallback | None = None,
 ) -> tuple[str, str, int, list[str], dict[str, Any] | None]:
+    total_pages = len(pages)
+
     def _verify_page(page: dict[str, Any]) -> dict[str, Any]:
+        page_no = int(page.get("page") or 0)
         try:
             response = invoke_tracked_mapping(
                 caller,
@@ -341,10 +346,13 @@ def _verify_with_provider(
         except BudgetExceededError:
             raise
         except Exception as exc:  # noqa: BLE001 - provider failure fails closed
+            notify_progress(progress, f"verification: page {page_no}/{total_pages} failed ({type(exc).__name__})")
             return {"error": "vision_verification_failed", "detail": type(exc).__name__}
         text, region_error = _regions_text(response)
         if region_error:
+            notify_progress(progress, f"verification: page {page_no}/{total_pages} invalid response ({region_error})")
             return {"error": region_error}
+        notify_progress(progress, f"verification: page {page_no}/{total_pages} complete")
         return {"text": text}
 
     results = run_bounded(_verify_page, pages, config.get("provider_max_workers"))
@@ -456,6 +464,7 @@ def _write_lock(
 def verify_and_lock(
     project: Path, out_dir: Path, config: dict[str, Any],
     *, p1_dir: Path | None = None, p3_dir: Path | None = None, p4_dir: Path | None = None,
+    progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     p1_root = Path(p1_dir) if p1_dir is not None else committed_artifact_path(project, "ingest")
     p3_root = Path(p3_dir) if p3_dir is not None else committed_artifact_path(project, "ingest")
@@ -485,14 +494,26 @@ def verify_and_lock(
     verification_dir = out_dir / "verification"
     verification_cfg = VerificationConfig.from_mapping(config)
     cpu_workers = resolve_resource_limits(config)["cpu"]
+    caller: VisionProvider | None = next(
+        (
+            config.get(key)
+            for key in (
+                "verification_vision_caller", "reconstruction_ocr_caller",
+                "ocr_verifier", "reconstruction_verifier",
+            )
+            if callable(config.get(key))
+        ),
+        None,
+    )
     pages, extracted, pdf_error = _native_text_and_pages(
         rec_pdf, verification_dir,
         dpi=verification_cfg.verification_render_dpi,
         cpu_workers=cpu_workers,
-        render_snapshots=callable(config.get("verification_vision_caller")),
+        render_snapshots=callable(caller),
     )
     if pdf_error:
         return {"passed": False, "error": "reconstruction_pdf_unreadable", "missing": [], **base_failure}
+    notify_progress(progress, f"verification: prepared {len(pages)} reconstruction page snapshot(s)")
     model_page_entries = [p for p in model.get("pages", []) if isinstance(p, dict)]
     model_page_count = int(model.get("page_count") or len(model_page_entries))
     if len(pages) != model_page_count:
@@ -504,12 +525,12 @@ def verify_and_lock(
     for index, page_info in enumerate(pages):
         page_info["source_page"] = model_page_numbers[index] if index < len(model_page_numbers) else None
 
-    caller: VisionProvider | None = config.get("verification_vision_caller")
     mock_mode = bool(config.get("mock_mode"))
     method, verified_text, vision_pages, chunks = "independent_vision_ocr", "", 0, []
     if callable(caller):
         method, verified_text, vision_pages, chunks, failure = _verify_with_provider(
             project, config, caller, pages, expected_source, base_failure,
+            progress=progress,
         )
         if failure:
             return failure
@@ -521,10 +542,11 @@ def verify_and_lock(
     min_coverage = 0.90 if method == "independent_vision_ocr" else None
     _missing, _missing_numbers, failure = _check_verification_text(
         pages, ocr_objects, method, verified_text, chunks, expected_source,
-        base_failure, missing_math, source_language=str(config.get("source_language") or "en"),
+        base_failure, missing_math, source_language=RuntimeConfig.from_mapping(config).source_language,
     )
     if failure:
         return failure
+    notify_progress(progress, f"verification: OCR coverage check passed ({vision_pages} page(s))")
     visual_similarity, failure = _check_visual_similarity(src_pdf, rec_pdf, model, config, base_failure)
     if failure:
         return failure

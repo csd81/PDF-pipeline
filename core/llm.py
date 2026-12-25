@@ -9,21 +9,17 @@ from pathlib import Path
 from typing import Any
 
 from core.llm_transport import (
-    DEFAULT_MODEL_PRICING,
+    DEFAULT_MODEL,
+    DEFAULT_PROVIDER,
     PROVIDER_PROFILES,
     ProviderHTTPError,
-    build_chat_completions_payload,
-    build_responses_payload,
     chat,
     compute_cost_usd,
-    parse_chat_completions_output,
-    parse_responses_output,
-    post_json,
     provider_profile,
     resolve_settings,
-    send_request,
 )
 from core.llm_transport import DEFAULT_PROMPT_VERSION as PROMPT_VERSION
+from core.settings import load_settings
 from core.protocols import (
     ProofreadingProvider,
     ReverseTranslationProvider,
@@ -264,12 +260,17 @@ def llm_semantic_evaluator_callable(config: Mapping[str, Any], project: Path | N
 
 def add_provider_args(parser: argparse.ArgumentParser) -> None:
     """Register shared LLM provider, strong-model, and token-limit CLI flags."""
+    settings = load_settings()
+    default_model = str(settings.get("llm_model") or DEFAULT_MODEL)
+    default_provider = str(settings.get("llm_provider") or DEFAULT_PROVIDER)
+    default_tier = str(settings.get("llm_service_tier") or "flex")
+    default_effort = str(settings.get("llm_effort") or "low")
     parser.add_argument(
-        "--model", default=None,
-        help="LLM model name for provider-backed translation/vision/proofreading",
+        "--model", default=default_model,
+        help=f"LLM model name for provider-backed translation/vision/proofreading (default: {default_model})",
     )
     parser.add_argument(
-        "--strong-model", default=None,
+        "--strong-model", default=settings.get("llm_strong_model"),
         help="Optional stronger model for selectively escalating ambiguous/flagged translation blocks",
     )
     parser.add_argument(
@@ -288,7 +289,7 @@ def add_provider_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--base-url", default=None, help="OpenAI-compatible API base URL")
     parser.add_argument(
         "--provider", choices=["openai", "openrouter"], default=None,
-        help="LLM provider backend (default: openai unless --base-url is set)",
+        help=f"LLM provider backend (default: {default_provider} unless --base-url is set)",
     )
     parser.add_argument("--api-key-env", default=None, help="Environment variable holding the API key")
     parser.add_argument(
@@ -297,11 +298,11 @@ def add_provider_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--service-tier", default=None,
-        help="Provider service tier (default: flex for openai; unused for openrouter)",
+        help=f"Provider service tier (default: {default_tier} for openai; unused for openrouter)",
     )
     parser.add_argument(
         "--effort", default=None,
-        help="Reasoning effort (default: low for openai; optional for openrouter)",
+        help=f"Reasoning effort (default: {default_effort} for openai; optional for openrouter)",
     )
     parser.add_argument(
         "--max-output-tokens", "--llm-max-output-tokens", dest="llm_max_output_tokens",
@@ -313,28 +314,58 @@ def build_provider_config(args: argparse.Namespace) -> dict[str, Any]:
     """Build normalized LLM provider configuration keys from parsed CLI args."""
     if getattr(args, "mock_mode", False):
         return {}
+    settings = load_settings()
     config: dict[str, Any] = {}
-    base_url = getattr(args, "base_url", None)
+    raw_base_url = getattr(args, "base_url", None)
+    raw_provider = getattr(args, "provider", None)
+    settings_provider = str(settings.get("llm_provider") or DEFAULT_PROVIDER)
+    if raw_provider:
+        provider = raw_provider
+    elif raw_base_url:
+        provider = "openai-compatible"
+    else:
+        provider = settings_provider
+    same_as_settings_provider = provider == settings_provider
+    profile = provider_profile(provider)
+    settings_base_url = (
+        str(settings.get("llm_base_url") or "") if same_as_settings_provider else ""
+    )
+    base_url = raw_base_url if raw_base_url is not None else settings_base_url
     if base_url:
         config["llm_base_url"] = base_url
-    raw_provider = getattr(args, "provider", None)
-    provider = raw_provider or ("openai-compatible" if base_url else "openai")
-    profile = provider_profile(provider)
-    main_api_key_env = getattr(args, "api_key_env", None) or profile.get("api_key_env") or ""
-    main_api = getattr(args, "api", None) or profile.get("api") or "chat"
+    main_api_key_env = (
+        getattr(args, "api_key_env", None)
+        or (str(settings.get("llm_api_key_env") or "") if same_as_settings_provider else "")
+        or profile.get("api_key_env") or ""
+    )
+    main_api = (
+        getattr(args, "api", None)
+        or (str(settings.get("llm_api") or "") if same_as_settings_provider else "")
+        or profile.get("api") or "chat"
+    )
     main_base_url = base_url or profile.get("base_url") or ""
 
     model = getattr(args, "model", None)
+    if model is None:
+        model = settings.get("llm_model") or DEFAULT_MODEL
     if model:
         config["llm_model"] = model
 
     strong_model = getattr(args, "strong_model", None)
+    if strong_model is None:
+        strong_model = settings.get("llm_strong_model") or ""
     if strong_model:
         config["llm_strong_model"] = strong_model
-        strong_provider_arg = getattr(args, "strong_provider", None)
-        strong_base_url = getattr(args, "strong_base_url", None)
-        strong_key_env = getattr(args, "strong_api_key_env", None)
-        strong_api = getattr(args, "strong_api", None)
+        strong_provider_arg = (
+            getattr(args, "strong_provider", None) or settings.get("llm_strong_provider")
+        )
+        strong_base_url = (
+            getattr(args, "strong_base_url", None) or settings.get("llm_strong_base_url")
+        )
+        strong_key_env = (
+            getattr(args, "strong_api_key_env", None) or settings.get("llm_strong_api_key_env")
+        )
+        strong_api = getattr(args, "strong_api", None) or settings.get("llm_strong_api")
         if strong_provider_arg or strong_base_url or strong_key_env or strong_api:
             strong_provider = strong_provider_arg or provider
             strong_profile = provider_profile(strong_provider)
@@ -370,15 +401,21 @@ def build_provider_config(args: argparse.Namespace) -> dict[str, Any]:
             config["llm_api_key_env"] = main_api_key_env
         api = main_api
         config["llm_api"] = api
+        settings_tier = (
+            str(settings.get("llm_service_tier") or "") if same_as_settings_provider else ""
+        )
+        settings_effort = (
+            str(settings.get("llm_effort") or "") if same_as_settings_provider else ""
+        )
         if service_tier_arg is not None:
             service_tier = service_tier_arg
         elif api == "responses":
-            service_tier = profile.get("service_tier")
+            service_tier = settings_tier or profile.get("service_tier")
         else:
             service_tier = ""
         if service_tier:
             config["llm_service_tier"] = service_tier
-        effort = effort_arg if effort_arg is not None else profile.get("effort")
+        effort = effort_arg if effort_arg is not None else (settings_effort or profile.get("effort"))
         if effort:
             config["llm_effort"] = effort
     else:
@@ -388,17 +425,37 @@ def build_provider_config(args: argparse.Namespace) -> dict[str, Any]:
             config["llm_effort"] = effort_arg
 
     max_tokens = getattr(args, "llm_max_output_tokens", None)
+    if max_tokens is None:
+        max_tokens = settings.get("llm_max_output_tokens")
     if max_tokens is not None:
         config["llm_max_output_tokens"] = max_tokens
     return config
+
+
+def normalize_provider_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Promote llm_strong_* settings to primary llm_* keys when llm_model is omitted."""
+    normalized = dict(config)
+    if not normalized.get("llm_model") and normalized.get("llm_strong_model"):
+        normalized["llm_model"] = normalized["llm_strong_model"]
+        for strong_key, target_key in (
+            ("llm_strong_provider", "llm_provider"),
+            ("llm_strong_base_url", "llm_base_url"),
+            ("llm_strong_api_key_env", "llm_api_key_env"),
+            ("llm_strong_api", "llm_api"),
+        ):
+            if normalized.get(strong_key):
+                normalized[target_key] = normalized[strong_key]
+    return normalized
 
 
 def build_provider_callables(config: Mapping[str, Any], project: Path | None = None) -> dict[str, Callable[..., Any]]:
     """Return phase provider callables when an LLM model is configured."""
     if config.get("mock_mode"):
         return {}
-    if not resolve_settings(config)["model"]:
+    effective = normalize_provider_config(config)
+    if not resolve_settings(effective)["model"]:
         return {}
+    config = effective
     provider = str(config.get("llm_provider") or "").strip().lower()
     api_surface = str(config.get("llm_api") or "").strip().lower()
     text_config: Mapping[str, Any] = config
@@ -446,19 +503,13 @@ def build_provider_callables(config: Mapping[str, Any], project: Path | None = N
     return providers
 
 
-# Backwards-compatible private aliases used by tests and legacy callers.
-_settings = resolve_settings
-_post_json = post_json
-_responses_payload = build_responses_payload
-_parse_responses = parse_responses_output
-_chat_completions_payload = build_chat_completions_payload
-_parse_chat_completions = parse_chat_completions_output
-_send_request = send_request
+# Retained for existing regression tests importing _cost_usd directly.
 _cost_usd = compute_cost_usd
-_DEFAULT_MODEL_PRICING = DEFAULT_MODEL_PRICING
 
 
 __all__ = [
+    "DEFAULT_MODEL",
+    "DEFAULT_PROVIDER",
     "GLOSSARY_SYSTEM",
     "PROMPT_VERSION",
     "PROOFREAD_SYSTEM",
@@ -478,5 +529,6 @@ __all__ = [
     "llm_semantic_evaluator_callable",
     "llm_translate_callable",
     "llm_vision_callable",
+    "normalize_provider_config",
     "provider_profile",
 ]

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from quality.models import (
     Decision,
-    DiagnosticScores,
     QualityReport,
     RepairState,
     SegmentQualitySummary,
@@ -127,7 +126,6 @@ def build_quality_report(
     policy: QualityPolicy,
     chapter_id: str | None = None,
     validation_complete: bool = True,
-    diagnostics: DiagnosticScores | None = None,
     repair_state: RepairState | None = None,
 ) -> QualityReport:
     state = repair_state or RepairState()
@@ -149,6 +147,5 @@ def build_quality_report(
         decision=decision,
         decision_reasons=reasons,
         validation_complete=validation_complete,
-        diagnostics=diagnostics,
         repair_state=state,
     )

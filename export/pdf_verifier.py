@@ -14,7 +14,7 @@ from quality import MISSING_GLYPH_CHARS
 from core.schema import kind_group
 from core.tex_utils import MATH_SYMBOL_RE
 from core.text_utils import coverage_key, fuzzy_coverage_contains, math_coverage_key
-from core.usage_tracker import run_bounded
+from core.execution import run_bounded
 
 def _inspect_single_pdf_page(pdf_path: Path, page_index: int) -> tuple[str, list[str], int, set[str]]:
     import pymupdf

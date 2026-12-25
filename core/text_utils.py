@@ -1,4 +1,4 @@
-"""Shared text, number, math, chapter-pair, and file-lock primitives.
+"""Shared text, number, math, and chapter-pair primitives.
 
 Shared deterministic text helpers with no phase-package dependencies.
 """
@@ -8,11 +8,8 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
-from pathlib import Path
 from typing import Any
 
-from core.concurrency import locked_path
 from core.numeric_validation import numeric__canonical as canonical_number
 
 MATH_SPAN_RE = re.compile(
@@ -34,6 +31,30 @@ NEG_HU_RE = re.compile(
     re.IGNORECASE,
 )
 DELIM_TOKENS = frozenset({"**", "*", "__", "_", "~~", "![", "[", "]"})
+
+
+_LIGATURE_MAP: dict[str, str] = {
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+    "\ufb05": "st",
+    "\ufb06": "st",
+}
+
+
+def sanitize_text(text: Any) -> str:
+    """Normalize typographic ligatures and drop TeX-invalid control characters."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    normalized = "".join(_LIGATURE_MAP.get(ch, ch) for ch in raw)
+    return "".join(
+        ch for ch in normalized
+        if ch in "\n\t"
+        or (ord(ch) >= 32 and ord(ch) != 127 and not 0x80 <= ord(ch) <= 0x9F)
+    )
 
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 _MARK_RE = re.compile(r"@(\d+)@")
@@ -251,6 +272,17 @@ def slugify(text: Any, used: dict[str, int] | None = None) -> str:
     return base if count == 0 else f"{base}-{count + 1}"
 
 
+def broken_toc_anchors(text: str) -> list[str]:
+    """Return any Markdown TOC anchor targets (#slug) lacking a matching heading."""
+    anchors: set[str] = set()
+    used_slugs: dict[str, int] = {}
+    for line in text.splitlines():
+        match = HEADING_RE.match(line)
+        if match:
+            anchors.add(slugify(match.group(2), used_slugs))
+    return [target for target in TOC_LINK_RE.findall(text) if target not in anchors]
+
+
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -309,15 +341,6 @@ def word_tokens(
         tokens = [token for token in tokens if token not in blocked]
     return tokens
 
-
-
-@contextmanager
-def file_lock(path: Path | str, *, nonblocking: bool = False) -> Iterator[None]:
-    """Delegate file locking to core.concurrency.locked_path (SSOT)."""
-    if nonblocking:
-        raise ValueError("nonblocking file_lock is not supported by locked_path")
-    with locked_path(path):
-        yield None
 
 
 _LATEX_MATH_COMMANDS: dict[str, str] = {
@@ -387,13 +410,6 @@ def fuzzy_coverage_contains(key: str, text: str, min_coverage: float = 0.95) -> 
     return sum(block.size for block in blocks) / len(key) >= min_coverage
 
 
-def text_is_covered(source_text: Any, extracted_text: Any) -> bool:
-    key = coverage_key(source_text)
-    if not key:
-        return True
-    return key in coverage_key(extracted_text)
-
-
 __all__ = [
     "DELIM_TOKENS",
     "FORBIDDEN_MARKDOWN_MARKERS",
@@ -403,20 +419,20 @@ __all__ = [
     "NEG_EN_RE",
     "latex_math_to_plain",
     "math_coverage_key",
+    "broken_toc_anchors",
     "NEG_HU_RE",
     "canonical_number",
     "coverage_key",
-    "file_lock",
     "fold_accents",
     "fuzzy_coverage_contains",
     "is_delim_token",
-    "text_is_covered",
     "token_overlap_ratio",
     "iter_markdown_lines",
     "markers_ok",
     "markers_ok_masked",
     "alnum_tokens",
     "safe_filename_stem",
+    "sanitize_text",
     "slugify",
     "markers_sequence_ok",
     "norm_whitespace",

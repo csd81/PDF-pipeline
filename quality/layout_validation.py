@@ -549,13 +549,6 @@ class LayoutValidator:
             ("Adjustable layout defect(s) detected; retry layout.",),
         )
 
-    def propose_adjustments(
-        self,
-        snapshot: RenderedDocumentSnapshot,
-        policy: QualityPolicy,
-    ) -> tuple[LayoutAdjustmentProposal, ...]:
-        """Return only the layout adjustment proposals for a snapshot."""
-        return self.validate_snapshot(snapshot, policy).adjustments
 
 
 __all__ = [

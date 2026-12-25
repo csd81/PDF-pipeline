@@ -131,6 +131,10 @@ class TestMultiFormatIngestAndUpload(unittest.TestCase):
                     time.sleep(0.05)
 
                 self.assertEqual(final_job["status"], "ready_for_review", final_job)
+                upload_logs = "\n".join(final_job.get("logs") or [])
+                self.assertIn("Reading digital DOCX document", upload_logs)
+                self.assertIn("translate: Prepared", upload_logs)
+                self.assertIn("Prose translation:", upload_logs)
 
                 # Server automatically switched to the newly drafted workspace queue!
                 with urlrequest.urlopen(f"{base}/api/queue") as resp:

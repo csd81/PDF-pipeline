@@ -4,8 +4,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from core.config import RuntimeConfig
 from core.execution import invoke_tracked_callable, run_bounded
-from core.learned_memory import load_learned_examples, retrieve_central_few_shot
+from core.learned_memory import retrieve_central_few_shot
 from core.terminology_loader import terminology_hints
 from core.text_utils import alnum_tokens
 from ui.validator_api import validate_candidate_text
@@ -19,7 +20,7 @@ def redraft_item(
     alignment_id: str,
     translator_fn: Callable[..., Any],
     *,
-    max_examples: int = 3,
+    max_examples: int = RuntimeConfig.few_shot_max_examples,
     candidate_label: str = "Live Redraft (KB)",
     config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -32,12 +33,10 @@ def redraft_item(
     kb_glossary = terminology_hints({"terminology_dir": str(term_dir)})
     merged_glossary = {**kb_glossary, **dict(item.get("glossary_hits") or {})}
 
-    learned = load_learned_examples(store.knowledge_db.learned_jsonl)
     few_shot = retrieve_central_few_shot(
         item["source_text"],
         store=store.knowledge_db.memory_store,
         max_examples=max_examples,
-        fallback_examples=learned,
     )
 
     seg_payload = {
