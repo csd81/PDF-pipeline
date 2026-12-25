@@ -1,11 +1,11 @@
-"""SegmentValidatorHook adapter bridging p0_core.semantic_qa into p0_core.quality."""
+"""SegmentValidatorHook adapter bridging core.semantic_qa into quality."""
 from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
 
-from p0_core.quality.models import Category, Detector, QualityIssue, Severity
-from p0_core.semantic_qa import evaluate_semantic_qa
+from quality.models import Category, Detector, QualityIssue, Severity
+from core.semantic_qa import evaluate_semantic_qa
 
 _HEURISTIC_CODES = frozenset({
     "semantic_negation_mismatch",
@@ -38,7 +38,7 @@ _SEVERITY_MAP: dict[str, Severity] = {
 
 
 class SemanticQAHook:
-    """Adapter exposing p0_core.semantic_qa.evaluate_semantic_qa as a SegmentValidatorHook."""
+    """Adapter exposing core.semantic_qa.evaluate_semantic_qa as a SegmentValidatorHook."""
 
     def __init__(
         self,

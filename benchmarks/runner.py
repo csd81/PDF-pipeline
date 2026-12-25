@@ -13,10 +13,10 @@ from benchmarks.cache import BenchmarkCache
 from benchmarks.metrics import compute_metrics, diff_reports, format_markdown_report
 from benchmarks.schema import BenchmarkReport, load_dataset, validate_dataset
 from benchmarks.sweep import sweep_policy_thresholds
-from p0_core.llm import SEMANTIC_JUDGE_SYSTEM, build_provider_callables
+from core.llm import SEMANTIC_JUDGE_SYSTEM, build_provider_callables
 
 DEFAULT_DATASET_DIR = Path(__file__).resolve().parent / "dataset"
-DEFAULT_CACHE_PATH = Path(__file__).resolve().parent / "reports" / "cache.sqlite3"
+DEFAULT_CACHE_PATH = Path(__file__).resolve().parent / "reports" / "cache.json"
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -60,8 +60,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         cache=cache,
         model_id=model_id,
         prompt_hash=prompt_hash,
-        analyzer_backend=getattr(args, "analyzer", "auto"),
-        huspacy_model=getattr(args, "huspacy_model", "hu_core_news_lg"),
+        analyzer_backend=getattr(args, "analyzer", "deterministic"),
     )
     results = tuple(
         adapter.evaluate_case(
@@ -138,13 +137,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument(
         "--analyzer",
         choices=("auto", "huspacy", "deterministic"),
-        default="auto",
-        help="Hungarian morphological analyzer backend (default: auto).",
-    )
-    p_eval.add_argument(
-        "--huspacy-model",
-        default="hu_core_news_lg",
-        help="HuSpaCy model name when --analyzer is auto or huspacy.",
+        default="deterministic",
+        help="Hungarian morphological analyzer backend (always offline deterministic).",
     )
     p_eval.set_defaults(func=_cmd_eval)
 

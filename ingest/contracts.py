@@ -1,0 +1,50 @@
+"""Phase identity and configuration keys participating in resume fingerprints."""
+from core.config import (
+    BUDGET_CONFIG_KEYS,
+    LLM_CONFIG_KEYS,
+    PROVIDER_CONFIG_KEYS,
+    VERIFICATION_CONFIG_KEYS,
+)
+
+PHASE = "ingest"
+CONFIG_KEYS: tuple[str, ...] = tuple(
+    dict.fromkeys((
+        "source_document",
+        "source_pdf",
+        "source_document_path",
+        "source_pdf_path",
+        "source",
+        "source_path",
+        "source_format",
+        "strict_source_lock",
+        "pdf_password",
+        "source_language",
+        "target_language",
+        "vision_caller",
+        "vision_verifier",
+        "verification_vision_caller",
+        "render_dpi",
+        "always_render_snapshots",
+        "mock_mode",
+        "llm_vision_prompt_version",
+        "llm_verification_prompt_version",
+        "min_visual_reconcile_area_ratio",
+        "min_visual_similarity",
+        "visual_similarity_width",
+        "verification_render_dpi",
+        "tex_compiler",
+        "tex_engine",
+        "tex_timeout_s",
+        "min_free_disk_bytes",
+        "reconstruction_ocr_caller",
+        "ocr_verifier",
+        "reconstruction_verifier",
+        "provider_max_workers",
+        "cpu_max_workers",
+        "pages",
+        *VERIFICATION_CONFIG_KEYS,
+        *PROVIDER_CONFIG_KEYS,
+        *BUDGET_CONFIG_KEYS,
+        *LLM_CONFIG_KEYS,
+    ))
+)

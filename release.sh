@@ -31,10 +31,10 @@ find . \( -path '*/.*' \
   -exec head -n -0 {} + > "$ARCHIVE_PATH"
 
 find ./tests -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_tests.txt"
-find ./p0* -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_core.txt"
-find ./p[1-9]* -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_phases.txt"
-find ./b* -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_bench.txt"
-find ./r* -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_UI.txt"
+find ./core ./quality ./terminology -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_core.txt"
+find ./ingest ./translate ./export -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_phases.txt"
+#find ./benchmarks -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_bench.txt"
+find ./ui -name '__pycache__' -prune -o -type f -exec head -n -0 {} + > "${TIMESTAMP}_UI.txt"
 
 
 echo "Cleaned and archived to: $ARCHIVE_PATH"

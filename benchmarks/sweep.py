@@ -7,16 +7,16 @@ from typing import Any
 
 from benchmarks.metrics import compute_metrics
 from benchmarks.schema import CaseRunResult, RecordedIssue, to_coarse_decision
-from p0_core.quality.models import (
+from quality.models import (
     Category,
     Detector,
     MergedQualityIssue,
     QualityIssue,
     Severity,
 )
-from p0_core.quality.policy import QualityPolicy
-from p0_core.quality.routing import decide_route
-from p0_core.quality.scoring import score_issues
+from quality.policy import QualityPolicy
+from quality.routing import decide_route
+from quality.scoring import score_issues
 
 
 @dataclass(frozen=True, slots=True)

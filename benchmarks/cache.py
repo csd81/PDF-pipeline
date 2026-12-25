@@ -1,13 +1,13 @@
-"""SQLite cache for benchmark case evaluations (zero-cost re-runs & sweeps)."""
+"""JSON-file cache for benchmark case evaluations (zero-dependency re-runs & sweeps)."""
 from __future__ import annotations
 
 import hashlib
-import json
-import sqlite3
-from collections.abc import Iterator
-from contextlib import contextmanager
+import time
 from pathlib import Path
 from typing import Any
+
+from core.concurrency import locked_path
+from core.io_utils import read_json, write_json
 
 
 def compute_cache_key(
@@ -28,54 +28,45 @@ def compute_cache_key(
 
 
 class BenchmarkCache:
-    """Persistent SQLite key-value store for serialized CaseRunResult payloads."""
+    """Persistent JSON dictionary cache for serialized CaseRunResult payloads."""
 
     def __init__(self, db_path: Path | str) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS benchmark_cache (
-                    cache_key TEXT PRIMARY KEY,
-                    payload_json TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self._db_path)
+    def _load(self) -> dict[str, Any]:
+        if not self._db_path.is_file():
+            return {}
         try:
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+            data = read_json(self._db_path)
+        except (OSError, ValueError):
+            return {}
+        return dict(data) if isinstance(data, dict) else {}
+
+    def _save(self, data: dict[str, Any]) -> None:
+        write_json(self._db_path, data, compact=True)
 
     def get(self, cache_key: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT payload_json FROM benchmark_cache WHERE cache_key = ?",
-                (cache_key,),
-            ).fetchone()
-        if row is None:
-            return None
-        return json.loads(row[0])
+        entry = self._load().get(cache_key)
+        if isinstance(entry, dict) and isinstance(entry.get("payload"), dict):
+            return entry["payload"]
+        return None
 
     def put(self, cache_key: str, payload: dict[str, Any]) -> None:
-        serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO benchmark_cache (cache_key, payload_json)
-                VALUES (?, ?)
-                ON CONFLICT(cache_key) DO UPDATE SET payload_json = excluded.payload_json
-                """,
-                (cache_key, serialized),
-            )
+        with locked_path(self._db_path):
+            data = self._load()
+            data[cache_key] = {
+                "payload": payload,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            self._save(data)
 
     def clear(self) -> int:
-        with self._connect() as conn:
-            cursor = conn.execute("DELETE FROM benchmark_cache")
-            return cursor.rowcount
+        with locked_path(self._db_path):
+            data = self._load()
+            count = len(data)
+            if count:
+                self._save({})
+            elif not self._db_path.exists():
+                self._save({})
+            return count

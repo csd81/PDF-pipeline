@@ -7,7 +7,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from p0_core.quality.models import Category, Decision, Detector, Severity
+from quality.models import Category, Decision, Detector, Severity
 
 VALID_BUCKETS = frozenset({
     "gold_clean",

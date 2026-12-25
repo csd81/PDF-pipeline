@@ -1,4 +1,4 @@
-"""Thin DIP adapter bridging benchmark cases to p0_core.quality and optional semantic/repair hooks."""
+"""Thin DIP adapter bridging benchmark cases to quality and optional semantic/repair hooks."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -13,7 +13,7 @@ from benchmarks.schema import (
     to_coarse_decision,
 )
 from benchmarks.semantic_hook import SemanticQAHook
-from p0_core.quality import (
+from quality import (
     ChapterConsistencyAnalyzer,
     LinguisticValidator,
     MathValidator,
@@ -27,11 +27,11 @@ from p0_core.quality import (
     StructuralValidator,
     TerminologyValidator,
 )
-from p0_core.quality.evaluator import count_source_words
-from p0_core.quality.models import MergedQualityIssue
-from p0_core.quality.policy import policy_digest
-from p0_core.quality_adapter import resolve_hungarian_analyzer as _resolve_analyzer
-from p0_core.terminology_loader import load_knowledge_base
+from quality.evaluator import count_source_words
+from quality.models import MergedQualityIssue
+from quality.policy import policy_digest
+from core.quality_adapter import resolve_hungarian_analyzer as _resolve_analyzer
+from core.terminology_loader import load_knowledge_base
 
 
 def resolve_hungarian_analyzer(
@@ -40,8 +40,7 @@ def resolve_hungarian_analyzer(
 ) -> tuple[MorphologicalAnalyzer, str]:
     """Resolve and cache the Hungarian analyzer via the shared production resolver.
 
-    ``backend`` is one of ``auto`` (try HuSpaCy, fall back to deterministic),
-    ``huspacy`` (require HuSpaCy), or ``deterministic`` (offline suffix stripper).
+    ``backend`` is validated for compatibility; retrieval is always the offline deterministic analyzer.
     Returns ``(analyzer, analyzer_id)`` where ``analyzer_id`` is safe for cache keys.
     """
     return _resolve_analyzer(str(backend or "auto"), model_name)
@@ -92,7 +91,7 @@ def _to_recorded(issue: MergedQualityIssue | QualityIssue) -> RecordedIssue:
 
 
 class QualityEngineAdapter:
-    """Runs BenchmarkCase instances through p0_core.quality.QualityEvaluator."""
+    """Runs BenchmarkCase instances through quality.QualityEvaluator."""
 
     def __init__(
         self,
@@ -104,8 +103,7 @@ class QualityEngineAdapter:
         cache: BenchmarkCache | None = None,
         model_id: str = "deterministic",
         prompt_hash: str = "none",
-        analyzer_backend: str = "auto",
-        huspacy_model: str = "hu_core_news_lg",
+        analyzer_backend: str = "deterministic",
     ) -> None:
         self._policy = policy or QualityPolicy()
         self._config = dict(config or {})
@@ -117,7 +115,6 @@ class QualityEngineAdapter:
         self._kb = load_knowledge_base(self._config)
         self._analyzer, self._analyzer_id = resolve_hungarian_analyzer(
             backend=analyzer_backend,
-            model_name=huspacy_model,
         )
 
     @property

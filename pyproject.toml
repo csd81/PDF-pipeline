@@ -17,13 +17,13 @@ dependencies = [
 test = ["pytest>=7"]
 
 [project.scripts]
-pdf-pipeline = "p0_core.cli:main"
+pdf-pipeline = "core.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["p0_core*", "p1_extract*", "p2_vision*", "p3_document*", "p4_reconstruct*", "p5_verify*", "p6_translate*", "p7_figures*", "p8_proofread*", "p9_export*"]
+include = ["core*", "quality*", "terminology*", "ingest*", "translate*", "export*", "ui*", "benchmarks*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.setuptools.package-data]
-p0_core = ["terminology/*.tsv"]
+terminology = ["*.tsv"]
