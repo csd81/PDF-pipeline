@@ -147,6 +147,157 @@ class TestMultiFormatIngestAndUpload(unittest.TestCase):
                 thread.join(timeout=2)
 
 
+    def test_http_new_empty_project_then_upload_into_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws_dir = tmp_path / "workspaces"
+            server = create_server(
+                None,
+                kb_dir=tmp_path / "kb",
+                workspaces_dir=ws_dir,
+                pipeline_config={"mock_mode": True},
+                host="127.0.0.1",
+                port=0,
+            )
+            thread = threading.Thread(target=lambda s=server: s.serve_forever(poll_interval=0.01), daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                def post(path: str, payload: dict[str, object]) -> dict[str, object]:
+                    req = urlrequest.Request(
+                        f"{base}{path}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlrequest.urlopen(req) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                created = post("/api/new-project", {"name": "My New Project"})
+                self.assertTrue(created["created"])
+                project = Path(created["project"])
+                self.assertEqual(project, (ws_dir / "My_New_Project").resolve())
+                self.assertTrue((project / "project").is_dir())
+                self.assertTrue((project / "uploads").is_dir())
+                self.assertEqual(server.store.project, project)
+                with urlrequest.urlopen(f"{base}/api/queue") as resp:
+                    queue = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(queue["workspace_loaded"])
+                self.assertEqual(queue["total"], 0)
+
+                # Duplicate names fail closed.
+                with self.assertRaises(urlrequest.HTTPError) as ctx:
+                    post("/api/new-project", {"name": "My New Project"})
+                self.assertEqual(ctx.exception.code, 409)
+
+                # Uploading while the empty project is open adds a source to it.
+                content = base64.b64encode(b"# Hello\n\nRegularization works.\n").decode("ascii")
+                req = urlrequest.Request(
+                    f"{base}/api/upload",
+                    data=json.dumps({"filename": "chapter.md", "content_base64": content}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlrequest.urlopen(req) as resp:
+                    job = json.loads(resp.read().decode("utf-8"))
+                deadline = time.monotonic() + 10.0
+                final = job
+                while time.monotonic() < deadline:
+                    with urlrequest.urlopen(f"{base}/api/job/{job['job_id']}") as resp:
+                        final = json.loads(resp.read().decode("utf-8"))
+                    if final["status"] in {"ready_for_review", "failed"}:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(final["status"], "ready_for_review", final)
+                self.assertEqual(final["mode"], "add")
+                self.assertEqual(Path(final["workspace"]), project)
+                self.assertTrue((project / "uploads" / "chapter.md").is_file())
+
+                # Re-uploading the exact same content to the project is rejected.
+                req_dup = urlrequest.Request(
+                    f"{base}/api/upload",
+                    data=json.dumps({"filename": "chapter_copy.md", "content_base64": content}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urlrequest.HTTPError) as dup_ctx:
+                    urlrequest.urlopen(req_dup)
+                self.assertEqual(dup_ctx.exception.code, 400)
+                self.assertEqual(sorted(p.name for p in (project / "uploads").iterdir()), ["chapter.md"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_http_multi_file_upload_and_add_files_to_open_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            kb_dir = tmp_path / "kb"
+            ws_dir = tmp_path / "workspaces"
+            server = create_server(
+                None,
+                kb_dir=kb_dir,
+                workspaces_dir=ws_dir,
+                pipeline_config={"mock_mode": True},
+                host="127.0.0.1",
+                port=0,
+            )
+            thread = threading.Thread(target=lambda s=server: s.serve_forever(poll_interval=0.01), daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+
+            def upload_and_wait(payload: dict[str, object]) -> dict[str, object]:
+                req = urlrequest.Request(
+                    f"{base}/api/upload",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlrequest.urlopen(req) as resp:
+                    self.assertEqual(resp.status, 202)
+                    job = json.loads(resp.read().decode("utf-8"))
+                deadline = time.monotonic() + 10.0
+                final = job
+                while time.monotonic() < deadline:
+                    with urlrequest.urlopen(f"{base}/api/job/{job['job_id']}") as resp:
+                        final = json.loads(resp.read().decode("utf-8"))
+                    if final["status"] in {"ready_for_review", "failed"}:
+                        break
+                    time.sleep(0.05)
+                return final
+
+            try:
+                first = base64.b64encode(b"# First\n\nRegularization reduces variance.\n").decode("ascii")
+                second = base64.b64encode(b"# Second\n\nThe model uses 16 GB of memory.\n").decode("ascii")
+                final = upload_and_wait({"files": [
+                    {"filename": "a.md", "content_base64": first},
+                    {"filename": "b.md", "content_base64": second},
+                ]})
+                self.assertEqual(final["status"], "ready_for_review", final)
+                self.assertEqual(final["mode"], "new")
+                workspace = Path(final["workspace"])
+                self.assertEqual(workspace.parent, ws_dir.resolve())
+                self.assertEqual(sorted(p.name for p in (workspace / "uploads").iterdir()), ["a.md", "b.md"])
+                model = json.loads((workspace / "project/artifacts/ingest/document_model.json").read_text(encoding="utf-8"))
+                self.assertEqual(model["page_count"], 2)
+                self.assertEqual([item["filename"] for item in model["source_files"]], ["a.md", "b.md"])
+                self.assertEqual(server.store.project, workspace)
+
+                third = base64.b64encode(b"# Third\n\nDropout reduces overfitting.\n").decode("ascii")
+                added = upload_and_wait({"filename": "c.md", "content_base64": third})
+                self.assertEqual(added["status"], "ready_for_review", added)
+                self.assertEqual(added["mode"], "add")
+                self.assertEqual(Path(added["workspace"]), workspace)
+                self.assertEqual(server.store.project, workspace)
+                self.assertEqual(sorted(p.name for p in (workspace / "uploads").iterdir()), ["a.md", "b.md", "c.md"])
+                model2 = json.loads((workspace / "project/artifacts/ingest/document_model.json").read_text(encoding="utf-8"))
+                self.assertEqual(model2["page_count"], 3)
+                self.assertEqual([item["filename"] for item in model2["source_files"]], ["a.md", "b.md", "c.md"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
     def test_protected_code_and_equation_segments_are_not_sent_to_translator(self) -> None:
         from translate.translation_implementation import _build_segments
 

@@ -297,6 +297,14 @@ def validate_phase_config(phase: str, config: Any) -> list[dict[str, Any]]:
             issues.append({"code": "config_not_callable", "key": key})
     if "glossary" in config and config["glossary"] is not None and not isinstance(config["glossary"], Mapping):
         issues.append({"code": "invalid_glossary_config"})
+    if "source_documents" in config and config["source_documents"] is not None:
+        raw_sources = config["source_documents"]
+        if (
+            not isinstance(raw_sources, (list, tuple))
+            or not raw_sources
+            or any(not isinstance(item, (str, Path)) or not str(item).strip() for item in raw_sources)
+        ):
+            issues.append({"code": "invalid_source_documents"})
     if "pages" in config and config["pages"] is not None:
         try:
             parsed_pages = parse_page_selection(config["pages"])

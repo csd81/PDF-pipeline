@@ -230,6 +230,7 @@ def _looks_like_target_language(text: str, target_lang: str) -> bool:
 def _build_segments(
     rich: dict[str, Any], pre_analysis: dict[str, Any], decisions: dict[str, str],
     translator: TranslationProvider | None, config: dict[str, Any], target_lang: str,
+    *, project_bitext: dict[str, str] | None = None,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
            list[str | None], list[tuple[int, dict[str, Any]]],
            list[tuple[int, dict[str, Any], list[list[str]]]], bool]:
@@ -267,6 +268,13 @@ def _build_segments(
             enriched_seg["classification"] = "protected"
         elif seg_meta.get("classification") == "protected":
             targets.append(src)
+        elif (
+            project_bitext
+            and not rows
+            and _normalize_bitext_source(src) in project_bitext
+        ):
+            targets.append(project_bitext[_normalize_bitext_source(src)])
+            enriched_seg["bitext_reused"] = True
         elif rows and (callable(translator) or mock_mode):
             targets.append(None)
             table_pending.append((len(items) - 1, enriched_seg, rows))
@@ -835,37 +843,24 @@ def _run_escalation_rounds(
     dict[str, str],
     list[tuple[str, str, str, str]],
 ]:
-    """Run semantic QA + optional strong-model escalation rounds."""
+    """Run semantic QA + one optional strong-model escalation pass."""
     pending_ids = {str(enriched.get("segment_id") or "") for _index, enriched in pending}
     enriched_by_id = {str(enriched.get("segment_id") or ""): enriched for _index, enriched in pending}
     escalation_fn = config.get("escalation_translator") or config.get("strong_translator")
     fallback_mode = str(config.get("human_review_fallback") or "human").strip().lower() == "strong"
-    max_rounds = 3 if fallback_mode else 1
 
-    semantic_qa: dict[str, Any] | None = None
-    flags: dict[str, list[str]] = {}
-    previous_flags: set[str] = set()
-    all_fallback_decisions: dict[str, str] = {}
-    all_wins: list[tuple[str, str, str, str]] = []
-
-    for attempt in range(max_rounds):
-        translated, semantic_qa, fallback_round, round_wins = _escalate_ambiguous(
-            translated, pending_ids, enriched_by_id, glossary, base_decisions, project, config,
-            source_lang, target_lang, escalation_fn, fallback_mode=fallback_mode,
-            extra_flag_ids=previous_flags, candidates_by_id=candidates_by_id, stats=stats,
-        )
-        if round_wins:
-            all_wins.extend(round_wins)
-        if fallback_round:
-            all_fallback_decisions.update(fallback_round)
-        flags = _unresolved_flags(
-            translated, pending_ids, enriched_by_id, semantic_qa, glossary, base_decisions,
-            config, source_lang, target_lang,
-        )
-        if not flags or not fallback_mode or not fallback_round or attempt + 1 >= max_rounds:
-            break
-        previous_flags = set(flags)
-    return translated, semantic_qa, flags, all_fallback_decisions, all_wins
+    # Each flagged segment is sent to the strong model at most once per run;
+    # never loop retries through the expensive strong escalation path.
+    translated, semantic_qa, fallback_round, round_wins = _escalate_ambiguous(
+        translated, pending_ids, enriched_by_id, glossary, base_decisions, project, config,
+        source_lang, target_lang, escalation_fn, fallback_mode=fallback_mode,
+        candidates_by_id=candidates_by_id, stats=stats,
+    )
+    flags = _unresolved_flags(
+        translated, pending_ids, enriched_by_id, semantic_qa, glossary, base_decisions,
+        config, source_lang, target_lang,
+    )
+    return translated, semantic_qa, flags, dict(fallback_round), list(round_wins)
 
 
 def _write_human_review(
@@ -874,7 +869,9 @@ def _write_human_review(
 ) -> Path | None:
     import csv
     from pipeline.decisions import review_tsv_file
-    from pipeline.review_tsv import align_sentences, review_tsv_path, write_review_tsv
+    from pipeline.review_tsv import (
+        align_sentences, build_review_rows, review_tsv_path, write_review_tsv,
+    )
 
     path = review_tsv_path(project)
     configured = review_tsv_file(project, config or {})
@@ -905,20 +902,26 @@ def _write_human_review(
         ]
         if not missing:
             return path
+        cfg = config or {}
+        rt = RuntimeConfig.from_mapping(cfg)
+        missing_rows = build_review_rows(
+            missing, "translate", statuses,
+            source_language=rt.source_language,
+            target_language=rt.target_language,
+            terminology_dir=cfg.get("terminology_dir"),
+        )
         with path.open("a", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-            for seg in missing:
-                sid = seg["segment_id"]
-                status, comment = statuses.get(sid, ("needs_review", ""))
-                for row in align_sentences(seg):
-                    writer.writerow([
-                        row["alignment_id"], row["source_object_ids"],
-                        seg.get("page", ""), seg.get("section", ""),
-                        row["source_text"], row["target_text"], "translate",
-                        status, comment, seg.get("proposed_target_text", ""),
-                    ])
+            writer.writerows(missing_rows)
         return path
-    return write_review_tsv(path, segments, "translate", statuses)
+    cfg = config or {}
+    rt = RuntimeConfig.from_mapping(cfg)
+    return write_review_tsv(
+        path, segments, "translate", statuses,
+        source_language=rt.source_language,
+        target_language=rt.target_language,
+        terminology_dir=cfg.get("terminology_dir"),
+    )
 
 
 def _write_human_review_candidates(
@@ -957,7 +960,7 @@ def _assemble_translated(
 ) -> list[dict[str, Any]]:
     translated: list[dict[str, Any]] = []
     decision_map = decisions or {}
-    for index, ((seg, seg_meta, _enriched), tgt) in enumerate(zip(items, targets)):
+    for index, ((seg, seg_meta, enriched), tgt) in enumerate(zip(items, targets)):
         entry = {
             **seg,
             "target_text": str(tgt or ""),
@@ -965,6 +968,7 @@ def _assemble_translated(
             "protected_tokens": seg_meta.get("protected_tokens", []),
             "named_entities": seg_meta.get("named_entities", []),
             "glossary_hits": seg_meta.get("glossary_hits", {}),
+            **({"bitext_reused": True} if enriched.get("bitext_reused") else {}),
         }
         sid = str(seg.get("segment_id") or "")
         if sid in decision_map and isinstance(entry.get("target_table"), dict):
@@ -982,6 +986,79 @@ def _assemble_translated(
                 entry.pop("target_table", None)
         translated.append(entry)
     return translated
+
+
+def _normalize_bitext_source(text: Any) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _load_project_bitext(project: Path, config: dict[str, Any] | None = None) -> dict[str, str]:
+    """Load exact source->target pairs already stored in this project workspace.
+
+    Precedence: explicit human proposals in review/final TSVs override committed
+    translation targets; the project's own translation artifacts remain the
+    source of reuse so pages/files in the same project are never re-translated
+    identically. Nothing is read from or written to the central KB here.
+    """
+    import csv
+
+    root = Path(project)
+    pairs: dict[str, str] = {}
+
+    def _remember(source: Any, target: Any, *, override: bool = False) -> None:
+        src = _normalize_bitext_source(source)
+        tgt = str(target or "").strip()
+        if not src or not tgt:
+            return
+        if override or src not in pairs:
+            pairs[src] = tgt
+
+    # Committed translation document (proofread_final.json or translation.json).
+    trans_path = resolve_translation_path(root)
+    decisions = load_decisions(root, config or {})
+    if trans_path.is_file():
+        try:
+            doc = read_json(trans_path)
+        except (OSError, ValueError):
+            doc = {}
+        segments = doc.get("segments") if isinstance(doc, dict) else None
+        for seg in segments or ():
+            if not isinstance(seg, dict):
+                continue
+            sid = str(seg.get("segment_id") or "")
+            target = decisions.get(sid) if sid in decisions else seg.get("target_text")
+            _remember(seg.get("source_text"), target)
+
+    # Segment-level and sentence-level project TSVs (latest human proposals win).
+    tsv_candidates: list[tuple[Path, bool]] = []
+    if config and config.get("review_tsv_path"):
+        raw = str(config["review_tsv_path"])
+        tsv_candidates.append((Path(raw) if Path(raw).is_absolute() else root / raw, True))
+    tsv_candidates.extend([
+        (root / "project" / "review" / "translate_human_review.tsv", True),
+        (root / "project" / "artifacts" / "translate" / "final_approved.tsv", False),
+        (root / "project" / "artifacts" / "translate" / "review.tsv", False),
+        (root / "project" / "artifacts" / "translate" / "bitext.tsv", False),
+    ])
+    for path, prefer_proposal in tsv_candidates:
+        if not path.is_file():
+            continue
+        try:
+            with path.open(encoding="utf-8", newline="") as handle:
+                for row in csv.DictReader(handle, delimiter="\t"):
+                    if not isinstance(row, dict):
+                        continue
+                    proposed = str(row.get("proposed_target_text") or "").strip()
+                    target = str(row.get("target_text") or "").strip()
+                    if prefer_proposal and proposed:
+                        _remember(row.get("source_text"), proposed, override=True)
+                    elif target:
+                        _remember(row.get("source_text"), target, override=False)
+                    elif proposed:
+                        _remember(row.get("source_text"), proposed, override=True)
+        except OSError:
+            continue
+    return pairs
 
 
 def _load_prior_target_tables(project: Path) -> dict[str, dict[str, Any]]:
@@ -1047,6 +1124,22 @@ def translate(
     ctx = _prepare_context(project, config, rich)
     decisions, glossary = ctx["decisions"], ctx["glossary"]
     source_lang, target_lang = ctx["source_lang"], ctx["target_lang"]
+    project_bitext = _load_project_bitext(project, config)
+    # Reuse exact project bitext when the source model changed (e.g. new files
+    # were added). A same-model rerun still retranslates so translator/config
+    # changes invalidate the stage normally.
+    if project_bitext:
+        prior_translation = resolve_translation_path(project)
+        prior_lock_id = ""
+        if prior_translation.is_file():
+            try:
+                prior_doc = read_json(prior_translation)
+                if isinstance(prior_doc, dict):
+                    prior_lock_id = str(prior_doc.get("lock_id") or "")
+            except (OSError, ValueError):
+                prior_lock_id = ""
+        if prior_lock_id == str(rich.get("lock_id") or ""):
+            project_bitext = {}
     prior_tables = _load_prior_target_tables(project)
     if prior_tables:
         for seg in rich["segments"]:
@@ -1058,6 +1151,7 @@ def translate(
 
     items, targets, pending, table_pending, provider_missing = _build_segments(
         rich, pre_analysis, decisions, translator, config, target_lang,
+        project_bitext=project_bitext,
     )
     notify_progress(
         progress,

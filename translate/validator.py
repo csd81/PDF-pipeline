@@ -457,9 +457,13 @@ def validate(res: dict[str, Any], config: dict[str, Any] | None = None) -> dict[
         issues.extend(translation_val_validate(res["translate"], config or {}).get("issues", []))
     if res.get("translate_v") is not None:
         issues.extend(res["translate_v"].get("issues", []))
-    if res.get("proofread") is not None:
+    if res.get("proofread_v") is not None:
+        issues.extend(res["proofread_v"].get("issues", []))
+    elif res.get("proofread") is not None:
         issues.extend(proofread_val_validate(res["proofread"], config).get("issues", []))
-    if res.get("figures") is not None:
+    if res.get("figures_v") is not None:
+        issues.extend(res["figures_v"].get("issues", []))
+    elif res.get("figures") is not None:
         issues.extend(figure_val_validate(res["figures"], config).get("issues", []))
     return {"status": "passed" if not issues else "failed", "passed": not issues, "issues": issues}
 
@@ -476,9 +480,13 @@ def evaluate(res: dict[str, Any], config: dict[str, Any] | None = None) -> dict[
         issues.extend(translation_qa_evaluate(res["translate"], cfg).get("issues", []))
     if res.get("translate_q") is not None:
         issues.extend(res["translate_q"].get("issues", []))
-    if res.get("proofread") is not None:
+    if res.get("proofread_q") is not None:
+        issues.extend(res["proofread_q"].get("issues", []))
+    elif res.get("proofread") is not None:
         issues.extend(proofread_qa_evaluate(res["proofread"], cfg).get("issues", []))
-    if res.get("figures") is not None:
+    if res.get("figures_q") is not None:
+        issues.extend(res["figures_q"].get("issues", []))
+    elif res.get("figures") is not None:
         issues.extend(figure_qa_evaluate(res["figures"], cfg).get("issues", []))
     return {"status": "passed" if not issues else "failed", "passed": not issues, "issues": issues}
 

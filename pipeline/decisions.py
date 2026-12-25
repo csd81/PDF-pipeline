@@ -48,12 +48,30 @@ def load_decisions(project: Path | str, config: Mapping[str, Any]) -> dict[str, 
             for row in csv.DictReader(handle, delimiter="\t"):
                 for sid in row_segment_ids(row):
                     by_seg.setdefault(sid, []).append(row)
-        # A segment aligned into multiple sentence rows only becomes an override
-        # when every row has a proposal; sorting by :s<N> preserves sentence order.
         for sid, seg_rows in by_seg.items():
             ordered = sorted(seg_rows, key=sentence_order)
-            parts = [str(r.get("proposed_target_text") or "").strip() for r in ordered]
-            if parts and all(parts):
+            if not ordered:
+                continue
+            has_proposal = any(
+                str(r.get("proposed_target_text") or "").strip() for r in ordered
+            )
+            if not has_proposal:
+                continue
+            # A clean sibling sentence (qa_status passed or empty) may reuse its
+            # existing target_text; any unresolved failing sibling requires a
+            # proposal before the whole segment override is accepted.
+            if any(
+                not str(r.get("proposed_target_text") or "").strip()
+                and str(r.get("qa_status") or "").strip().casefold() not in {"", "passed"}
+                for r in ordered
+            ):
+                continue
+            parts = [
+                str(r.get("proposed_target_text") or "").strip()
+                or str(r.get("target_text") or "").strip()
+                for r in ordered
+            ]
+            if all(parts):
                 decisions[sid] = " ".join(parts)
     return decisions
 

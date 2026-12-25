@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +111,7 @@ def ingest_document(
     config: dict[str, Any],
     *,
     progress: ProgressCallback | None = None,
+    asset_path_prefix: str | None = None,
 ) -> dict[str, Any]:
     ext = source_path.suffix.lower()
     if ext not in SUPPORTED_INGEST_EXTENSIONS:
@@ -224,7 +226,7 @@ def ingest_document(
     p3_res = p3_impl.build_document(
         project, out_dir, config,
         p1_dir=out_dir, p2_dir=out_dir,
-        asset_path_prefix="project/artifacts/ingest/assets",
+        asset_path_prefix=asset_path_prefix or "project/artifacts/ingest/assets",
     )
     if not p3_res.get("passed"):
         return {
@@ -344,4 +346,174 @@ def ingest_document(
         "project": project,
         "out_dir": out_dir,
         "asset_paths": asset_paths,
+    }
+
+
+def _relative_to_or_str(path: Path | str, root: Path) -> str:
+    candidate = Path(path)
+    try:
+        return candidate.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return str(candidate.resolve())
+
+
+def _merge_component_models(
+    out_dir: Path,
+    source_paths: list[Path],
+    components: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[tuple[str, Path]]]:
+    """Merge per-source DocumentModels into one sequentially paged canonical model."""
+    merged_pages: list[dict[str, Any]] = []
+    source_files: list[dict[str, Any]] = []
+    page_map: list[dict[str, Any]] = []
+    asset_paths: list[tuple[str, Path]] = []
+    for index, (source_path, comp) in enumerate(zip(source_paths, components), start=1):
+        comp_pages = (comp.get("doc") or {}).get("pages") or []
+        page_start = len(merged_pages) + 1
+        for local_page in comp_pages:
+            if not isinstance(local_page, dict):
+                continue
+            global_page = len(merged_pages) + 1
+            old_page = local_page.get("page")
+            page = deepcopy(local_page)
+            page["page"] = global_page
+            page["source_index"] = index
+            page["source_file"] = source_path.name
+            page["source_page"] = old_page
+            preserve_ids = index == 1 and global_page == old_page
+            if not preserve_ids:
+                for asset in page.get("assets") or []:
+                    if isinstance(asset, dict) and asset.get("id"):
+                        old_id = str(asset["id"])
+                        suffix = old_id.split("_", 1)[1] if "_" in old_id else old_id
+                        asset["id"] = f"p{global_page}_{suffix}"
+            for order, obj in enumerate(page.get("objects") or [], start=1):
+                if not isinstance(obj, dict):
+                    continue
+                obj["page"] = global_page
+                if not preserve_ids or not obj.get("id"):
+                    obj["id"] = f"p{global_page}_b{order}"
+            merged_pages.append(page)
+            page_map.append({
+                "page": global_page,
+                "component_index": index - 1,
+                "source_page": old_page,
+            })
+        source_files.append({
+            "source_index": index,
+            "filename": source_path.name,
+            "sha256": sha256_file(source_path) if source_path.is_file() else "",
+            "format": comp.get("source_format") or source_path.suffix.lstrip("."),
+            "mode": comp.get("mode"),
+            "page_start": page_start,
+            "page_count": len(comp_pages),
+            "archived": _relative_to_or_str(comp["archived"], out_dir) if comp.get("archived") else "",
+        })
+        for key, path in comp.get("asset_paths") or []:
+            asset_paths.append((f"source_{index:03d}_{key}", Path(path)))
+    source_digest = canonical_json_hash([
+        {"filename": item["filename"], "sha256": item["sha256"]} for item in source_files
+    ])
+    merged: dict[str, Any] = {
+        "schema_version": 1,
+        "phase": "ingest",
+        "source_sha256": source_digest,
+        "source_filename": " + ".join(item["filename"] for item in source_files),
+        "source_format": "multi",
+        "source_files": source_files,
+        "page_count": len(merged_pages),
+        "pages": merged_pages,
+    }
+    return merged, page_map, asset_paths
+
+
+def ingest_documents(
+    project: Path,
+    out_dir: Path,
+    source_paths: list[Path] | tuple[Path, ...],
+    config: dict[str, Any],
+    *,
+    progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Ingest one or more source files into a single canonical DocumentModel."""
+    paths = [Path(path) for path in source_paths]
+    if not paths:
+        return {"passed": False, "error": "missing_source_document", "mode": "multi"}
+    if len(paths) == 1:
+        return ingest_document(project, out_dir, paths[0], config, progress=progress)
+
+    for index, source_path in enumerate(paths, start=1):
+        ext = source_path.suffix.lower()
+        if ext not in SUPPORTED_INGEST_EXTENSIONS:
+            return {
+                "passed": False,
+                "error": f"unsupported_format:{ext}",
+                "mode": "multi",
+                "failed_source": source_path.name,
+                "source_index": index,
+            }
+        if not source_path.is_file():
+            return {
+                "passed": False,
+                "error": "missing_source_document",
+                "mode": "multi",
+                "failed_source": source_path.name,
+                "source_index": index,
+            }
+        if source_path.stat().st_size == 0:
+            return {
+                "passed": False,
+                "error": "empty_document",
+                "mode": "multi",
+                "failed_source": source_path.name,
+                "source_index": index,
+            }
+
+    components: list[dict[str, Any]] = []
+    for index, source_path in enumerate(paths, start=1):
+        sub_out = out_dir / "sources" / f"source_{index:03d}"
+        sub_out.mkdir(parents=True, exist_ok=True)
+        asset_prefix = f"project/artifacts/ingest/sources/source_{index:03d}/assets"
+        notify_progress(
+            progress,
+            f"Importing source {index}/{len(paths)}: {source_path.name}",
+        )
+        comp = ingest_document(
+            project, sub_out, source_path, config,
+            progress=progress, asset_path_prefix=asset_prefix,
+        )
+        if not comp.get("passed"):
+            return {
+                "passed": False,
+                "error": comp.get("error", "ingest_failed"),
+                "mode": "multi",
+                "failed_source": source_path.name,
+                "source_index": index,
+                "components": components,
+            }
+        components.append(comp)
+
+    merged_model, page_map, asset_paths = _merge_component_models(out_dir, paths, components)
+    model_path = out_dir / "document_model.json"
+    write_json(model_path, merged_model)
+    notify_progress(
+        progress,
+        f"Combined {len(paths)} source file(s) into {merged_model['page_count']} page(s) "
+        f"and {sum(len(p.get('objects', [])) for p in merged_model['pages'])} object(s)",
+    )
+    return {
+        "passed": True,
+        "mode": "multi",
+        "strict": any(bool(comp.get("strict")) for comp in components),
+        "scanned_pdf": any(bool(comp.get("scanned_pdf")) for comp in components),
+        "source_format": "multi",
+        "model_path": model_path,
+        "doc": merged_model,
+        "roundtrip_ok": read_json(model_path) == merged_model,
+        "components": components,
+        "source_files": merged_model["source_files"],
+        "page_map": page_map,
+        "asset_paths": asset_paths,
+        "project": project,
+        "out_dir": out_dir,
     }

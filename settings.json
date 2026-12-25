@@ -23,7 +23,7 @@
   "tsv": null,
   "candidates": null,
   "target_pdf_engine": null,
-  "human_review_fallback": null,
+  "human_review_fallback": "strong",
   "pages": null,
   "domain": "ml",
   "propagate_max_items": 20,

@@ -13,7 +13,7 @@ from pipeline.phase_helpers import resolve_translation_path
 from pipeline.pre_translation import extract_named_entities, extract_protected_tokens
 from pipeline.review_tsv import (
     REVIEW_TSV_COLUMNS, review_candidates_path, review_tsv_path,
-    row_segment_ids, sentence_order,
+    row_segment_ids, sentence_order, split_sentences,
 )
 from pipeline.rule_distiller import KnowledgeDB
 from pipeline.validator_api import validate_candidate_text
@@ -291,11 +291,20 @@ class ReviewStore:
 
         candidates: list[dict[str, str]] = [{"label": "Current Draft", "text": target_text}]
         seen_texts = {target_text.strip()}
+        row_sentence_idx = sentence_order(target_row)
         for key in (alignment_id, primary_seg_id):
             for cand in candidates_map.get(key, ()):
-                if cand["text"].strip() not in seen_texts:
-                    candidates.append(cand)
-                    seen_texts.add(cand["text"].strip())
+                cand_text = str(cand.get("text") or "")
+                # Paragraph-level candidates keyed by the primary segment must be
+                # projected to the selected review sentence row.
+                if key == primary_seg_id and key != alignment_id and row_sentence_idx > 0:
+                    sentences = split_sentences(cand_text)
+                    if row_sentence_idx > len(sentences):
+                        continue
+                    cand_text = sentences[row_sentence_idx - 1]
+                if cand_text.strip() not in seen_texts:
+                    candidates.append({**cand, "text": cand_text})
+                    seen_texts.add(cand_text.strip())
         if proposed.strip() and proposed.strip() not in seen_texts:
             candidates.append({"label": "Saved Proposal", "text": proposed})
 
@@ -359,9 +368,21 @@ class ReviewStore:
         cleared: set[str] = set()
         for sid, seg_rows in by_seg.items():
             ordered = sorted(seg_rows, key=sentence_order)
-            if ordered and all(r["proposed_target_text"].strip() for r in ordered):
-                updates[sid] = " ".join(r["proposed_target_text"].strip() for r in ordered)
-            else:
+            has_proposal = any(r["proposed_target_text"].strip() for r in ordered)
+            unresolved_flagged = any(
+                not r["proposed_target_text"].strip()
+                and str(r.get("qa_status") or "").strip().casefold() not in {"", "passed"}
+                for r in ordered
+            )
+            if ordered and has_proposal and not unresolved_flagged:
+                parts = [
+                    r["proposed_target_text"].strip() or r["target_text"].strip()
+                    for r in ordered
+                ]
+                if all(parts):
+                    updates[sid] = " ".join(parts)
+                    continue
+            if not has_proposal or unresolved_flagged:
                 cleared.add(sid)
 
         dec_path = decisions_file(self.project, {})
@@ -409,7 +430,12 @@ class ReviewStore:
                 aid = row["alignment_id"]
                 primary_seg_id = self._primary_segment_id(row)
                 seg = by_id.get(primary_seg_id, {})
-                glossary_hits = seg.get("glossary_hits") or {}
+                src_lower = row["source_text"].lower()
+                glossary_hits = {
+                    term: val
+                    for term, val in (seg.get("glossary_hits") or {}).items()
+                    if str(term).lower() in src_lower
+                }
                 rep = validate_candidate_text(
                     segment_id=primary_seg_id,
                     source_text=row["source_text"],
@@ -427,6 +453,8 @@ class ReviewStore:
                     now_clean_ids.append(aid)
                     if mark_clean_resolved and str(row["target_text"]).strip():
                         row["proposed_target_text"] = row["target_text"].strip()
+                        row["qa_status"] = "passed"
+                        row["review_comment"] = ""
                         modified = True
                 else:
                     still_failing_ids.append(aid)

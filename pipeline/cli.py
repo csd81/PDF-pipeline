@@ -29,10 +29,18 @@ from pipeline.review_store import ReviewStore, default_review_tsv
 from pipeline.rule_distiller import KnowledgeDB
 from pipeline.rule_learning import distill_edit_to_candidates
 from pipeline.validator_api import validate_candidate_text
+from pipeline.workspaces import (
+    add_workspace_files,
+    create_empty_workspace,
+    create_upload_workspace_many,
+    resolve_workspaces_dir,
+    workspace_source_paths,
+)
 
 _COMMANDS = [
-    "run", "export", "export-decisions", "propagate", "promote",
-    "redraft", "queue", "show", "validate", "save", "revalidate", "kb-stats",
+    "run", "init", "new", "add", "ingest", "translate", "export", "export-decisions",
+    "propagate", "promote", "redraft", "queue", "show", "validate", "save",
+    "revalidate", "kb-stats",
 ]
 
 
@@ -49,9 +57,9 @@ def build_parser(prog: str = "python -m pipeline") -> argparse.ArgumentParser:
         "command",
         choices=_COMMANDS,
         help=(
-            "Pipeline command: 'run', 'queue', 'show', 'validate', 'save', "
-            "'revalidate', 'promote', 'redraft', 'propagate', 'export-decisions', "
-            "'export', or 'kb-stats'"
+            "Pipeline command: 'run', 'init'/'new', 'add', 'ingest', 'translate', 'queue', "
+            "'show', 'validate', 'save', 'revalidate', 'promote', 'redraft', 'propagate', "
+            "'export-decisions', 'export', or 'kb-stats'"
         ),
     )
     parser.add_argument(
@@ -59,7 +67,17 @@ def build_parser(prog: str = "python -m pipeline") -> argparse.ArgumentParser:
         type=Path,
         help=(
             "Required positional target: an input document (.pdf/.tex/.docx/.md/.txt) "
-            "for 'run', or a project workspace directory for project commands"
+            "for 'run', a project name for 'init'/'new', or a project workspace directory "
+            "for project commands ('add' takes files after the workspace directory)"
+        ),
+    )
+    parser.add_argument(
+        "extra",
+        nargs="*",
+        type=Path,
+        help=(
+            "Additional input documents: files to merge for 'run' on a source file, "
+            "or files to add for 'add' (or 'run') on an existing workspace directory"
         ),
     )
     parser.add_argument(
@@ -188,6 +206,15 @@ def build_parser(prog: str = "python -m pipeline") -> argparse.ArgumentParser:
         "--terminology-dir", type=Path, default=_path_default("terminology_dir"),
         help="Optional terminology TSV directory override",
     )
+    default_workspaces = settings.get("workspaces_dir")
+    parser.add_argument(
+        "--workspaces-dir", type=Path,
+        default=Path(str(default_workspaces)) if default_workspaces else None,
+        help=(
+            "Directory for source-file workspaces created by 'run' "
+            f"(default: {default_workspaces or './workspaces'})."
+        ),
+    )
     parser.add_argument(
         "--pages", default=None,
         help="Optional 1-based page selection, e.g. '1', '1-3', '1,3-5' (default: all pages)",
@@ -196,10 +223,13 @@ def build_parser(prog: str = "python -m pipeline") -> argparse.ArgumentParser:
         "--first-page", action="store_true",
         help="Process only the first page of the PDF (same as --pages 1)",
     )
-    default_human_fallback = settings.get("human_review_fallback")
+    default_human_fallback = str(settings.get("human_review_fallback") or "strong")
     parser.add_argument(
         "--human-fallback", choices=["human", "strong"], default=default_human_fallback,
-        help="Where unresolved flagged sentences go: human review queue (default) or strong-model fallback",
+        help=(
+            "Where unresolved flagged sentences go: strong-model fallback (CLI default) "
+            "or human review queue"
+        ),
     )
     add_provider_args(parser)
     default_workers = int(settings.get("provider_max_workers", DEFAULT_MAX_WORKERS))
@@ -282,21 +312,33 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         "target_language": args.target_lang,
         "provider_max_workers": args.provider_max_workers,
     }
-    source_path = getattr(args, "source_path", None)
-    if source_path is None:
-        target = getattr(args, "target", None)
-        if target is not None:
-            candidate = Path(target)
-            if candidate.suffix.lower() in SUPPORTED_EXTENSIONS:
-                source_path = candidate
-    if source_path is not None:
-        src_str = str(source_path)
-        ext = Path(src_str).suffix.lower()
+    source_paths = getattr(args, "source_paths", None)
+    if not source_paths:
+        source_path = getattr(args, "source_path", None)
+        from_target = False
+        if source_path is None:
+            target = getattr(args, "target", None)
+            if target is not None:
+                candidate = Path(target)
+                if candidate.suffix.lower() in SUPPORTED_EXTENSIONS:
+                    source_path = candidate
+                    from_target = True
+        if source_path is not None:
+            source_paths = [source_path]
+            if from_target:
+                source_paths.extend(Path(path) for path in (getattr(args, "extra", None) or []))
+    if source_paths:
+        paths = [Path(path) for path in source_paths]
+        src_str = str(paths[0])
+        ext = paths[0].suffix.lower()
         config["source_document"] = src_str
         config["source_pdf"] = src_str
         config["source_format"] = ext.lstrip(".")
+        if len(paths) > 1:
+            config["source_documents"] = [str(path) for path in paths]
         config["strict_source_lock"] = (
-            False if getattr(args, "no_strict_lock", False) else ext in {".pdf", ".tex"}
+            False if getattr(args, "no_strict_lock", False)
+            else any(path.suffix.lower() in {".pdf", ".tex"} for path in paths)
         )
     for key, arg_name in (
         ("kb_dir", "kb_dir"),
@@ -414,6 +456,127 @@ def _attach_providers(config: dict[str, Any], project: Path) -> None:
         if normalized.get("llm_model"):
             config.update(normalized)
             config.update(build_provider_callables(config, project))
+
+
+def _handle_init(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    name = str(getattr(args, "target", "") or "").strip()
+    try:
+        project = create_empty_workspace(
+            resolve_workspaces_dir(getattr(args, "workspaces_dir", None)),
+            name,
+        )
+    except FileExistsError as exc:
+        parser.error(str(exc))
+    except ValueError as exc:
+        parser.error(str(exc))
+    payload = {
+        "created": True,
+        "project": str(project),
+        "workspace_loaded": True,
+        "sources": [],
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    else:
+        print(f"project={project}")
+    return 0
+
+
+def _handle_ingest(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    project = _project_target(args, parser, "ingest")
+    sources = workspace_source_paths(project)
+    if not sources:
+        parser.error(f"No source files recorded in project: {project}")
+    args.source_paths = sources
+    args.source_path = sources[0]
+    config = build_config(args)
+    _attach_providers(config, project)
+    result = PhaseOrchestrator(
+        project,
+        required_phases=("ingest",),
+        config=config,
+        resume=args.resume,
+        run_id=args.run_id,
+    ).run()
+    output = result.to_dict()
+    output.setdefault("project", str(project))
+    output.setdefault("source_count", len(sources))
+    if args.json:
+        print(json.dumps(output, ensure_ascii=False, sort_keys=True))
+    else:
+        print(format_summary(result))
+        print(f"project={project} sources={len(sources)}")
+    return int(result.exit_code)
+
+
+def _handle_translate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    project = _project_target(args, parser, "translate")
+    config = build_config(args)
+    if not config.get("mock_mode") and not (config.get("llm_model") or config.get("llm_strong_model")):
+        parser.error(
+            "No provider configured: pass --model with credentials or --mock-mode "
+            "for offline skeleton mode"
+        )
+    _attach_providers(config, project)
+    result = PhaseOrchestrator(
+        project,
+        required_phases=("translate",),
+        config=config,
+        resume=args.resume,
+        run_id=args.run_id,
+    ).run()
+    output = result.to_dict()
+    output.setdefault("project", str(project))
+    if args.json:
+        print(json.dumps(output, ensure_ascii=False, sort_keys=True))
+    else:
+        print(format_summary(result))
+        print(f"project={project}")
+    return int(result.exit_code)
+
+
+def _handle_add(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    project = _project_target(args, parser, "add")
+    extra = [Path(path).expanduser().resolve() for path in (getattr(args, "extra", None) or [])]
+    if not extra:
+        parser.error("'add' requires at least one input file after the project directory")
+    files: list[tuple[str, bytes]] = []
+    for input_path in extra:
+        if not input_path.is_file():
+            parser.error(f"Input file not found: {input_path}")
+        ext = input_path.suffix.lower()
+        if ext not in SUPPORTED_EXTENSIONS:
+            parser.error(
+                f"Unsupported file extension {ext!r}; supported: "
+                f"{', '.join(sorted(SUPPORTED_EXTENSIONS))}"
+            )
+        try:
+            files.append((input_path.name, input_path.read_bytes()))
+        except OSError as exc:
+            parser.error(f"Cannot read input file {input_path}: {exc}")
+    before = set(workspace_source_paths(project))
+    try:
+        all_sources = add_workspace_files(project, files)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    added = [path for path in all_sources if path not in before]
+    payload = {
+        "added": [
+            {"filename": path.name, "path": str(path), "size": path.stat().st_size if path.is_file() else 0}
+            for path in added
+        ],
+        "sources": [{"filename": path.name, "path": str(path)} for path in all_sources],
+        "source_count": len(all_sources),
+        "project": str(project),
+        "workspace_loaded": True,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    else:
+        print(f"project={project} added={len(added)} sources={len(all_sources)}")
+        for path in added:
+            print(f"  + {path.name}")
+    return 0
 
 
 def _handle_kb_stats(args: argparse.Namespace) -> int:
@@ -762,6 +925,11 @@ def main(argv: list[str] | None = None, *, prog: str = "python -m pipeline") -> 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(normalize_argv(raw_argv))
     handlers = {
+        "init": lambda: _handle_init(args, parser),
+        "new": lambda: _handle_init(args, parser),
+        "add": lambda: _handle_add(args, parser),
+        "ingest": lambda: _handle_ingest(args, parser),
+        "translate": lambda: _handle_translate(args, parser),
         "kb-stats": lambda: _handle_kb_stats(args),
         "validate": lambda: _handle_validate(args, parser),
         "save": lambda: _handle_save(args, parser),
@@ -780,38 +948,67 @@ def main(argv: list[str] | None = None, *, prog: str = "python -m pipeline") -> 
     target = getattr(args, "target", None)
     if target is None:
         parser.error("'run' requires an input document or project directory positional argument")
-    target_path = Path(target).resolve()
-    source_path: Path | None
-    if target_path.is_dir():
-        project = target_path
-        source_path = None
-    elif target_path.is_file():
-        source_path = target_path
-        ext = source_path.suffix.lower()
+    target_path = Path(target).expanduser().resolve()
+    extra_paths = [Path(path).expanduser().resolve() for path in (getattr(args, "extra", None) or [])]
+    source_paths: list[Path] | None = None
+    source_path: Path | None = None
+    preserve_review = False
+
+    def _validate_input_file(path: Path) -> Path:
+        if not path.is_file():
+            parser.error(f"Input file not found: {path}")
+        ext = path.suffix.lower()
         if ext not in SUPPORTED_EXTENSIONS:
             parser.error(
                 f"Unsupported file extension {ext!r}; supported: "
                 f"{', '.join(sorted(SUPPORTED_EXTENSIONS))}"
             )
-        project = source_path.with_suffix("")
+        return path
+
+    if target_path.is_dir():
+        project = target_path
+        if extra_paths:
+            files = [
+                (path.name, path.read_bytes())
+                for path in (_validate_input_file(path) for path in extra_paths)
+            ]
+            try:
+                source_paths = add_workspace_files(project, files)
+            except (ValueError, OSError) as exc:
+                parser.error(str(exc))
+            source_path = source_paths[0] if source_paths else None
+            preserve_review = True
+    elif target_path.is_file():
+        _validate_input_file(target_path)
+        input_paths = [target_path, *[_validate_input_file(path) for path in extra_paths]]
+        files = [(path.name, path.read_bytes()) for path in input_paths]
+        try:
+            project, source_paths, _workspace_id = create_upload_workspace_many(
+                resolve_workspaces_dir(getattr(args, "workspaces_dir", None)),
+                files,
+            )
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        source_path = source_paths[0] if source_paths else None
     else:
         parser.error(f"Target not found: {target_path}")
     project.mkdir(parents=True, exist_ok=True)
     args.source_path = source_path
+    args.source_paths = source_paths
     config = build_config(args)
-    if source_path is None:
+    if source_paths is None:
         restore_source_config(project, config)
         if not config.get("source_document"):
             parser.error(f"No source document recorded in project ingest artifacts: {project}")
+    human_tsv = review_tsv_path(project)
+    if (args.resume or preserve_review) and human_tsv.is_file() and not config.get("review_tsv_path"):
+        config["review_tsv_path"] = str(human_tsv)
     if not config.get("mock_mode") and not (config.get("llm_model") or config.get("llm_strong_model")):
         parser.error(
             "No provider configured: pass --model with credentials or --mock-mode "
             "for offline skeleton mode"
         )
     _attach_providers(config, project)
-    human_tsv = review_tsv_path(project)
-    if args.resume and human_tsv.is_file() and not config.get("review_tsv_path"):
-        config["review_tsv_path"] = str(human_tsv)
     result = PhaseOrchestrator(
         project,
         config=config,
@@ -831,6 +1028,7 @@ def main(argv: list[str] | None = None, *, prog: str = "python -m pipeline") -> 
             "passed": False,
             "exit_code": 1,
             "failed_phase": "translate",
+            "project": str(project),
             "review_tsv": review_tsv,
         }
         result = SimpleNamespace(
@@ -843,10 +1041,13 @@ def main(argv: list[str] | None = None, *, prog: str = "python -m pipeline") -> 
             review_tsv=review_tsv,
             to_dict=lambda: dict(payload),
         )
+    output = result.to_dict()
+    output.setdefault("project", str(project))
     if args.json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, sort_keys=True))
+        print(json.dumps(output, ensure_ascii=False, sort_keys=True))
     else:
         print(format_summary(result))
+        print(f"project={project}")
         if getattr(result, "review_tsv", None):
             print(f"review_tsv={result.review_tsv}")
     return int(result.exit_code)

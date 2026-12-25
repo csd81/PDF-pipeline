@@ -157,10 +157,11 @@
     <div class="progress-wrap">
       <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
       <span id="progressText">0 / 0 resolved</span>
-      <input id="fileInput" type="file" accept=".pdf,.md,.docx,.txt" style="display:none" />
+      <input id="fileInput" type="file" multiple accept=".pdf,.md,.docx,.txt" style="display:none" />
       <input id="folderInput" type="file" webkitdirectory directory multiple style="display:none" />
+      <button id="newProjectBtn" title="Create a new empty project by name">New Project</button>
       <button id="openProjectBtn" title="Open an existing project folder">Open Project</button>
-      <button id="uploadBtn" class="primary" title="Drop or select a .pdf, .md, .docx, or .txt file to draft &amp; review">+ Drop / Upload File</button>
+      <button id="uploadBtn" class="primary" title="Drop or select .pdf/.md/.docx/.txt files; with a project open, added files merge into it">+ Drop / Upload File(s)</button>
       <button id="exportBtn" title="Export resolved segments to decisions.json">Export decisions.json</button>
       <button id="finalizeBtn" class="primary" title="Lock approved segments into central KB and export target.docx / target.md / target.pdf / TSV">Finalize &amp; Export</button>
       <button id="closeProjectBtn" title="Save pending changes and close the active project">Save &amp; Close Project</button>
@@ -529,7 +530,8 @@ window.saveCurrent = async (advance) => {
   const rc = data.rule_candidates || {};
   const promoted = (rc.promoted || []).length;
   const staged = (rc.staged || []).length;
-  if (promoted > 0) showToast(`Saved ${item.alignment_id} · learned ${promoted} rule(s)`);
+  if (rc.error) showToast(`Saved ${item.alignment_id} (rule learning skipped: ${rc.error})`);
+  else if (promoted > 0) showToast(`Saved ${item.alignment_id} · learned ${promoted} rule(s)`);
   else if (staged > 0) showToast(`Saved ${item.alignment_id} · ${staged} rule candidate(s) staged`);
   else showToast(`Saved ${item.alignment_id}`);
   await loadRuleCandidates(staged > 0);
@@ -991,6 +993,38 @@ async function openProjectByPayload(payload, fallbackName) {
   return true;
 }
 
+async function createNewProject() {
+  const raw = window.prompt("New project name:", "");
+  const name = raw && raw.trim();
+  if (!name) return;
+  let res;
+  try {
+    res = await fetch("/api/new-project", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name}),
+    });
+  } catch (err) {
+    showToast("Create project failed: " + String(err));
+    return;
+  }
+  let data = {};
+  try { data = await res.json(); } catch (_) {}
+  if (!res.ok) {
+    showToast("Create project failed: " + (data.error || res.status));
+    return;
+  }
+  document.getElementById("exportBanner").classList.remove("active");
+  document.getElementById("jobBanner").classList.remove("active");
+  document.getElementById("jobLog").classList.remove("active");
+  resetWorkspaceView(`New empty project: ${data.project || ""}. Use Drop / Upload File(s) to add sources.`);
+  await loadQueue(false);
+  await loadKbStats();
+  await loadRuleCandidates(true);
+  showToast(`Created project: ${name}`);
+}
+
+document.getElementById("newProjectBtn").onclick = createNewProject;
 document.getElementById("openProjectBtn").onclick = () => {
   document.getElementById("folderInput").click();
 };
@@ -1080,8 +1114,9 @@ async function resumeActiveJob() {
   } catch (_) {}
 }
 
-async function uploadFileObj(file) {
-  if (!file) return;
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
   const banner = document.getElementById("jobBanner");
   const jText = document.getElementById("jobText");
   const jStage = document.getElementById("jobStage");
@@ -1090,25 +1125,30 @@ async function uploadFileObj(file) {
   if (exportBanner) exportBanner.classList.remove("active");
   banner.classList.add("active");
   jLog.classList.add("active");
-  jLog.innerHTML = `<div>[upload] Uploading ${esc(file.name)} (${Math.max(1, Math.round((file.size || 0) / 1024))} KB)...</div>`;
-  jText.textContent = `Uploading ${file.name}...`;
+  const totalKb = Math.max(1, Math.round(files.reduce((sum, f) => sum + (f.size || 0), 0) / 1024));
+  jLog.innerHTML = `<div>[upload] Uploading ${esc(files.length > 1 ? `${files.length} files` : files[0].name)} (${totalKb} KB)...</div>`;
+  jText.textContent = `Uploading ${files.length > 1 ? `${files.length} files` : files[0].name}...`;
   jStage.textContent = "uploading";
   jStage.className = "pill warn";
 
-  const b64 = await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const res = String(reader.result || "");
-      resolve(res.includes(",") ? res.split(",", 2)[1] : res);
-    };
-    reader.onerror = () => reject(new Error("File read failed"));
-    reader.readAsDataURL(file);
-  });
+  const payloadFiles = [];
+  for (const file of files) {
+    const b64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || "");
+        resolve(res.includes(",") ? res.split(",", 2)[1] : res);
+      };
+      reader.onerror = () => reject(new Error("File read failed"));
+      reader.readAsDataURL(file);
+    });
+    payloadFiles.push({filename: file.name, content_base64: b64});
+  }
 
   const resp = await fetch("/api/upload", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({filename: file.name, content_base64: b64}),
+    body: JSON.stringify({files: payloadFiles}),
   });
   const job = await resp.json();
   if (!resp.ok) {
@@ -1124,8 +1164,8 @@ async function uploadFileObj(file) {
 
 document.getElementById("uploadBtn").onclick = () => document.getElementById("fileInput").click();
 document.getElementById("fileInput").onchange = (e) => {
-  const f = e.target.files && e.target.files[0];
-  if (f) uploadFileObj(f);
+  const files = e.target.files ? Array.from(e.target.files) : [];
+  if (files.length) uploadFiles(files);
   e.target.value = "";
 };
 
@@ -1150,8 +1190,8 @@ window.addEventListener("drop", (e) => {
     openProjectByPayload({folder_name: folderName}, folderName);
     return;
   }
-  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-  if (f) uploadFileObj(f);
+  const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+  if (files.length) uploadFiles(files);
 });
 
 loadQueue(false);

@@ -233,6 +233,57 @@ class TestReviewUI(unittest.TestCase):
 
 
 
+    def test_paragraph_candidates_are_projected_to_selected_review_sentence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "proj"
+            review_dir = project / "project" / "review"
+            translate_dir = project / "project" / "artifacts" / "translate"
+            review_dir.mkdir(parents=True, exist_ok=True)
+            translate_dir.mkdir(parents=True, exist_ok=True)
+            segments = [{
+                "segment_id": "p1_b1",
+                "page": 1,
+                "section": "Methods",
+                "source_text": "First sentence stays. Second sentence stays.",
+                "target_text": "Az első mondat marad. A második mondat marad.",
+                "glossary_hits": {},
+            }]
+            (translate_dir / "translation.json").write_text(
+                json.dumps({
+                    "source_language": "en", "target_language": "hu",
+                    "glossary": {}, "segments": segments,
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            write_review_tsv(
+                review_dir / "translate_human_review.tsv",
+                segments,
+                "translate",
+                {"p1_b1": ("needs_review", "style")},
+            )
+            (review_dir / "translate_candidates.json").write_text(
+                json.dumps({
+                    "p1_b1": [
+                        {"label": "Worker Draft", "text": "Az első vázlat. A második vázlat."},
+                        {"label": "Strong Model", "text": "Az első javítás. A második javítás."},
+                    ]
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            store = ReviewStore(
+                project,
+                knowledge_db=KnowledgeDB(kb_dir=Path(tmp) / "kb"),
+            )
+            first = store.get_item("p1_b1:s1")
+            second = store.get_item("p1_b1:s2")
+            assert first is not None and second is not None
+            first_texts = {c["label"]: c["text"] for c in first["candidates"]}
+            second_texts = {c["label"]: c["text"] for c in second["candidates"]}
+            self.assertEqual(first_texts["Worker Draft"], "Az első vázlat.")
+            self.assertEqual(first_texts["Strong Model"], "Az első javítás.")
+            self.assertEqual(second_texts["Worker Draft"], "A második vázlat.")
+            self.assertEqual(second_texts["Strong Model"], "A második javítás.")
+
     def test_translate_emits_candidates_for_diff_viewer(self) -> None:
         from translate.translation_implementation import translate
 

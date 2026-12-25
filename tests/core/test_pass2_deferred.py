@@ -5,7 +5,11 @@ from pathlib import Path
 import pytest
 
 from core.errors import BudgetExceededError
-from pipeline.pre_translation import analyze_segments, check_protected_and_glossary
+from pipeline.pre_translation import (
+    analyze_segments,
+    check_protected_and_glossary,
+    extract_named_entities,
+)
 from pipeline.semantic_qa import evaluate_semantic_qa
 from core.budget import aggregate_api_usage, record_api_call
 from core.execution import invoke_tracked_callable
@@ -40,7 +44,8 @@ def test_pre_translation_analysis_extracts_protected_ner_glossary_and_context():
     assert analysis["target_language"] == "hu"
     assert "ISO 27001" in analysis["named_entities"]
     assert "GPU" in analysis["named_entities"]
-    assert "Deep Learning" in analysis["named_entities"]
+    # Generic title-case topic phrases are not named entities.
+    assert "Deep Learning" not in analysis["named_entities"]
 
     s1 = analysis["segments"][0]
     tokens = {t["token"] for t in s1["protected_tokens"]}
@@ -56,6 +61,25 @@ def test_pre_translation_analysis_extracts_protected_ner_glossary_and_context():
     assert "`cudaMalloc`" in tokens2
     assert "(Smith, 2020)" in tokens2
     assert s2["adjacent_context"]["prev_segment_id"] == "seg_1"
+
+
+def test_generic_title_phrases_are_not_named_entities():
+    entities = set(extract_named_entities(
+        "The Language Models, Image Models, Deep Learning, The Basics and "
+        "The Advanced parts use PyTorch. Rasool Fakoor and Hugging Face contributed."
+    ))
+    for phrase in (
+        "Language Models", "Image Models", "Deep Learning",
+        "The Basics", "The Advanced",
+    ):
+        assert phrase not in entities
+    assert "Rasool Fakoor" in entities
+    assert "Hugging Face" in entities
+    # Headings/titles skip Title Case proper-noun matching entirely.
+    assert extract_named_entities("About This Book", kind="heading2") == []
+    assert extract_named_entities("The Standard Imports", kind="heading3") == []
+    assert extract_named_entities("Since July 2026", kind="paragraph") == []
+    assert "Rasool Fakoor" in extract_named_entities("Rasool Fakoor contributed.", kind="paragraph")
 
 
 def test_protected_and_glossary_validation_with_decision_override():

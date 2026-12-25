@@ -41,6 +41,9 @@ def proofread(
             # Preserve structured cell translations; they were generated and
             # checked cell-by-cell in translate.
             targets.append(str(seg.get("target_text") or ""))
+        elif seg.get("bitext_reused"):
+            # Exact project bitext match: reuse approved/existing pair verbatim.
+            targets.append(str(seg.get("target_text") or ""))
         elif not str(seg.get("source_text") or "").strip() and not str(seg.get("target_text") or "").strip():
             targets.append("")
         elif callable(proofreader):

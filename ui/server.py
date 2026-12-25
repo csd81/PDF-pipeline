@@ -34,6 +34,7 @@ from pipeline.review_store import ReviewStore
 from pipeline.rule_distiller import KnowledgeDB
 from pipeline.rule_learning import distill_edit_to_candidates
 from pipeline.validator_api import validate_candidate_text
+from pipeline.workspaces import create_empty_workspace
 from ui.job_runner import UploadJobRunner
 
 STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
@@ -151,6 +152,7 @@ class ReviewHTTPServer(ThreadingHTTPServer):
         with self._store_lock:
             previous = str(self._store.project) if self._store.project is not None else ""
             self._store = ReviewStore(None, knowledge_db=self._store.knowledge_db)
+            self.active_job_id = ""
             return previous
 
 
@@ -646,6 +648,31 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/api/new-project":
+            workspaces_dir = (
+                self.server.job_runner.workspaces_dir
+                if self.server.job_runner is not None else Path("workspaces").resolve()
+            )
+            name = str(body.get("name") or body.get("project_name") or "").strip()
+            try:
+                project_dir = create_empty_workspace(workspaces_dir, name)
+            except FileExistsError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+                return
+            except (ValueError, OSError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self.server.switch_workspace(project_dir)
+            opened_store = self.server.store
+            self.server.active_job_id = ""
+            self._send_json({
+                "created": True,
+                "project": str(project_dir),
+                "tsv_path": str(opened_store.tsv_path) if opened_store.tsv_path is not None else "",
+                "workspace_loaded": True,
+            })
+            return
+
         if path == "/api/close-project":
             alignment_id = str(body.get("alignment_id") or "")
             saved = False
@@ -683,20 +710,36 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             if self.server.job_runner is None:
                 self._send_json({"error": "Upload runner not configured"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            filename = str(body.get("filename") or "").strip()
-            b64 = str(body.get("content_base64") or "").strip()
-            if not filename or not b64:
+            raw_files = body.get("files")
+            entries: list[tuple[str, str]] = []
+            if isinstance(raw_files, list):
+                for item in raw_files:
+                    if not isinstance(item, dict):
+                        self._send_json({"error": "Invalid files payload"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    entries.append((str(item.get("filename") or "").strip(), str(item.get("content_base64") or "").strip()))
+            else:
+                entries.append((
+                    str(body.get("filename") or "").strip(),
+                    str(body.get("content_base64") or "").strip(),
+                ))
+            if not entries or any(not name or not b64 for name, b64 in entries):
                 self._send_json(
-                    {"error": "filename and content_base64 are required"},
+                    {"error": "filename and content_base64 (or files[]) are required"},
                     status=HTTPStatus.BAD_REQUEST,
                 )
                 return
             try:
-                raw_bytes = base64.b64decode(b64)
-                job = self.server.job_runner.submit_upload(filename, raw_bytes)
-            except (ValueError, base64.binascii.Error) as exc:
+                files = [(name, base64.b64decode(b64)) for name, b64 in entries]
+                active_project = self.server.store.project
+                if active_project is not None:
+                    job = self.server.job_runner.submit_add_files(active_project, files)
+                else:
+                    job = self.server.job_runner.submit_uploads(files)
+            except (ValueError, OSError, base64.binascii.Error) as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
+            self.server.active_job_id = str(job.get("job_id") or "")
             self._send_json(job, status=HTTPStatus.ACCEPTED)
             return
 
@@ -782,8 +825,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "target",
+        nargs="?",
         type=Path,
-        help="Required positional target: a project workspace directory or an input document (.pdf/.tex/.docx/.md/.txt)",
+        default=None,
+        help=(
+            "Optional positional target: a project workspace directory or an input document "
+            "(.pdf/.tex/.docx/.md/.txt). Omit it (or pass --blank) to start with an empty studio."
+        ),
+    )
+    parser.add_argument(
+        "--blank", "--idle", dest="blank", action="store_true",
+        help="Start the workbench with no project loaded (blank slate).",
     )
     default_workspaces = settings.get("workspaces_dir")
     parser.add_argument(
@@ -849,9 +901,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Optional glossary JSON applied to upload jobs and live redraft.")
     parser.add_argument("--decisions", type=Path, default=_path_default("decisions"),
                         help="Optional human decisions JSON path.")
-    default_human_fallback = settings.get("human_review_fallback")
+    default_human_fallback = str(settings.get("ui_human_review_fallback") or "human")
     parser.add_argument("--human-fallback", choices=["human", "strong"], default=default_human_fallback,
-                        help="Where unresolved flagged sentences go.")
+                        help=(
+                            "Where unresolved flagged sentences go "
+                            "(UI default: human/HITL; ignores CLI human_review_fallback in settings.json)."
+                        ))
     parser.add_argument("--pages", default=settings.get("pages"),
                         help="Optional 1-based page selection, e.g. '1-3'.")
     parser.add_argument("--reverse-translation", action="store_true",
@@ -889,24 +944,43 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _existing_ui_running(host: str, port: int) -> bool:
+    """Return True when our Review UI API is already listening at host:port."""
+    import urllib.request
+
+    probe_host = "127.0.0.1" if str(host) in {"0.0.0.0", "::", ""} else str(host)
+    try:
+        with urllib.request.urlopen(f"http://{probe_host}:{int(port)}/api/queue", timeout=1.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        return isinstance(payload, dict) and "workspace_loaded" in payload
+    except Exception:  # noqa: BLE001 - port may belong to an unrelated service
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     settings = load_settings()
-    target = Path(args.target).expanduser().resolve()
     input_file: Path | None = None
-    if target.is_dir():
-        project_target: Path | None = target
-    elif target.is_file():
-        ext = target.suffix.lower()
-        if ext not in SUPPORTED_EXTENSIONS:
-            raise SystemExit(
-                f"Unsupported input file extension {ext!r}; supported: "
-                f"{', '.join(sorted(SUPPORTED_EXTENSIONS))}"
-            )
-        project_target = None
-        input_file = target
+    if args.blank and args.target is not None:
+        parser.error("--blank cannot be combined with a positional target")
+    if args.blank or args.target is None:
+        project_target: Path | None = None
     else:
-        raise SystemExit(f"Target not found: {target}")
+        target = Path(args.target).expanduser().resolve()
+        if target.is_dir():
+            project_target = target
+        elif target.is_file():
+            ext = target.suffix.lower()
+            if ext not in SUPPORTED_EXTENSIONS:
+                raise SystemExit(
+                    f"Unsupported input file extension {ext!r}; supported: "
+                    f"{', '.join(sorted(SUPPORTED_EXTENSIONS))}"
+                )
+            project_target = None
+            input_file = target
+        else:
+            raise SystemExit(f"Target not found: {target}")
 
     provider_project = project_target or (input_file.with_suffix("") if input_file is not None else Path("workspaces").resolve())
     provider_cfg = build_provider_config(args)
@@ -979,18 +1053,27 @@ def main(argv: list[str] | None = None) -> int:
             llm_cfg, provider_project
         )
     pipeline_config = {**llm_cfg, **providers}
-    server = create_server(
-        project_target,
-        tsv_path=args.tsv,
-        candidates_path=args.candidates,
-        kb_dir=getattr(args, "kb_dir", None),
-        terminology_dir=args.terminology_dir,
-        translator_fn=translator_fn,
-        workspaces_dir=args.workspaces_dir,
-        pipeline_config=pipeline_config,
-        host=args.host,
-        port=args.port,
-    )
+    url = f"http://{args.host}:{args.port}/"
+    try:
+        server = create_server(
+            project_target,
+            tsv_path=args.tsv,
+            candidates_path=args.candidates,
+            kb_dir=getattr(args, "kb_dir", None),
+            terminology_dir=args.terminology_dir,
+            translator_fn=translator_fn,
+            workspaces_dir=args.workspaces_dir,
+            pipeline_config=pipeline_config,
+            host=args.host,
+            port=args.port,
+        )
+    except SystemExit as exc:
+        if "already in use" in str(exc) and _existing_ui_running(args.host, args.port):
+            print(f"Review UI already running at {url}")
+            if not args.no_browser:
+                webbrowser.open(url)
+            return 0
+        raise
     if input_file is not None and server.job_runner is not None:
         job = server.job_runner.submit_upload(input_file.name, input_file.read_bytes())
         server.active_job_id = str(job["job_id"])

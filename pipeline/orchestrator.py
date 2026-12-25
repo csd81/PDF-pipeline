@@ -96,43 +96,62 @@ def resolve_phase(phase_name: str) -> Any:
 
 
 def restore_source_config(project: Path | str, config: dict[str, Any]) -> None:
-    """Populate source_document/source_pdf from ingest artifacts so resumed runs match fingerprints."""
+    """Populate source path config from ingest artifacts so resumed runs match fingerprints."""
     if config.get("source_document") and config.get("source_pdf"):
         return
     root = Path(project)
     ingest_dir = root / "project" / "artifacts" / "ingest"
-    source_path: Path | None = None
+    source_paths: list[Path] = []
     manifest_path = ingest_dir / "manifest.json"
     if manifest_path.is_file():
         try:
             manifest = read_json(manifest_path)
             inputs = manifest.get("inputs") if isinstance(manifest, Mapping) else None
-            entry = inputs.get("source_document") if isinstance(inputs, Mapping) else None
-            raw = entry.get("path") if isinstance(entry, Mapping) else entry
-            if isinstance(raw, str) and raw:
-                candidate = Path(raw)
-                if not candidate.is_absolute():
-                    candidate = root / candidate
-                if candidate.is_file():
-                    source_path = candidate.resolve()
+            if isinstance(inputs, Mapping):
+                keys = sorted(
+                    (str(k) for k in inputs if k == "source_document" or str(k).startswith("source_document_")),
+                    key=lambda k: (0, 0) if k == "source_document" else (
+                        1, int(k.rsplit("_", 1)[-1]) if k.rsplit("_", 1)[-1].isdigit() else 999999
+                    ),
+                )
+                for key in keys:
+                    entry = inputs.get(key)
+                    raw = entry.get("path") if isinstance(entry, Mapping) else entry
+                    if not isinstance(raw, str) or not raw:
+                        continue
+                    candidate = Path(raw)
+                    if not candidate.is_absolute():
+                        candidate = root / candidate
+                    if candidate.is_file():
+                        source_paths.append(candidate.resolve())
         except (OSError, ValueError, TypeError):
-            source_path = None
-    if source_path is None and ingest_dir.is_dir():
+            source_paths = []
+    if not source_paths and ingest_dir.is_dir():
         for ext in (".pdf", ".tex", ".docx", ".md", ".txt"):
             candidate = ingest_dir / f"source{ext}"
             if candidate.is_file():
-                source_path = candidate.resolve()
+                source_paths = [candidate.resolve()]
                 break
-    if source_path is None:
+    if not source_paths:
+        try:
+            from pipeline.workspaces import workspace_source_paths
+            source_paths = workspace_source_paths(root)
+        except (ImportError, OSError):
+            source_paths = []
+    if not source_paths:
         return
-    src_str = str(source_path)
-    ext = source_path.suffix.lower()
+    src_str = str(source_paths[0])
+    ext = source_paths[0].suffix.lower()
     config.setdefault("source_document", src_str)
     config.setdefault("source_pdf", src_str)
+    if len(source_paths) > 1:
+        config.setdefault("source_documents", [str(path) for path in source_paths])
     if ext:
         config.setdefault("source_format", ext.lstrip("."))
     if "strict_source_lock" not in config:
-        config["strict_source_lock"] = ext in {".pdf", ".tex"}
+        config["strict_source_lock"] = any(
+            path.suffix.lower() in {".pdf", ".tex"} for path in source_paths
+        )
 
 
 def default_phase_registry() -> dict[str, Any]:

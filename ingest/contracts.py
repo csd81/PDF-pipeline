@@ -10,6 +10,7 @@ PHASE = "ingest"
 CONFIG_KEYS: tuple[str, ...] = tuple(
     dict.fromkeys((
         "source_document",
+        "source_documents",
         "source_pdf",
         "source_document_path",
         "source_pdf_path",

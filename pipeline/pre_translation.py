@@ -38,6 +38,47 @@ _NON_ENTITY_CAPS = frozenset({
     "FRIDAY", "SATURDAY", "SUNDAY",
 })
 
+# Multi-word Title Case phrases made only of these ordinary academic/domain
+# words are section/topic names (e.g. "Language Models", "Deep Learning"),
+# not named entities and must remain freely translatable.
+_GENERIC_TITLE_WORDS = frozenset({
+    "the", "a", "an", "this", "that", "these", "those", "of", "for", "and",
+    "deep", "learning", "language", "languages", "model", "models", "image",
+    "images", "basics", "advanced", "neural", "network", "networks", "machine",
+    "data", "science", "sciences", "computer", "vision", "natural", "processing",
+    "reinforcement", "generative", "adversarial", "diffusion", "transformer",
+    "transformers", "optimization", "probability", "statistics", "information",
+    "theory", "calculus", "linear", "algebra", "mathematics", "tools", "preface",
+    "installation", "notation", "introduction", "summary", "references", "appendix",
+    "chapter", "chapters", "section", "sections", "part", "parts", "attention",
+    "recurrent", "convolutional", "modern", "statistical", "foundations",
+    "preliminaries", "guide", "performance", "computing", "programming", "dynamic",
+    "systems", "recommender", "audio", "speech", "graph", "graphs", "predictive",
+    "applied", "physics", "chemistry", "biology", "engineering", "analysis",
+    "methods", "method", "applications", "application", "principles", "practice",
+    "practices", "overview", "background", "conclusion", "discussion", "results",
+    "experiments", "study", "modeling", "modelling", "artificial", "intelligence",
+    "about", "one", "two", "three", "four", "five", "medium", "combining", "code",
+    "target", "audience", "first", "second", "third", "edition", "contributors",
+    "since", "january", "february", "march", "april", "may", "june", "july",
+    "august", "september", "october", "november", "december", "read", "later",
+    "notebook", "notebooks", "disk", "space", "file", "explorer", "import",
+    "imports", "standard", "specific", "framework", "frameworks", "use", "using",
+    "how", "what", "why", "when", "where", "which", "who", "this", "that", "these",
+    "those", "our", "your", "their", "its", "his", "her", "we", "you", "they",
+    "is", "are", "be", "to", "from", "by", "with", "without", "as", "at", "or",
+    "and", "but", "if", "then", "else", "in", "on", "into", "over", "under",
+    "between", "among", "across", "through", "after", "before", "during", "while",
+    "more", "most", "less", "least", "many", "much", "few", "several", "all",
+    "any", "each", "every", "both", "other", "another", "such", "same", "different",
+    "old", "good", "best", "better", "high", "low", "large", "small", "main", "key",
+    "core", "basic", "simple", "general", "common", "practical", "hands-on",
+    "content", "structure", "book", "books", "preface", "foundation", "foundations",
+    "import", "imports", "framework", "frameworks", "explorer",
+})
+
+_HEADING_KINDS = frozenset({"title", "heading", "heading1", "heading2", "heading3", "heading4", "heading5", "heading6"})
+
 _NON_TRANSLATABLE_KINDS = frozenset({
     "equation", "math", "formula", "inline_math", "display_math", "code",
     "reference", "references", "bibliography", "bibitem",
@@ -81,17 +122,34 @@ def extract_protected_tokens(text: str) -> list[dict[str, str]]:
     return found
 
 
-def extract_named_entities(text: str) -> list[str]:
-    """Extract acronyms, standard codes, and multi-word capitalized proper nouns."""
+def _is_heading_kind(kind: Any) -> bool:
+    key = str(kind or "").strip().casefold()
+    return key in _HEADING_KINDS or key.startswith("heading")
+
+
+def extract_named_entities(text: str, *, kind: Any = "") -> list[str]:
+    """Extract acronyms, standard codes, and multi-word capitalized proper nouns.
+
+    Heading/title segments keep acronym/code detection but skip Title Case
+    proper-noun matching, and generic academic/topic phrases are excluded so
+    ordinary capitalized wording stays translatable.
+    """
     entities: list[str] = []
     seen: set[str] = set()
-    for pattern in (_STANDARD_CODE_RE, _ACRONYM_RE, _PROPER_NOUN_RE):
+    patterns = [_STANDARD_CODE_RE, _ACRONYM_RE]
+    if not _is_heading_kind(kind):
+        patterns.append(_PROPER_NOUN_RE)
+    for pattern in patterns:
         for match in pattern.finditer(text):
             ent = match.group(0).strip()
             if pattern is _ACRONYM_RE and ent in _NON_ENTITY_CAPS:
                 continue
-            if pattern is _PROPER_NOUN_RE and ent.split()[-1] in {"Science", "Sciences"}:
-                continue
+            if pattern is _PROPER_NOUN_RE:
+                words = ent.split()
+                if words[-1] in {"Science", "Sciences"}:
+                    continue
+                if all(word.casefold() in _GENERIC_TITLE_WORDS for word in words):
+                    continue
             if ent and ent not in seen:
                 seen.add(ent)
                 entities.append(ent)
@@ -145,7 +203,7 @@ def analyze_segments(
         page = seg.get("page")
 
         protected = extract_protected_tokens(src)
-        entities = extract_named_entities(src)
+        entities = extract_named_entities(src, kind=seg.get("kind"))
         for ent in entities:
             all_entities[ent] = all_entities.get(ent, 0) + 1
 
@@ -252,7 +310,7 @@ def check_protected_and_glossary(
                 })
 
         # 2. Named entities must survive (exact stems, target inflection allowed)
-        for entity in extract_named_entities(src):
+        for entity in extract_named_entities(src, kind=seg.get("kind")):
             if not _target_phrase_present(entity, tgt):
                 issues.append({"code": "named_entity_missing", "id": sid, "entity": entity})
 

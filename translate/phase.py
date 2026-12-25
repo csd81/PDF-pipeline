@@ -17,7 +17,7 @@ from pipeline.phase_helpers import (
     upstream_failed_result,
 )
 from pipeline.quality_adapter import terminology_input_files
-from pipeline.review_tsv import segment_statuses, write_review_tsv
+from pipeline.review_tsv import segment_statuses, write_bitext_tsv, write_review_tsv
 
 from . import contracts, implementation, validator
 
@@ -55,6 +55,16 @@ class TranslatePhase:
             if res.get("passed")
             else {"status": "not_evaluated", "passed": False, "issues": []}
         )
+        # Fail closed: only a complete stage result may commit a passing gate.
+        if res.get("passed") and str(res.get("stage") or "") not in {"", "complete"}:
+            stage_code = f"translate_stage_{res.get('stage')}"
+            if v.get("passed") and q.get("passed"):
+                v = {
+                    **v,
+                    "status": "failed",
+                    "passed": False,
+                    "issues": [*list(v.get("issues") or []), {"code": stage_code}],
+                }
 
         outputs: dict[str, Any] = {}
         segments = (res.get("doc") or {}).get("segments") or []
@@ -89,6 +99,10 @@ class TranslatePhase:
                     outputs["figures"] = fig["path"]
                 for key, path in fig.get("asset_paths", []):
                     outputs[key] = path
+            if segments:
+                outputs["translation_bitext"] = write_bitext_tsv(
+                    staged / "bitext.tsv", segments,
+                )
             v = apply_segment_page_gate(staged, self.phase, segments, v, q, outputs)
             if v.get("passed") and q.get("passed"):
                 statuses = segment_statuses(segments, v, q)

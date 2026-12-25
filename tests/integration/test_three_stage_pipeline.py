@@ -47,9 +47,13 @@ class ThreeStagePipelineTests(unittest.TestCase):
             self.assertTrue((p2_dir / "translation.json").is_file())
             self.assertTrue((p2_dir / "context.json").is_file())
             self.assertTrue((p2_dir / "review.tsv").is_file())
+            self.assertTrue((p2_dir / "bitext.tsv").is_file())
+            bitext = (p2_dir / "bitext.tsv").read_text(encoding="utf-8")
+            self.assertIn("segment_id\tpage\tsection\tsource_text\ttarget_text", bitext)
+            self.assertIn("Regularization reduces variance.", bitext)
             self.assertFalse((p2_dir / "figures.json").exists())
             p2_manifest = read_json(p2_dir / "manifest.json")
-            for key in ("translation", "context", "review_tsv", "page_gate"):
+            for key in ("translation", "context", "review_tsv", "translation_bitext", "page_gate"):
                 self.assertIn(key, p2_manifest["outputs"])
 
             p3_dir = project / "project/artifacts/export"
@@ -137,20 +141,29 @@ class ThreeStagePipelineTests(unittest.TestCase):
             self.assertTrue((project / "results/target.pdf").is_file())
 
     def test_cli_needs_review_then_resume_applies_edited_p2_review_tsv(self) -> None:
+        import contextlib
+        import io
+
         from pipeline.cli import main as cli_main
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             source = tmp / "input.md"
             source.write_text("The model uses 16 GB of memory.\n", encoding="utf-8")
-            project = tmp / "input"
+            workspaces = tmp / "workspaces"
             wrong = {"translator": lambda seg, g=None: "A modell 32 GB memóriát használ."}
+            buf = io.StringIO()
             with patch("pipeline.cli.build_provider_callables", return_value=wrong):
-                rc = cli_main([
-                    "run", str(source),
-                    "--kb-dir", str(tmp / "kb"), "--model", "fake-model", "--json",
-                ])
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_main([
+                        "run", str(source),
+                        "--workspaces-dir", str(workspaces),
+                        "--kb-dir", str(tmp / "kb"), "--model", "fake-model", "--json",
+                    ])
             self.assertEqual(rc, 1)
+            payload = json.loads(buf.getvalue().strip().splitlines()[-1])
+            project = Path(payload["project"])
+            self.assertEqual(project.parent, workspaces.resolve())
             review_tsv = project / "project" / "review" / "translate_human_review.tsv"
             self.assertTrue(review_tsv.is_file())
             lines = review_tsv.read_text(encoding="utf-8").splitlines()
@@ -161,13 +174,185 @@ class ThreeStagePipelineTests(unittest.TestCase):
 
             with patch("pipeline.cli.build_provider_callables", return_value=wrong):
                 rc2 = cli_main([
-                    "run", str(source),
+                    "run", str(project),
                     "--kb-dir", str(tmp / "kb"), "--model", "fake-model",
                     "--resume", "--json",
                 ])
             self.assertEqual(rc2, 0)
             self.assertIn("A modell 16 GB memóriát használ.", (project / "results" / "target.md").read_text(encoding="utf-8"))
             self.assertTrue((project / "results" / "summary.json").is_file())
+
+    def test_cli_add_command_registers_files_without_running_pipeline(self) -> None:
+        import contextlib
+        import io
+
+        from pipeline.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            workspaces = tmp / "workspaces"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    cli_main(["init", "add_proj", "--workspaces-dir", str(workspaces)]),
+                    0,
+                )
+            project = workspaces / "add_proj"
+            first = tmp / "one.md"
+            second = tmp / "two.md"
+            first.write_text("# One\n\nFirst body.\n", encoding="utf-8")
+            second.write_text("# Two\n\nSecond body.\n", encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main([
+                    "add", str(project), str(first), str(second), "--json",
+                ])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue().strip().splitlines()[-1])
+            self.assertEqual([item["filename"] for item in payload["added"]], ["one.md", "two.md"])
+            self.assertEqual(payload["source_count"], 2)
+            self.assertEqual(sorted(p.name for p in (project / "uploads").iterdir()), ["one.md", "two.md"])
+            registry = json.loads((project / "sources.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["filename"] for item in registry["sources"]], ["one.md", "two.md"])
+            self.assertFalse((project / "project" / "artifacts").exists())
+
+            # Adding the exact same file again is rejected and leaves the project unchanged.
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as dup_ctx:
+                    cli_main(["add", str(project), str(first)])
+            self.assertEqual(dup_ctx.exception.code, 2)
+            self.assertEqual(sorted(p.name for p in (project / "uploads").iterdir()), ["one.md", "two.md"])
+            registry2 = json.loads((project / "sources.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["filename"] for item in registry2["sources"]], ["one.md", "two.md"])
+
+            # Explicit ingest command builds the canonical model without translating.
+            buf_ingest = io.StringIO()
+            with contextlib.redirect_stdout(buf_ingest):
+                rc_ingest = cli_main([
+                    "ingest", str(project), "--mock-mode", "--json",
+                ])
+            self.assertEqual(rc_ingest, 0)
+            ingest_payload = json.loads(buf_ingest.getvalue().strip().splitlines()[-1])
+            self.assertEqual(ingest_payload["status"], "partial_complete")
+            self.assertEqual(ingest_payload["source_count"], 2)
+            self.assertTrue((project / "project/artifacts/ingest/document_model.json").is_file())
+            self.assertFalse((project / "project/artifacts/translate").exists())
+
+            # Explicit translate command runs only the translate stage after ingest.
+            buf_translate = io.StringIO()
+            with contextlib.redirect_stdout(buf_translate):
+                rc_translate = cli_main([
+                    "translate", str(project), "--mock-mode", "--json",
+                ])
+            self.assertEqual(rc_translate, 0)
+            translate_payload = json.loads(buf_translate.getvalue().strip().splitlines()[-1])
+            self.assertEqual(translate_payload["status"], "partial_complete")
+            self.assertTrue((project / "project/artifacts/translate/translation.json").is_file())
+            self.assertTrue((project / "project/artifacts/translate/bitext.tsv").is_file())
+            self.assertFalse((project / "project/artifacts/export").exists())
+
+    def test_cli_init_creates_named_empty_project_then_adds_file(self) -> None:
+        import contextlib
+        import io
+
+        from pipeline.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            workspaces = tmp / "workspaces"
+            kb = tmp / "kb"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main([
+                    "init", "my_project",
+                    "--workspaces-dir", str(workspaces), "--json",
+                ])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue().strip().splitlines()[-1])
+            project = Path(payload["project"])
+            self.assertTrue(payload["created"])
+            self.assertEqual(project, (workspaces / "my_project").resolve())
+            self.assertTrue((project / "project").is_dir())
+            self.assertTrue((project / "uploads").is_dir())
+            registry = json.loads((project / "sources.json").read_text(encoding="utf-8"))
+            self.assertEqual(registry["sources"], [])
+
+            source = tmp / "chapter.md"
+            source.write_text("# Chapter\n\nRegularization reduces variance.\n", encoding="utf-8")
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc_run = cli_main([
+                    "run", str(project), str(source),
+                    "--kb-dir", str(kb), "--mock-mode", "--json",
+                ])
+            self.assertEqual(rc_run, 0)
+            self.assertTrue((project / "uploads" / "chapter.md").is_file())
+            model = read_json(project / "project/artifacts/ingest/document_model.json")
+            self.assertEqual(model["page_count"], 1)
+
+    def test_cli_multi_file_run_and_add_files_to_existing_workspace(self) -> None:
+        import contextlib
+        import io
+
+        from pipeline.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            a = tmp / "a.md"
+            b = tmp / "b.md"
+            c = tmp / "c.md"
+            a.write_text("# First\n\nRegularization reduces variance.\n", encoding="utf-8")
+            b.write_text("# Second\n\nThe model uses 16 GB of memory.\n", encoding="utf-8")
+            c.write_text("# Third\n\nDropout reduces overfitting.\n", encoding="utf-8")
+            kb = tmp / "kb"
+            workspaces = tmp / "workspaces"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main([
+                    "run", str(a), str(b),
+                    "--workspaces-dir", str(workspaces),
+                    "--kb-dir", str(kb), "--mock-mode", "--json",
+                ])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue().strip().splitlines()[-1])
+            project = Path(payload["project"])
+            self.assertEqual(project.parent, workspaces.resolve())
+            self.assertEqual(sorted(p.name for p in (project / "uploads").iterdir()), ["a.md", "b.md"])
+            registry = json.loads((project / "sources.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["filename"] for item in registry["sources"]], ["a.md", "b.md"])
+            model = read_json(project / "project/artifacts/ingest/document_model.json")
+            self.assertEqual(model["page_count"], 2)
+            self.assertEqual([item["filename"] for item in model["source_files"]], ["a.md", "b.md"])
+            self.assertEqual([p["page"] for p in model["pages"]], [1, 2])
+            self.assertEqual(len({o["id"] for p in model["pages"] for o in p["objects"]}), 4)
+            target_md = (project / "results/target.md").read_text(encoding="utf-8")
+            self.assertIn("Regularization reduces variance.", target_md)
+            self.assertIn("The model uses 16 GB of memory.", target_md)
+
+            # Resume on the workspace must skip all three phases.
+            buf_resume = io.StringIO()
+            with contextlib.redirect_stdout(buf_resume):
+                rc_resume = cli_main([
+                    "run", str(project), "--kb-dir", str(kb),
+                    "--mock-mode", "--resume", "--json",
+                ])
+            self.assertEqual(rc_resume, 0)
+            resume_payload = json.loads(buf_resume.getvalue().strip().splitlines()[-1])
+            self.assertTrue(all(record["skipped"] for record in resume_payload["records"]))
+
+            # Adding a new file to the existing workspace re-ingests all sources.
+            buf_add = io.StringIO()
+            with contextlib.redirect_stdout(buf_add):
+                rc_add = cli_main([
+                    "run", str(project), str(c), "--kb-dir", str(kb),
+                    "--mock-mode", "--json",
+                ])
+            self.assertEqual(rc_add, 0)
+            registry2 = json.loads((project / "sources.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["filename"] for item in registry2["sources"]], ["a.md", "b.md", "c.md"])
+            model2 = read_json(project / "project/artifacts/ingest/document_model.json")
+            self.assertEqual(model2["page_count"], 3)
+            self.assertEqual([item["filename"] for item in model2["source_files"]], ["a.md", "b.md", "c.md"])
+            self.assertIn("Dropout reduces overfitting.", (project / "results/target.md").read_text(encoding="utf-8"))
 
     def test_source_tex_ingest_and_source_document_alias(self) -> None:
         with tempfile.TemporaryDirectory() as td:

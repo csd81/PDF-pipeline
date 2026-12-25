@@ -1,4 +1,4 @@
-"""Stateless diff-to-rule distiller for HITL MTQA (zero bitext persistence)."""
+"""Stateless diff-to-rule distiller for HITL MTQA (zero bitext persistence in the central KB)."""
 from __future__ import annotations
 
 import csv

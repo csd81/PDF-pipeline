@@ -453,14 +453,18 @@ class AuditRegressionTests(unittest.TestCase):
                 build_parser().parse_args(["run", "--source", "x.pdf"])
             with self.assertRaises(SystemExit):
                 build_parser().parse_args(["export", "--project", "ws"])
-            with self.assertRaises(SystemExit):
-                build_server_parser().parse_args([])
         cli_args = build_parser().parse_args(["run", "paper.pdf"])
         self.assertEqual(cli_args.target, Path("paper.pdf"))
         project_args = build_parser().parse_args(["queue", "workspace_dir"])
         self.assertEqual(project_args.target, Path("workspace_dir"))
         server_args = build_server_parser().parse_args(["workspace_dir"])
         self.assertEqual(server_args.target, Path("workspace_dir"))
+        # UI server may start blank (no target) or with --blank/--idle.
+        server_blank = build_server_parser().parse_args([])
+        self.assertIsNone(server_blank.target)
+        self.assertFalse(server_blank.blank)
+        self.assertTrue(build_server_parser().parse_args(["--blank"]).blank)
+        self.assertTrue(build_server_parser().parse_args(["--idle"]).blank)
 
     def test_cli_and_server_auto_learn_defaults_and_overrides(self):
         from core.settings import load_settings
@@ -471,27 +475,34 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(defaults.get("llm_strong_model"), "gpt-6.1-sol")
         self.assertEqual(defaults.get("auto_learn_mode"), "auto_promote")
         self.assertEqual(defaults.get("auto_learn_promotion_threshold"), 3)
+        self.assertEqual(defaults.get("human_review_fallback"), "strong")
 
         cli_default = build_config(build_parser().parse_args(["run", "x.pdf"]))
         self.assertEqual(cli_default.get("auto_learn_mode"), "auto_promote")
         self.assertEqual(cli_default.get("auto_learn_promotion_threshold"), 3)
+        self.assertEqual(cli_default.get("human_review_fallback"), "strong")
 
         cli_override = build_config(build_parser().parse_args([
             "run", "x.pdf", "--auto-learn-mode", "stage_only",
             "--auto-learn-promotion-threshold", "4",
+            "--human-fallback", "human",
         ]))
         self.assertEqual(cli_override.get("auto_learn_mode"), "stage_only")
         self.assertEqual(cli_override.get("auto_learn_promotion_threshold"), 4)
+        self.assertEqual(cli_override.get("human_review_fallback"), "human")
 
         server_default = build_server_parser().parse_args(["."])
         self.assertEqual(server_default.auto_learn_mode, "stage_only")
         self.assertEqual(server_default.auto_learn_promotion_threshold, 3)
+        self.assertEqual(server_default.human_fallback, "human")
         server_override = build_server_parser().parse_args([
             ".", "--auto-learn-mode", "auto_promote",
             "--auto-learn-promotion-threshold", "5",
+            "--human-fallback", "strong",
         ])
         self.assertEqual(server_override.auto_learn_mode, "auto_promote")
         self.assertEqual(server_override.auto_learn_promotion_threshold, 5)
+        self.assertEqual(server_override.human_fallback, "strong")
 
         # Without explicit shared-settings keys, CLI and UI have safe fallback defaults.
         with tempfile.TemporaryDirectory() as td:
@@ -500,19 +511,25 @@ class AuditRegressionTests(unittest.TestCase):
             with patch.dict(os.environ, {"PIPELINE_SETTINGS_FILE": str(settings_file)}, clear=False):
                 cli_fallback = build_config(build_parser().parse_args(["run", "x.pdf"]))
                 self.assertEqual(cli_fallback.get("auto_learn_mode"), "auto_promote")
+                self.assertEqual(cli_fallback.get("human_review_fallback"), "strong")
                 server_fallback = build_server_parser().parse_args(["."])
                 self.assertEqual(server_fallback.auto_learn_mode, "stage_only")
+                self.assertEqual(server_fallback.human_fallback, "human")
 
-            # UI ignores CLI auto_learn_mode and honors ui_auto_learn_mode instead.
+            # UI ignores CLI auto_learn_mode/human_review_fallback and honors ui_* keys instead.
             settings_file.write_text(json.dumps({
                 "auto_learn_mode": "stage_only",
                 "ui_auto_learn_mode": "auto_promote",
+                "human_review_fallback": "human",
+                "ui_human_review_fallback": "strong",
             }), encoding="utf-8")
             with patch.dict(os.environ, {"PIPELINE_SETTINGS_FILE": str(settings_file)}, clear=False):
                 cli_split = build_config(build_parser().parse_args(["run", "x.pdf"]))
                 self.assertEqual(cli_split.get("auto_learn_mode"), "stage_only")
+                self.assertEqual(cli_split.get("human_review_fallback"), "human")
                 server_split = build_server_parser().parse_args(["."])
                 self.assertEqual(server_split.auto_learn_mode, "auto_promote")
+                self.assertEqual(server_split.human_fallback, "strong")
 
     def test_cli_explicit_service_tier_and_effort_without_model(self):
         parser = build_parser()
@@ -695,18 +712,27 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertIn("kb-stats", proc.stdout)
 
         with tempfile.TemporaryDirectory() as td:
+            import contextlib
             tmp = Path(td)
             source = tmp / "sample.md"
-            project = tmp / "sample"
             source.write_text("# Notes\n\nRegularization reduces variance.\n", encoding="utf-8")
             kb = tmp / "kb"
-            self.assertEqual(
-                cli_main([
-                    str(source),
-                    "--kb-dir", str(kb), "--mock-mode", "--json",
-                ]),
-                0,
-            )
+            workspaces = tmp / "workspaces"
+            buf_run = io.StringIO()
+            with contextlib.redirect_stdout(buf_run):
+                self.assertEqual(
+                    cli_main([
+                        str(source),
+                        "--workspaces-dir", str(workspaces),
+                        "--kb-dir", str(kb), "--mock-mode", "--json",
+                    ]),
+                    0,
+                )
+            run_payload = json.loads(buf_run.getvalue().strip().splitlines()[-1])
+            project = Path(run_payload["project"])
+            self.assertEqual(project.parent, workspaces.resolve())
+            self.assertFalse((tmp / "sample").exists())
+            self.assertTrue((project / "uploads" / "sample.md").is_file())
             tsv = project / "project" / "review" / "translate_human_review.tsv"
             if not tsv.is_file():
                 tsv = project / "project" / "artifacts" / "translate" / "review.tsv"

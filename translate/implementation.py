@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from core.config import RuntimeConfig
 from core.io_utils import write_json
 from pipeline.phase_helpers import committed_artifact_path, resolve_document_model_path
 from core.progress import ProgressCallback, notify_progress
@@ -28,6 +29,7 @@ def _write_human_review(
     issue_map: dict[str, list[str]],
     *,
     stage: str = "translate",
+    config: dict[str, Any] | None = None,
 ) -> Path | None:
     if not issue_map:
         return None
@@ -53,7 +55,14 @@ def _write_human_review(
         }
     if not selected:
         return None
-    return write_review_tsv(p2_tsv, selected, stage, statuses)
+    cfg = config or {}
+    rt = RuntimeConfig.from_mapping(cfg)
+    return write_review_tsv(
+        p2_tsv, selected, stage, statuses,
+        source_language=rt.source_language,
+        target_language=rt.target_language,
+        terminology_dir=cfg.get("terminology_dir"),
+    )
 
 
 def _issues_by_segment(*reports: dict[str, Any]) -> dict[str, list[str]]:
@@ -81,13 +90,15 @@ def _ensure_translation_review(
     p6_res: dict[str, Any],
     v_t: dict[str, Any],
     q_t: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
 ) -> None:
     review_tsv, _cand = review_paths(project)
     if review_tsv.is_file():
         return
     issue_map = _issues_by_segment(v_t, q_t)
     segments = (p6_res.get("doc") or {}).get("segments") or []
-    _write_human_review(project, segments, issue_map)
+    _write_human_review(project, segments, issue_map, config=config)
 
 
 def _revert_proofread_regressions(
@@ -167,7 +178,7 @@ def run_translation(
     v_t = stage_val.validate_translation(trans_res, config)
     q_t = stage_val.evaluate_translation(trans_res, config)
     if not (v_t.get("passed") and q_t.get("passed")):
-        _ensure_translation_review(project, trans_res, v_t, q_t)
+        _ensure_translation_review(project, trans_res, v_t, q_t, config=config)
         notify_progress(progress, "Flagged segments require human review; review queue prepared")
         return {
             "passed": True,
@@ -204,7 +215,7 @@ def run_translation(
 
     if not proof_res.get("passed", True):
         issue_map = {"<document>": [str(proof_res.get("error") or "proofread_failed")]}
-        _write_human_review(project, trans_res.get("doc", {}).get("segments", []), issue_map)
+        _write_human_review(project, trans_res.get("doc", {}).get("segments", []), issue_map, config=config)
         return {
             "passed": True,
             "stage": "proofread_failed",
@@ -227,9 +238,24 @@ def run_translation(
             issue_map = _issues_by_segment(v_p, q_p)
             _write_human_review(
                 project, proof_res.get("doc", {}).get("segments", []), issue_map,
+                config=config,
             )
+            return {
+                "passed": True,
+                "stage": "proofread_review",
+                "doc": proof_res.get("doc") or trans_res["doc"],
+                "translate": trans_res,
+                "figures": fig_res,
+                "proofread": proof_res,
+                "translate_v": v_t,
+                "translate_q": q_t,
+                "proofread_v": v_p,
+                "proofread_q": q_p,
+                "project": project,
+            }
 
-    # Publish the proofread document as the canonical stage translation.
+    # Publish the proofread document as the canonical stage translation only
+    # after its gates passed; failed proofread docs must not leak to disk.
     if proof_res.get("doc") is not None and Path(trans_res["trans_path"]).parent == Path(out_dir):
         write_json(trans_res["trans_path"], proof_res["doc"])
 
@@ -243,6 +269,8 @@ def run_translation(
             "proofread": proof_res,
             "translate_v": v_t,
             "translate_q": q_t,
+            "proofread_v": v_p,
+            "proofread_q": q_p,
             "project": project,
         }
 
@@ -256,5 +284,7 @@ def run_translation(
         "figures": fig_res,
         "translate_v": v_t,
         "translate_q": q_t,
+        "proofread_v": v_p,
+        "proofread_q": q_p,
         "project": project,
     }

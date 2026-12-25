@@ -375,6 +375,97 @@ class SegmentRuleHintsTests(unittest.TestCase):
         )
 
 
+class BitextReuseTests(unittest.TestCase):
+    def test_exact_project_bitext_skips_retranslation_and_proofreading(self) -> None:
+        from translate.proofread_implementation import proofread
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            _write_project_model(project, ["Exact sentence stays."])
+            committed = project / "project/artifacts/translate"
+            committed.mkdir(parents=True, exist_ok=True)
+            write_json(committed / "translation.json", {
+                "schema_version": 1, "lock_id": "previous-model", "page_count": 1,
+                "source_language": "en", "target_language": "hu", "glossary": {},
+                "segments": [{
+                    "segment_id": "p1_b1", "page": 1, "kind": "paragraph",
+                    "section": "Methods", "source_text": "Exact sentence stays.",
+                    "target_text": "A pontos mondat marad.", "classification": "translatable",
+                }],
+            })
+            calls: list[object] = []
+
+            def translator(seg, glossary=None):
+                calls.append(("translate", seg))
+                return "WRONG"
+
+            def proofreader(seg):
+                calls.append(("proofread", seg))
+                return "WRONG"
+
+            cfg = {
+                "mock_mode": True,
+                "translator": translator,
+                "proofreader": proofreader,
+                "max_repair_attempts": 0,
+                "kb_dir": str(tmp / "kb"),
+                "terminology_dir": str(tmp / "terminology"),
+            }
+            res = translate(project, tmp / "staged", cfg)
+            self.assertTrue(res["passed"])
+            seg = res["doc"]["segments"][0]
+            self.assertEqual(seg["target_text"], "A pontos mondat marad.")
+            self.assertTrue(seg.get("bitext_reused"))
+            self.assertEqual(calls, [])
+
+            proof = proofread(
+                project, tmp / "staged_proof", cfg, translation_path=res["trans_path"],
+            )
+            self.assertTrue(proof["passed"])
+            self.assertEqual(proof["doc"]["segments"][0]["target_text"], "A pontos mondat marad.")
+            self.assertEqual(calls, [])
+
+    def test_project_review_proposal_overrides_committed_bitext(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            _write_project_model(project, ["Exact sentence stays."])
+            committed = project / "project/artifacts/translate"
+            committed.mkdir(parents=True, exist_ok=True)
+            write_json(committed / "translation.json", {
+                "schema_version": 1, "lock_id": "abc123", "page_count": 1,
+                "source_language": "en", "target_language": "hu", "glossary": {},
+                "segments": [{
+                    "segment_id": "p1_b1", "page": 1, "kind": "paragraph",
+                    "section": "Methods", "source_text": "Exact sentence stays.",
+                    "target_text": "A régi mondat.", "classification": "translatable",
+                }],
+            })
+            review_dir = project / "project/review"
+            review_dir.mkdir(parents=True, exist_ok=True)
+            write_review_tsv(
+                review_dir / "translate_human_review.tsv",
+                [{
+                    "segment_id": "p1_b1", "page": 1, "section": "Methods",
+                    "source_text": "Exact sentence stays.",
+                    "target_text": "A régi mondat.",
+                    "proposed_target_text": "A pontos mondat marad.",
+                }],
+                "translate", {"p1_b1": ("needs_review", "style")},
+            )
+            self.assertEqual(
+                translate(project, tmp / "staged", {
+                    "mock_mode": True, "kb_dir": str(tmp / "kb"),
+                    "terminology_dir": str(tmp / "terminology"),
+                    "review_tsv_path": str(review_dir / "translate_human_review.tsv"),
+                    "translator": lambda seg, g=None: "WRONG",
+                    "max_repair_attempts": 0,
+                })["doc"]["segments"][0]["target_text"],
+                "A pontos mondat marad.",
+            )
+
+
 class AutoLearnTests(unittest.TestCase):
     def test_auto_learn_promotes_only_after_three_zero_defect_escalations(self) -> None:
         sources = [
@@ -442,6 +533,74 @@ class AutoLearnTests(unittest.TestCase):
             self.assertEqual(
                 json.loads((kb_dir / "rule_candidates.json").read_text(encoding="utf-8")), {},
             )
+            self.assertFalse((kb_dir / "memory.jsonl").exists())
+
+    def test_auto_learn_accumulates_candidate_across_multi_file_pages(self) -> None:
+        sources = [
+            "The widget is small in file one.",
+            "The widget is small in file two.",
+            "The widget is small in file three.",
+        ]
+
+        def weak(segment, glossary=None):
+            return "A widget kicsi."
+
+        def strong(segment, glossary=None):
+            return "A kütyü kicsi."
+
+        def judge(segment):
+            if "kütyü" in str(segment.get("target_text") or ""):
+                return {"passed": True, "score": 0.95, "issues": []}
+            return {"passed": False, "score": 0.2, "issues": [
+                {"category": "terminology", "severity": "major", "message": "term"},
+            ]}
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            model_path = project / "project/artifacts/ingest/document_model.json"
+            model_path.parent.mkdir(parents=True, exist_ok=True)
+            pages = []
+            for page_no, text in enumerate(sources, start=1):
+                pages.append({
+                    "page": page_no, "width": 595.0, "height": 842.0,
+                    "source_file": f"file_{page_no}.md", "source_index": page_no,
+                    "source_page": 1,
+                    "objects": [{
+                        "id": f"p{page_no}_b1", "kind": "paragraph",
+                        "section": "Methods", "text": text, "reading_order": 1,
+                    }],
+                })
+            write_json(model_path, {
+                "schema_version": 1, "source_sha256": "multihash",
+                "source_format": "multi", "page_count": 3, "pages": pages,
+                "source_files": [
+                    {"filename": f"file_{i}.md", "page_start": i, "page_count": 1}
+                    for i in range(1, 4)
+                ],
+            })
+            term_dir = tmp / "terminology"
+            term_dir.mkdir()
+            kb_dir = tmp / "kb"
+            out_dir = project / "project/artifacts/translate"
+            out_dir.mkdir(parents=True)
+            cfg = {
+                "mock_mode": True, "kb_dir": str(kb_dir),
+                "terminology_dir": str(term_dir), "terminology_domain": "ml",
+                "translator": weak, "escalation_translator": strong,
+                "semantic_evaluator": judge, "semantic_evaluate_all": True,
+                "max_repair_attempts": 0, "auto_learn_mode": "auto_promote",
+                "auto_learn_promotion_threshold": 3,
+                "rule_distiller": FakeRuleDistiller([{
+                    "type": "glossary", "src_term": "widget",
+                    "preferred_hu": "kütyü", "confidence": 0.95,
+                }]),
+            }
+            result = translate(project, out_dir, cfg)
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["auto_learn"]["promoted"], 1)
+            glossary = (term_dir / "glossary.tsv").read_text(encoding="utf-8")
+            self.assertIn("widget\tkütyü\tml", glossary)
             self.assertFalse((kb_dir / "memory.jsonl").exists())
 
     def test_auto_learn_stage_only_keeps_rules_out_of_tsv(self) -> None:

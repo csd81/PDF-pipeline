@@ -997,9 +997,49 @@ def verify_agg_qa_evaluate(res: dict[str, Any]) -> dict[str, Any]:
 # Public stage gate entry points
 # ---------------------------------------------------------------------------
 
+def _multi_component_page(
+    res: dict[str, Any], page: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    components = res.get("components") or []
+    try:
+        index = int(page.get("source_index") or 0) - 1
+    except (TypeError, ValueError):
+        return None
+    if index < 0 or index >= len(components):
+        return None
+    component = components[index]
+    if not isinstance(component, dict):
+        return None
+    local_page_no = page.get("source_page")
+    for candidate in (component.get("doc") or {}).get("pages", []):
+        if isinstance(candidate, dict) and candidate.get("page") == local_page_no:
+            return component, candidate
+    return None
+
+
+def _adapt_page_issues(
+    issues: list[dict[str, Any]], *, global_page: Any, local_page: Any,
+) -> list[dict[str, Any]]:
+    adapted: list[dict[str, Any]] = []
+    for issue in issues:
+        if isinstance(issue, dict) and issue.get("page") == local_page:
+            issue = {**issue, "page": global_page}
+        adapted.append(issue)
+    return adapted
+
+
 def validate_page(res: dict[str, Any], page: dict[str, Any]) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     issues.extend(model_val_validate_page(page).get("issues", []))
+    if res.get("mode") == "multi":
+        mapped = _multi_component_page(res, page)
+        if mapped is not None:
+            component, component_page = mapped
+            component_issues = validate_page(component, component_page).get("issues", [])
+            issues.extend(_adapt_page_issues(
+                component_issues, global_page=page.get("page"), local_page=component_page.get("page"),
+            ))
+        return {"status": "passed" if not issues else "failed", "passed": not issues, "issues": issues}
     if res.get("mode") in {"pdf", "pdf_strict"}:
         pno = page.get("page")
         for vis_page in res.get("p2", {}).get("doc", {}).get("pages", []):
@@ -1036,6 +1076,16 @@ def validate(res: dict[str, Any]) -> dict[str, Any]:
                 "asset_dir": res.get("out_dir"),
             },
         )
+    if res.get("mode") == "multi":
+        issues: list[dict[str, Any]] = []
+        for component in res.get("components") or []:
+            if isinstance(component, dict):
+                issues.extend(validate(component).get("issues", []))
+        issues.extend(model_val_validate(
+            res.get("doc", {}),
+            {"roundtrip_ok": res.get("roundtrip_ok", False), "project": None},
+        ).get("issues", []))
+        return {"status": "passed" if not issues else "failed", "passed": not issues, "issues": issues}
     issues: list[dict[str, Any]] = []
     issues.extend(extract_val_validate(res.get("p1", {})).get("issues", []))
     issues.extend(vision_val_validate(res.get("p2", {})).get("issues", []))
@@ -1065,6 +1115,15 @@ def evaluate_page(
 ) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     issues.extend(model_qa_evaluate_page(page).get("issues", []))
+    if res.get("mode") == "multi":
+        mapped = _multi_component_page(res, page)
+        if mapped is not None:
+            component, component_page = mapped
+            component_issues = evaluate_page(component, component_page, config).get("issues", [])
+            issues.extend(_adapt_page_issues(
+                component_issues, global_page=page.get("page"), local_page=component_page.get("page"),
+            ))
+        return {"status": "passed" if not issues else "failed", "passed": not issues, "issues": issues}
     if res.get("mode") in {"pdf", "pdf_strict"}:
         issues.extend(document_qa_evaluate_page(res.get("p3", {}), page).get("issues", []))
         if res.get("strict"):
@@ -1083,6 +1142,13 @@ def evaluate(
         }
     if res.get("mode") == "digital":
         return model_qa_evaluate(res.get("doc", {}))
+    if res.get("mode") == "multi":
+        issues: list[dict[str, Any]] = []
+        for component in res.get("components") or []:
+            if isinstance(component, dict):
+                issues.extend(evaluate(component, config).get("issues", []))
+        issues.extend(model_qa_evaluate(res.get("doc", {})).get("issues", []))
+        return {"status": "passed" if not issues else "failed", "passed": not issues, "issues": issues}
     issues: list[dict[str, Any]] = []
     issues.extend(extract_qa_evaluate(res.get("p1", {})).get("issues", []))
     issues.extend(vision_qa_evaluate(res.get("p2", {})).get("issues", []))

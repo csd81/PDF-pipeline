@@ -346,14 +346,15 @@ class CliTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             pdf = Path(tmp) / "sample.pdf"
-            project = pdf.with_suffix("")
             pdf.write_bytes(MINIMAL_PDF)
+            workspaces = Path(tmp) / "workspaces"
             original_build_config = cli.build_config
 
             def patched_build_config(args):
                 return {**original_build_config(args), "tex_compiler": fake_tex_compiler}
 
             base = ["run", str(pdf),
+                    "--workspaces-dir", str(workspaces),
                     "--pdf-mode", "not_requested", "--mock-mode", "--json"]
             with patch("pipeline.cli.build_config", side_effect=patched_build_config):
                 buf = io.StringIO()
@@ -362,13 +363,19 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 payload = json.loads(buf.getvalue().strip().splitlines()[-1])
                 self.assertEqual(payload["status"], "complete")
+                project = Path(payload["project"])
+                self.assertEqual(project.parent, workspaces.resolve())
+                self.assertTrue((project / "uploads" / "sample.pdf").is_file())
                 self.assertFalse(any(r["skipped"] for r in payload["records"]))
                 self.assertTrue((project / "results/target.md").is_file())
                 self.assertTrue((project / "results/source.md").is_file())
                 self.assertTrue((project / "results/final_approved.tsv").is_file())
                 buf2 = io.StringIO()
                 with contextlib.redirect_stdout(buf2):
-                    resume_rc = cli_main(base + ["--resume"])
+                    resume_rc = cli_main([
+                        "run", str(project),
+                        "--pdf-mode", "not_requested", "--mock-mode", "--resume", "--json",
+                    ])
                 self.assertEqual(resume_rc, 0)
                 payload2 = json.loads(buf2.getvalue().strip().splitlines()[-1])
                 self.assertTrue(all(r["skipped"] for r in payload2["records"]))

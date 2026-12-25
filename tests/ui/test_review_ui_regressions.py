@@ -47,6 +47,119 @@ from ui.redraft import propagate_fixes, redraft_item
 
 
 class AuditRegressionTests(unittest.TestCase):
+    def test_multisentence_review_marks_clean_sibling_and_partial_fix_exports(self):
+        from pipeline.decisions import load_decisions
+        from pipeline.review_store import ReviewStore
+        from pipeline.review_tsv import review_tsv_path, write_review_tsv
+        from ui.knowledge_db import KnowledgeDB
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            tsv = review_tsv_path(project)
+            tsv.parent.mkdir(parents=True, exist_ok=True)
+            seg = {
+                "segment_id": "p1_b1",
+                "page": 1,
+                "section": "Methods",
+                "source_text": "The model uses 16 GB of memory. The model has 2 layers.",
+                "target_text": "A modell 16 GB memóriát használ. A modell 5 réteget használ.",
+                "glossary_hits": {},
+            }
+            write_review_tsv(
+                tsv, [seg], "translate",
+                {"p1_b1": ("needs_review", "semantic_evaluator_issue")},
+                source_language="en", target_language="hu",
+            )
+            import csv
+            with tsv.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle, delimiter="\t"))
+            by_id = {row["alignment_id"]: row for row in rows}
+            self.assertEqual(by_id["p1_b1:s1"]["qa_status"], "passed")
+            self.assertEqual(by_id["p1_b1:s1"]["review_comment"], "")
+            self.assertEqual(by_id["p1_b1:s2"]["qa_status"], "needs_review")
+
+            store = ReviewStore(
+                project, tsv_path=tsv, knowledge_db=KnowledgeDB(kb_dir=tmp / "kb"),
+            )
+            store.save_proposal("p1_b1:s2", "A modell 2 réteget használ.")
+            expected = "A modell 16 GB memóriát használ. A modell 2 réteget használ."
+            decisions = load_decisions(project, {"review_tsv_path": str(tsv)})
+            self.assertEqual(decisions["p1_b1"], expected)
+            export = store.export_decisions_json()
+            self.assertEqual(export["exported_segments"], 1)
+            self.assertEqual(
+                json.loads((project / "decisions.json").read_text(encoding="utf-8"))["p1_b1"],
+                expected,
+            )
+
+    def test_revalidate_pending_filters_sentence_glossary_and_clears_status(self):
+        from pipeline.review_store import ReviewStore
+        from pipeline.review_tsv import review_tsv_path, write_review_tsv
+        from ui.knowledge_db import KnowledgeDB
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "proj"
+            tsv = review_tsv_path(project)
+            tsv.parent.mkdir(parents=True, exist_ok=True)
+            translate_dir = project / "project" / "artifacts" / "translate"
+            translate_dir.mkdir(parents=True, exist_ok=True)
+            (translate_dir / "translation.json").write_text(json.dumps({
+                "source_language": "en", "target_language": "hu", "glossary": {},
+                "segments": [{
+                    "segment_id": "p1_b1", "page": 1, "section": "Methods",
+                    "source_text": "First sentence mentions bias. Second sentence is clean.",
+                    "target_text": "Az első mondat elfogultságot említ. A második mondat tiszta.",
+                    "glossary_hits": {"bias": "torzítás", "second": "második"},
+                }],
+            }, ensure_ascii=False), encoding="utf-8")
+            write_review_tsv(
+                tsv,
+                [{
+                    "segment_id": "p1_b1", "page": 1, "section": "Methods",
+                    "source_text": "Second sentence is clean.",
+                    "target_text": "A második mondat tiszta.",
+                    "glossary_hits": {"bias": "torzítás", "second": "második"},
+                }],
+                "translate", {"p1_b1": ("needs_review", "numeric_mismatch")},
+            )
+            store = ReviewStore(
+                project, tsv_path=tsv, knowledge_db=KnowledgeDB(kb_dir=tmp / "kb"),
+            )
+            captured: dict[str, object] = {}
+
+            def fake_validate(**kwargs):
+                captured["glossary"] = kwargs.get("glossary")
+                return {"passed": True, "issues": []}
+
+            with patch("pipeline.review_store.validate_candidate_text", side_effect=fake_validate):
+                res = store.revalidate_pending(mark_clean_resolved=True)
+            self.assertEqual(res["now_clean_ids"], ["p1_b1:s1"])
+            self.assertEqual(captured["glossary"], {"second": "második"})
+            rows = store.read_rows()
+            self.assertEqual(rows[0]["qa_status"], "passed")
+            self.assertEqual(rows[0]["review_comment"], "")
+            self.assertEqual(rows[0]["proposed_target_text"], "A második mondat tiszta.")
+
+    def test_close_project_clears_active_job_and_ui_surfaces_rule_error(self):
+        from ui.server import create_server
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            server = create_server(
+                None, kb_dir=tmp / "kb", workspaces_dir=tmp / "workspaces",
+                host="127.0.0.1", port=0,
+            )
+            try:
+                server.active_job_id = "jobstillshown"
+                server.close_workspace()
+                self.assertEqual(server.active_job_id, "")
+            finally:
+                server.server_close()
+        html = (Path(__file__).resolve().parents[2] / "ui/static/index.html").read_text(encoding="utf-8")
+        self.assertIn("rule learning skipped", html)
+
     def test_review_tsv_joins_all_sentence_proposals_per_segment(self):
         from pipeline.decisions import load_decisions
         from pipeline.review_tsv import REVIEW_TSV_COLUMNS
@@ -209,7 +322,7 @@ class AuditRegressionTests(unittest.TestCase):
                         results=[],
                     )
 
-            with patch("ui.job_runner.uuid.uuid4", return_value=FakeUuid()), patch(
+            with patch("pipeline.workspaces.uuid.uuid4", return_value=FakeUuid()), patch(
                 "ui.job_runner.PhaseOrchestrator", FakeFailedOrchestrator
             ):
                 job = runner.submit_upload("doc.md", b"# Title\n\nHello world.")
@@ -253,7 +366,7 @@ class AuditRegressionTests(unittest.TestCase):
                 hex = "jobfixed02"
 
             pdf_runner = UploadJobRunner(tmp / "pdf_workspaces", base_config={"mock_mode": True})
-            with patch("ui.job_runner.uuid.uuid4", return_value=FakePdfUuid()), patch(
+            with patch("pipeline.workspaces.uuid.uuid4", return_value=FakePdfUuid()), patch(
                 "ui.job_runner.PhaseOrchestrator", FakeOrchestrator
             ):
                 pdf_job = pdf_runner.submit_upload("doc.pdf", b"%PDF-1.4\n")
@@ -1138,8 +1251,8 @@ class AuditRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             kb_dir = tmp / "kb"
+            workspaces = tmp / "workspaces"
             docx_path = tmp / "ws_docx.docx"
-            project = docx_path.with_suffix("")
             doc_xml = (
                 '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                 '<w:document xmlns:w="http://openxmlformats.org">'
@@ -1148,15 +1261,21 @@ class AuditRegressionTests(unittest.TestCase):
             with zipfile.ZipFile(docx_path, "w", zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("word/document.xml", doc_xml)
 
+            buf_run = io.StringIO()
             with patch(
                 "pipeline.cli.build_provider_callables",
                 return_value={"translator": lambda seg, g=None: "A modell 32 GB memóriát használ."},
             ):
-                rc_run = cli_main([
-                    "run", str(docx_path),
-                    "--kb-dir", str(kb_dir), "--model", "fake-model", "--json",
-                ])
+                with contextlib.redirect_stdout(buf_run):
+                    rc_run = cli_main([
+                        "run", str(docx_path),
+                        "--workspaces-dir", str(workspaces),
+                        "--kb-dir", str(kb_dir), "--model", "fake-model", "--json",
+                    ])
             self.assertEqual(rc_run, 1)
+            project = Path(json.loads(buf_run.getvalue().strip().splitlines()[-1])["project"])
+            self.assertEqual(project.parent, workspaces.resolve())
+            self.assertTrue((project / "uploads" / "ws_docx.docx").is_file())
 
             self.assertEqual(
                 cli_main([
@@ -1245,6 +1364,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(captured_cfg.get("source_pdf"), str(archived_pdf.resolve()))
 
     def test_cli_headless_md_txt_docx_mock_run_exports_and_export_only(self) -> None:
+        import contextlib
         import zipfile
         from pipeline.cli import main as cli_main
 
@@ -1252,6 +1372,7 @@ class AuditRegressionTests(unittest.TestCase):
             tmp = Path(td)
             samples = tmp / "samples"
             samples.mkdir()
+            workspaces = tmp / "workspaces"
             md = samples / "notes_md.md"
             md.write_text("# Notes\n\nRegularization reduces variance.\n", encoding="utf-8")
             txt = samples / "notes_txt.txt"
@@ -1267,11 +1388,17 @@ class AuditRegressionTests(unittest.TestCase):
                 zf.writestr("word/document.xml", doc_xml)
             kb = tmp / "kb"
             for source in (md, txt, docx):
-                project = source.with_suffix("")
-                rc = cli_main([
-                    "run", str(source),
-                    "--kb-dir", str(kb), "--mock-mode", "--json",
-                ])
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_main([
+                        "run", str(source),
+                        "--workspaces-dir", str(workspaces),
+                        "--kb-dir", str(kb), "--mock-mode", "--json",
+                    ])
                 self.assertEqual(rc, 0, source)
+                project = Path(json.loads(buf.getvalue().strip().splitlines()[-1])["project"])
+                self.assertEqual(project.parent, workspaces.resolve())
+                self.assertFalse(source.with_suffix("").exists())
+                self.assertTrue((project / "uploads" / source.name).is_file())
                 for name in ("target.md", "source.md", "target.docx", "final_approved.tsv"):
                     self.assertTrue((project / "results" / name).is_file(), (source, name))

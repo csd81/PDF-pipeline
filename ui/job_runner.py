@@ -4,17 +4,20 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from core.io_utils import write_bytes_atomic
 from core.multiformat_ingest import SUPPORTED_EXTENSIONS
 from pipeline.orchestrator import PhaseOrchestrator
 from pipeline.phase_helpers import collect_issue_codes
 from pipeline.review_tsv import review_tsv_path
+from pipeline.workspaces import (
+    add_workspace_files,
+    create_upload_workspace_many,
+    resolve_workspaces_dir,
+)
 from core.redaction import collect_secret_values, redact_text
-from core.text_utils import safe_filename_stem
 
 
 def _orchestration_failure_detail(result: Any) -> str:
@@ -37,6 +40,17 @@ def _orchestration_failure_detail(result: Any) -> str:
     return ", ".join(codes)
 
 
+def _validate_upload_file(filename: str, content: bytes) -> tuple[str, str]:
+    ext = Path(filename).suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported file type {ext!r}. Supported: {', '.join(sorted(SUPPORTED_EXTENSIONS))}"
+        )
+    if not content:
+        raise ValueError("Uploaded file is empty.")
+    return Path(filename).name, ext
+
+
 class UploadJobRunner:
     """Runs uploaded .md/.docx/.txt/.pdf files through ingest -> draft -> QA in a background thread."""
 
@@ -47,7 +61,7 @@ class UploadJobRunner:
         base_config: Mapping[str, Any] | None = None,
         on_ready: Callable[[Path, Path | None], None] | None = None,
     ) -> None:
-        self.workspaces_dir = Path(workspaces_dir).resolve()
+        self.workspaces_dir = resolve_workspaces_dir(workspaces_dir)
         self.workspaces_dir.mkdir(parents=True, exist_ok=True)
         self._base_config = dict(base_config or {})
         self._on_ready = on_ready
@@ -91,32 +105,37 @@ class UploadJobRunner:
     def _progress(self, job_id: str, message: str) -> None:
         self._append_log(job_id, message, stage=str(message))
 
-    def submit_upload(self, filename: str, content: bytes) -> dict[str, Any]:
-        ext = Path(filename).suffix.lower()
-        if ext not in SUPPORTED_EXTENSIONS:
-            raise ValueError(
-                f"Unsupported file type {ext!r}. Supported: {', '.join(sorted(SUPPORTED_EXTENSIONS))}"
-            )
-        if not content:
-            raise ValueError("Uploaded file is empty.")
-
-        job_id = uuid.uuid4().hex[:10]
-        stem = safe_filename_stem(Path(filename).stem, fallback="document")
-        workspace = self.workspaces_dir / f"{stem}_{job_id}"
-        uploads_dir = workspace / "uploads"
-        uploads_dir.mkdir(parents=True, exist_ok=True)
-        saved_path = uploads_dir / f"{stem}{ext}"
-        write_bytes_atomic(saved_path, content)
-
+    def _start_job(
+        self,
+        job_id: str,
+        workspace: Path,
+        source_paths: Sequence[Path],
+        *,
+        new_files: Sequence[tuple[str, bytes]],
+        preserve_review: bool,
+    ) -> dict[str, Any]:
+        filenames = [name for name, _content in new_files]
+        exts = [Path(name).suffix.lower() for name in filenames]
+        total_bytes = sum(len(content) for _name, content in new_files)
         created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        queued_log = (
-            f"[{time.strftime('%H:%M:%S')}] Upload queued: {Path(filename).name} "
-            f"({len(content) / 1024.0:.1f} KB)"
-        )
+        if len(filenames) == 1:
+            queued_log = (
+                f"[{time.strftime('%H:%M:%S')}] Upload queued: {filenames[0]} "
+                f"({total_bytes / 1024.0:.1f} KB)"
+            )
+            display_name = filenames[0]
+            fmt = exts[0].lstrip(".")
+        else:
+            queued_log = (
+                f"[{time.strftime('%H:%M:%S')}] Upload queued: {len(filenames)} files "
+                f"({total_bytes / 1024.0:.1f} KB): {', '.join(filenames)}"
+            )
+            display_name = f"{len(filenames)} files: {', '.join(filenames)}"
+            fmt = "multi"
         record: dict[str, Any] = {
             "job_id": job_id,
-            "filename": Path(filename).name,
-            "format": ext.lstrip("."),
+            "filename": display_name,
+            "format": fmt,
             "status": "queued",
             "stage": "Queued",
             "detail": "Upload queued",
@@ -124,45 +143,101 @@ class UploadJobRunner:
             "workspace": str(workspace),
             "tsv_path": "",
             "error": "",
+            "mode": "add" if preserve_review else "new",
+            "source_count": len(source_paths),
             "created_at": created_at,
             "started_at": "",
             "finished_at": "",
         }
         with self._lock:
             self._jobs[job_id] = record
-
-        thread = threading.Thread(
+        threading.Thread(
             target=self._run_job,
-            args=(job_id, workspace, saved_path, ext),
+            args=(job_id, workspace, list(source_paths), preserve_review),
             daemon=True,
-        )
-        thread.start()
+        ).start()
         return dict(record)
 
-    def _run_job(self, job_id: str, workspace: Path, source_path: Path, ext: str) -> None:
-        strict_default = ext in {".pdf", ".tex"}
+    def submit_uploads(self, files: Sequence[tuple[str, bytes]]) -> dict[str, Any]:
+        if not files:
+            raise ValueError("No files supplied.")
+        validated = []
+        for filename, content in files:
+            name, ext = _validate_upload_file(filename, content)
+            validated.append((name, ext, content))
+        pairs = [(name, content) for name, _ext, content in validated]
+        workspace, saved_paths, job_id = create_upload_workspace_many(
+            self.workspaces_dir, pairs,
+        )
+        return self._start_job(
+            job_id, workspace, saved_paths,
+            new_files=[(name, content) for name, _ext, content in validated],
+            preserve_review=False,
+        )
+
+    def submit_upload(self, filename: str, content: bytes) -> dict[str, Any]:
+        return self.submit_uploads([(filename, content)])
+
+    def submit_add_files(
+        self, workspace: Path | str, files: Sequence[tuple[str, bytes]],
+    ) -> dict[str, Any]:
+        if not files:
+            raise ValueError("No files supplied.")
+        validated = []
+        for filename, content in files:
+            name, ext = _validate_upload_file(filename, content)
+            validated.append((name, ext, content))
+        root = Path(workspace).expanduser().resolve()
+        pairs = [(name, content) for name, _ext, content in validated]
+        all_sources = add_workspace_files(root, pairs)
+        job_id = uuid.uuid4().hex[:10]
+        return self._start_job(
+            job_id, root, all_sources,
+            new_files=[(name, content) for name, _ext, content in validated],
+            preserve_review=True,
+        )
+
+    def _run_job(
+        self, job_id: str, workspace: Path, source_paths: list[Path], preserve_review: bool,
+    ) -> None:
+        if not source_paths:
+            self._append_log(
+                job_id, "Upload failed: no source files", stage="Failed",
+                status="failed", error="no_source_files",
+                finished_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            )
+            return
+        first = source_paths[0]
+        exts = [path.suffix.lower() for path in source_paths]
+        strict_default = any(ext in {".pdf", ".tex"} for ext in exts)
         strict_override = self._base_config.get("strict_source_lock")
         cfg = {
             "pdf_mode": "not_requested",
             **self._base_config,
             "run_id": f"upload-{job_id}",
-            "source_document": str(source_path),
-            "source_pdf": str(source_path),
-            "source_format": ext.lstrip("."),
+            "source_document": str(first),
+            "source_pdf": str(first),
+            "source_format": exts[0].lstrip("."),
             "strict_source_lock": strict_default if strict_override is None else bool(strict_override),
         }
+        if len(source_paths) > 1:
+            cfg["source_documents"] = [str(path) for path in source_paths]
         if not cfg.get("translator") and not cfg.get("llm_model"):
             cfg["mock_mode"] = True
 
         human_tsv = review_tsv_path(workspace)
         clean_tsv = workspace / "project" / "artifacts" / "translate" / "review.tsv"
-        for stale in (human_tsv, clean_tsv):
-            try:
-                stale.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                pass
+        if preserve_review:
+            if human_tsv.is_file() and not cfg.get("review_tsv_path"):
+                cfg["review_tsv_path"] = str(human_tsv)
+        else:
+            for stale in (human_tsv, clean_tsv):
+                try:
+                    stale.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
 
         started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if cfg.get("mock_mode"):
@@ -176,12 +251,20 @@ class UploadJobRunner:
             if tier:
                 provider_label += f" [{tier}]"
         strict_label = "strict PDF source lock ON" if cfg.get("strict_source_lock") else "strict source lock OFF"
-        size_kb = source_path.stat().st_size / 1024.0 if source_path.is_file() else 0.0
+        size_kb = sum(path.stat().st_size for path in source_paths if path.is_file()) / 1024.0
+        if len(source_paths) == 1:
+            saved_message = f"Saved {first.name} ({size_kb:.1f} KB) into {workspace.name}"
+            stage_label = f"Starting ingest → translate ({exts[0].lstrip('.').upper()})"
+        else:
+            names = ", ".join(path.name for path in source_paths)
+            saved_message = (
+                f"Saved {len(source_paths)} files ({size_kb:.1f} KB) into {workspace.name}: {names}"
+            )
+            stage_label = f"Starting ingest → translate ({len(source_paths)} files)"
         self._append_log(
             job_id,
-            f"Saved {source_path.name} ({size_kb:.1f} KB) into {workspace.name}; "
-            f"model={provider_label}; {strict_label}",
-            stage=f"Starting ingest → translate ({ext.lstrip('.').upper()})",
+            f"{saved_message}; model={provider_label}; {strict_label}",
+            stage=stage_label,
             status="ingesting",
             started_at=started_at,
         )

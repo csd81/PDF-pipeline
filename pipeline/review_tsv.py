@@ -109,6 +109,35 @@ def align_sentences(seg: Mapping[str, Any]) -> list[dict[str, str]]:
     ]
 
 
+BITEXT_COLUMNS = (
+    "segment_id",
+    "page",
+    "section",
+    "source_text",
+    "target_text",
+)
+
+
+def write_bitext_tsv(path: Path | str, segments: list[dict[str, Any]]) -> Path:
+    """Write the project-local source/target bitext artifact."""
+    target = Path(path)
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter="\t", lineterminator="\n")
+    writer.writerow(BITEXT_COLUMNS)
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        writer.writerow([
+            str(seg.get("segment_id") or ""),
+            seg.get("page", ""),
+            str(seg.get("section") or ""),
+            str(seg.get("source_text") or ""),
+            str(seg.get("target_text") or ""),
+        ])
+    write_text_atomic(target, buf.getvalue())
+    return target
+
+
 def segment_statuses(
     segments: list[dict[str, Any]],
     validator_report: Mapping[str, Any],
@@ -141,21 +170,46 @@ def segment_statuses(
     return statuses
 
 
-def write_review_tsv(
-    path: Path | str,
+def build_review_rows(
     segments: list[dict[str, Any]],
     stage: str,
     statuses: Mapping[str, tuple[str, str]],
-) -> Path:
-    target = Path(path)
-    buf = io.StringIO()
-    writer = csv.writer(buf, delimiter="\t", lineterminator="\n")
-    writer.writerow(REVIEW_TSV_COLUMNS)
+    *,
+    source_language: str = "en",
+    target_language: str = "hu",
+    terminology_dir: Path | str | None = None,
+) -> list[list[Any]]:
+    """Build review TSV rows, marking clean sibling sentences of multi-sentence segments."""
+    from pipeline.validator_api import validate_candidate_text
+
+    rows_out: list[list[Any]] = []
     for seg in segments:
         sid = seg["segment_id"]
         status, comment = statuses.get(sid, ("failed", "missing_qa_status"))
-        for row in align_sentences(seg):
-            writer.writerow([
+        aligned = align_sentences(seg)
+        seg_glossary = seg.get("glossary_hits") if isinstance(seg.get("glossary_hits"), Mapping) else {}
+        for row in aligned:
+            row_status = status
+            row_comment = comment
+            if len(aligned) > 1 and status == "needs_review":
+                src_lower = row["source_text"].lower()
+                row_glossary = {
+                    term: val for term, val in seg_glossary.items()
+                    if str(term).lower() in src_lower
+                }
+                rep = validate_candidate_text(
+                    segment_id=sid,
+                    source_text=row["source_text"],
+                    candidate_text=row["target_text"],
+                    source_language=source_language,
+                    target_language=target_language,
+                    glossary=row_glossary,
+                    terminology_dir=terminology_dir,
+                )
+                if rep["passed"]:
+                    row_status = "passed"
+                    row_comment = ""
+            rows_out.append([
                 row["alignment_id"],
                 row["source_object_ids"],
                 seg.get("page", ""),
@@ -163,17 +217,42 @@ def write_review_tsv(
                 row["source_text"],
                 row["target_text"],
                 stage,
-                status,
-                comment,
+                row_status,
+                row_comment,
                 seg.get("proposed_target_text", ""),
             ])
+    return rows_out
+
+
+def write_review_tsv(
+    path: Path | str,
+    segments: list[dict[str, Any]],
+    stage: str,
+    statuses: Mapping[str, tuple[str, str]],
+    *,
+    source_language: str = "en",
+    target_language: str = "hu",
+    terminology_dir: Path | str | None = None,
+) -> Path:
+    target = Path(path)
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter="\t", lineterminator="\n")
+    writer.writerow(REVIEW_TSV_COLUMNS)
+    writer.writerows(build_review_rows(
+        segments, stage, statuses,
+        source_language=source_language,
+        target_language=target_language,
+        terminology_dir=terminology_dir,
+    ))
     write_text_atomic(target, buf.getvalue())
     return target
 
 
 __all__ = [
+    "BITEXT_COLUMNS",
     "REVIEW_TSV_COLUMNS",
     "align_sentences",
+    "build_review_rows",
     "review_candidates_path",
     "review_paths",
     "review_tsv_path",
@@ -181,5 +260,6 @@ __all__ = [
     "segment_statuses",
     "sentence_order",
     "split_sentences",
+    "write_bitext_tsv",
     "write_review_tsv",
 ]

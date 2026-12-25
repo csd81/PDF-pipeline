@@ -209,6 +209,7 @@ class AuditRegressionTests(unittest.TestCase):
                 return {"text": "A hiba csökken, ahogy a hőmérséklet emelkedik.", "usage": {}}
 
             def strong(seg, glossary=None):
+                strong_calls.append(seg)
                 return {"text": "A hiba csökken.", "usage": {}}
 
             def judge(seg):
@@ -225,9 +226,11 @@ class AuditRegressionTests(unittest.TestCase):
                 "semantic_evaluator": judge, "semantic_evaluate_all": True,
                 "human_review_fallback": "strong", "max_repair_attempts": 0,
             }
+            strong_calls: list[dict[str, object]] = []
             res = PhaseOrchestrator(project, config=cfg).run()
             self.assertEqual(res.status, "validation_failed")
             self.assertEqual(res.failed_phase, "translate")
+            self.assertEqual(len(strong_calls), 1)
             self.assertFalse((project / "decisions.json").exists())
 
     def test_quality_adapter_preserves_supporting_issues_on_parallel_consistency_merge(self):
