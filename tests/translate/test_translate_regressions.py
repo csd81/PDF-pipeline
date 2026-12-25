@@ -11,20 +11,20 @@ from unittest.mock import patch
 
 import pymupdf
 
-from core import publication as publication
-from core.artifact_contract import ArtifactManifest, validate_artifact_manifest
+from pipeline import publication as publication
+from pipeline.artifact_contract import ArtifactManifest, validate_artifact_manifest
 from core.io_utils import read_json
-from core.cli import build_config, build_parser
+from pipeline.cli import build_config, build_parser
 from core.errors import BudgetExceededError, ConfigurationError, InsufficientDiskSpaceError
-from core.llm import _cost_usd, build_provider_callables, chat, llm_semantic_evaluator_callable
-from core.phase_contract import CONTRACT_PHASES, PHASE_CONFIG_KEYS, phase_config_fingerprint, validate_phase_config
-from core.phase_helpers import commit_phase_result
-from core.orchestrator import PhaseOrchestrator
-from core.publication import _check_deliverable
-from core.quality_adapter import _GenericLinguisticValidator, quality_hard_issues, quality_qa_issues, run_custom_evaluators
+from pipeline.llm import _cost_usd, build_provider_callables, chat, llm_semantic_evaluator_callable
+from pipeline.phase_contract import CONTRACT_PHASES, PHASE_CONFIG_KEYS, phase_config_fingerprint, validate_phase_config
+from pipeline.phase_helpers import commit_phase_result
+from pipeline.orchestrator import PhaseOrchestrator
+from pipeline.publication import _check_deliverable
+from pipeline.quality_adapter import _GenericLinguisticValidator, quality_hard_issues, quality_qa_issues, run_custom_evaluators
 from core.redaction import collect_secret_values, is_secret_key
 from core.tex_utils import TEX_UNICODE_FALLBACK_PREAMBLE, UNSAFE_TEX_RE, is_equation_line
-from core.semantic_qa import evaluate_semantic_qa
+from pipeline.semantic_qa import evaluate_semantic_qa
 from core import budget
 from core.budget import aggregate_api_usage
 from core.execution import invoke_tracked_callable, run_bounded
@@ -317,8 +317,7 @@ class AuditRegressionTests(unittest.TestCase):
         )
         self.assertEqual(issues, ())
 
-    def test_translate_opens_knowledge_store_once_per_run(self) -> None:
-        from core.knowledge_home import KnowledgeStore as RealKnowledgeStore
+    def test_translate_does_not_read_sentence_memory(self) -> None:
         from core.io_utils import write_json
         from translate.translation_implementation import translate
 
@@ -333,31 +332,19 @@ class AuditRegressionTests(unittest.TestCase):
                     "schema_version": 1,
                     "source_sha256": "abc123",
                     "page_count": 1,
-                    "pages": [
-                        {
-                            "page": 1,
-                            "width": 595.0,
-                            "height": 842.0,
-                            "objects": [
-                                {
-                                    "id": "p1_b1",
-                                    "kind": "paragraph",
-                                    "section": "Methods",
-                                    "text": "The first sample sentence.",
-                                    "bbox": [36.0, 36.0, 500.0, 100.0],
-                                    "reading_order": 1,
-                                },
-                                {
-                                    "id": "p1_b2",
-                                    "kind": "paragraph",
-                                    "section": "Methods",
-                                    "text": "The second sample sentence.",
-                                    "bbox": [36.0, 110.0, 500.0, 180.0],
-                                    "reading_order": 2,
-                                },
-                            ],
-                        }
-                    ],
+                    "pages": [{
+                        "page": 1,
+                        "width": 595.0,
+                        "height": 842.0,
+                        "objects": [{
+                            "id": "p1_b1",
+                            "kind": "paragraph",
+                            "section": "Methods",
+                            "text": "The first sample sentence.",
+                            "bbox": [36.0, 36.0, 500.0, 100.0],
+                            "reading_order": 1,
+                        }],
+                    }],
                 },
             )
             kb_dir = tmp / "kb"
@@ -365,119 +352,39 @@ class AuditRegressionTests(unittest.TestCase):
             (kb_dir / "memory.jsonl").write_text("", encoding="utf-8")
             out_dir = tmp / "out"
             out_dir.mkdir()
-            init_calls: list[str] = []
-
-            class CountingKnowledgeStore(RealKnowledgeStore):
-                def __init__(self, *args: object, **kwargs: object) -> None:
-                    init_calls.append(str(args[0]) if args else "")
-                    super().__init__(*args, **kwargs)
-
-            with patch("translate.translation_implementation.KnowledgeStore", CountingKnowledgeStore):
+            with patch(
+                "pipeline.knowledge_home.iter_jsonl_objects",
+                side_effect=AssertionError("sentence memory must not be read"),
+            ):
                 result = translate(
                     project,
                     out_dir,
-                    {
-                        "mock_mode": True,
-                        "kb_dir": str(kb_dir),
-                        "max_repair_attempts": 0,
-                    },
-                )
-            self.assertTrue(result["passed"])
-            self.assertEqual(len(init_calls), 1)
-
-
-    def test_translate_retrieves_few_shot_for_all_segments_without_rereading_memory(self) -> None:
-        from core import knowledge_home as kh
-        from core.io_utils import iter_jsonl_objects as real_iter, write_json
-        from core.knowledge_home import KnowledgeStore
-        from translate.translation_implementation import translate
-
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            project = tmp / "proj"
-            ingest_dir = project / "project" / "artifacts" / "ingest"
-            ingest_dir.mkdir(parents=True)
-            write_json(
-                ingest_dir / "document_model.json",
-                {
-                    "schema_version": 1,
-                    "source_sha256": "abc123",
-                    "page_count": 1,
-                    "pages": [{
-                        "page": 1, "width": 595.0, "height": 842.0,
-                        "objects": [
-                            {"id": "p1_b1", "kind": "paragraph", "section": "Methods",
-                             "text": "Gradient descent updates the weight matrix.",
-                             "bbox": [36.0, 36.0, 500.0, 100.0], "reading_order": 1},
-                            {"id": "p1_b2", "kind": "paragraph", "section": "Methods",
-                             "text": "Regularization reduces overfitting.",
-                             "bbox": [36.0, 110.0, 500.0, 180.0], "reading_order": 2},
-                        ],
-                    }],
-                },
-            )
-            kb_dir = tmp / "kb"
-            store = KnowledgeStore(kb_dir / "memory.jsonl")
-            store.record_example(
-                source_en="Gradient descent updates the weight matrix.",
-                approved_hu="A gradiens módszer frissíti a súlymátrixot.",
-                domain="ml",
-                trust_tier=1,
-            )
-            store.record_example(
-                source_en="Regularization reduces overfitting.",
-                approved_hu="A regularizáció csökkenti a túlilleszkedést.",
-                domain="ml",
-                trust_tier=1,
-            )
-            out_dir = tmp / "out"
-            out_dir.mkdir()
-            calls: list[str] = []
-
-            def counting_iter(path: object):
-                calls.append(str(path))
-                yield from real_iter(path)  # type: ignore[arg-type]
-
-            with patch.object(kh, "iter_jsonl_objects", side_effect=counting_iter):
-                result = translate(
-                    project, out_dir,
                     {"mock_mode": True, "kb_dir": str(kb_dir), "max_repair_attempts": 0},
                 )
-            self.assertTrue(result["passed"], result)
-            self.assertEqual(len(calls), 1)
+            self.assertTrue(result["passed"])
 
 
-    def test_prose_group_merges_few_shot_examples_across_members(self):
+    def test_prose_group_payload_uses_rules_not_sentence_examples(self):
         from translate.prose_groups import translate_prose_groups
 
         pending = [
-            (0, {
-                "segment_id": "s1", "page": 1, "kind": "paragraph",
-                "source_text": "First part of",
-                "few_shot_examples": [{"source_text": "Ex 1", "approved_target": "Példa 1"}],
-            }),
-            (1, {
-                "segment_id": "s2", "page": 1, "kind": "paragraph",
-                "source_text": "the sentence.",
-                "few_shot_examples": [{"source_text": "Ex 2", "approved_target": "Példa 2"}],
-            }),
+            (0, {"segment_id": "s1", "page": 1, "kind": "paragraph", "source_text": "First part of"}),
+            (1, {"segment_id": "s2", "page": 1, "kind": "paragraph", "source_text": "the sentence."}),
         ]
-        seen: list[list[dict[str, str]]] = []
+        seen: list[dict[str, object]] = []
 
         def fake_translate(seg, glossary):
-            seen.append(list(seg.get("few_shot_examples") or []))
+            seen.append(dict(seg))
             return "[[SEG0]]Első rész[[/SEG0]] [[SEG1]]a mondatból.[[/SEG1]]"
 
         targets: list[str | None] = [None, None]
         with tempfile.TemporaryDirectory() as td:
-            translate_prose_groups(
-                pending, targets, fake_translate, {}, Path(td), {"few_shot_max_examples": 3},
-            )
+            translate_prose_groups(pending, targets, fake_translate, {}, Path(td), {})
         self.assertEqual(len(seen), 1)
-        self.assertEqual([e["source_text"] for e in seen[0]], ["Ex 1", "Ex 2"])
+        self.assertNotIn("few_shot_examples", seen[0])
 
     def test_openai_responses_preserves_reasoning_effort_in_provider_callables(self) -> None:
-        from core.llm import build_provider_callables
+        from pipeline.llm import build_provider_callables
 
         seen_payloads: list[dict[str, object]] = []
 
@@ -500,7 +407,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(seen_payloads[0].get("reasoning"), {"effort": "low"})
 
     def test_extract_protected_tokens_handles_escaped_dollar_in_display_math(self) -> None:
-        from core.pre_translation import extract_protected_tokens
+        from pipeline.pre_translation import extract_protected_tokens
 
         tokens = extract_protected_tokens(r"Total is $$\text{USD } \$5 + x$$ here.")
         math_tokens = [t for t in tokens if t["kind"] == "math_display"]

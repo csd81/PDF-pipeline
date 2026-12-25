@@ -12,10 +12,10 @@ from pathlib import Path
 import pymupdf
 
 from core.tex_compiler import compile_tex_to_pdf
-from core.gates import GateManifest
+from pipeline.gates import GateManifest
 from core.io_utils import write_json
-from core.orchestrator import PhaseOrchestrator
-from core.review_tsv import REVIEW_TSV_COLUMNS, segment_statuses
+from pipeline.orchestrator import PhaseOrchestrator
+from pipeline.review_tsv import REVIEW_TSV_COLUMNS, segment_statuses
 from _fixtures import MINIMAL_PDF, fake_tex_compiler
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -148,7 +148,7 @@ class FinalizeAndGateTests(PipelineCase):
                                                "validator": {"status": "failed", "passed": False},
                                                "qa": {"status": "failed", "passed": False}}
         gate_path.write_text(json.dumps(data), encoding="utf-8")
-        from core.publication import publish_project
+        from pipeline.publication import publish_project
         result = publish_project(self.project, {**cfg, "gate_path": str(gate_path), "run_id": "manual-check"})
         self.assertFalse(result["passed"])
         codes = {i.get("code") for i in result.get("validator", {}).get("issues", [])}
@@ -341,8 +341,8 @@ class TranslationSchemaAndVerificationTests(PipelineCase):
 class CliTests(unittest.TestCase):
     def test_cli_runs_pipeline_and_resumes(self):
         import contextlib
-        from core import cli
-        from core.cli import main as cli_main
+        from pipeline import cli
+        from pipeline.cli import main as cli_main
 
         with tempfile.TemporaryDirectory() as tmp:
             pdf = Path(tmp) / "sample.pdf"
@@ -355,7 +355,7 @@ class CliTests(unittest.TestCase):
 
             base = ["run", str(pdf),
                     "--pdf-mode", "not_requested", "--mock-mode", "--json"]
-            with patch("core.cli.build_config", side_effect=patched_build_config):
+            with patch("pipeline.cli.build_config", side_effect=patched_build_config):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     rc = cli_main(base)

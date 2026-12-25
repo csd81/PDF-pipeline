@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Any
 
 from core.io_utils import write_json
-from core.phase_helpers import committed_artifact_path, resolve_document_model_path
+from pipeline.phase_helpers import committed_artifact_path, resolve_document_model_path
 from core.progress import ProgressCallback, notify_progress
-from core.review_tsv import write_review_tsv
+from pipeline.review_tsv import review_paths, write_review_tsv
 from . import translation_implementation as p6_impl
 from . import figure_implementation as p7_impl
 from . import proofread_implementation as p8_impl
@@ -22,14 +22,6 @@ _PROOFREAD_REGRESSION_CODES = frozenset({
 })
 
 
-def _review_paths(project: Path) -> tuple[Path, Path]:
-    review_root = project / "project" / "review"
-    return (
-        review_root / "translate_human_review.tsv",
-        review_root / "translate_candidates.json",
-    )
-
-
 def _write_human_review(
     project: Path,
     segments: list[dict[str, Any]],
@@ -39,7 +31,7 @@ def _write_human_review(
 ) -> Path | None:
     if not issue_map:
         return None
-    p2_tsv, _p2_cand = _review_paths(project)
+    p2_tsv, _p2_cand = review_paths(project)
     p2_tsv.parent.mkdir(parents=True, exist_ok=True)
     selected = [seg for seg in segments if str(seg.get("segment_id") or "") in issue_map]
     statuses = {
@@ -90,7 +82,7 @@ def _ensure_translation_review(
     v_t: dict[str, Any],
     q_t: dict[str, Any],
 ) -> None:
-    review_tsv, _cand = _review_paths(project)
+    review_tsv, _cand = review_paths(project)
     if review_tsv.is_file():
         return
     issue_map = _issues_by_segment(v_t, q_t)
@@ -145,7 +137,7 @@ def run_translation(
     s1_dir = committed_artifact_path(project, "ingest")
     model_path = resolve_document_model_path(project, ingest_dir=s1_dir)
 
-    review_tsv, _cand = _review_paths(project)
+    review_tsv, _cand = review_paths(project)
     configured_tsv = str(config.get("review_tsv_path") or "")
     resolved_configured = str(Path(configured_tsv).resolve()) if configured_tsv else ""
     preserve_review = bool(resolved_configured) and str(review_tsv.resolve()) == resolved_configured

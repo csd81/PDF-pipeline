@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from functools import lru_cache
 
 from quality.models import Category, Detector, QualityIssue, Severity
+from quality.math_validation import mask_math_spans
 from core.text_utils import fold_accents
 from quality.morphology import (
     DeterministicHungarianAnalyzer,
@@ -20,8 +21,10 @@ from quality.terminology_kb import (
     AcceptedVariantEntry,
     DomainRuleEntry,
     FalseFriendEntry,
+    DntRuleEntry,
     GlossaryEntry,
     KeepEnglishEntry,
+    StyleRuleEntry,
     TerminologyKnowledgeBase,
 )
 
@@ -85,6 +88,46 @@ def _matches_keep_english(
         if _is_keep_english_inflection(token.text.lower(), term_lower):
             return True
     return False
+
+
+_ARTICLE_BEFORE_RE = re.compile(r"(?<!\w)(a|az)\s+$", re.IGNORECASE)
+
+
+@lru_cache(maxsize=512)
+def _compiled_style_regex(pattern: str) -> re.Pattern[str] | None:
+    try:
+        compiled = re.compile(pattern, re.IGNORECASE)
+    except re.error:
+        return None
+    return None if compiled.search("") is not None else compiled
+
+
+def _find_dnt_target_matches(
+    target_text: str,
+    tokens: Sequence[MorphologicalToken],
+    term: str,
+) -> list[tuple[tuple[int, int], bool]]:
+    """Return [((start, end), missing_hyphen), ...] for DNT term occurrences."""
+    if " " in term.strip() or not term.isalnum():
+        exact = _find_exact_phrase_span(target_text, term)
+        return [(exact, False)] if exact is not None else []
+    term_lower = term.lower()
+    matches: list[tuple[tuple[int, int], bool]] = []
+    for token in tokens:
+        tok_lower = token.text.lower()
+        if tok_lower == term_lower:
+            matches.append(((token.start, token.end), False))
+        elif tok_lower.startswith(term_lower) and (
+            token.lemma == term_lower
+            or _is_keep_english_inflection(tok_lower, term_lower)
+        ):
+            remainder = tok_lower[len(term_lower):]
+            matches.append(((token.start, token.end), not remainder.startswith("-")))
+    if not matches:
+        exact = _find_exact_phrase_span(target_text, term)
+        if exact is not None:
+            matches.append((exact, False))
+    return matches
 
 
 _IRREGULAR_EN_PLURALS: dict[str, str] = {
@@ -346,16 +389,172 @@ class TerminologyValidator:
                     is_repairable=True,
                 )
             )
+
+        # Stage 6: DNT rules (term preservation, hyphenation, and a/az article).
+        for dnt in self._kb.dnt_rules:
+            if dnt.domain not in {"general", self._domain}:
+                continue
+            source_span = _find_english_term_span(source_text, dnt.src_pattern)
+            if source_span is None:
+                continue
+            matches = _find_dnt_target_matches(target_text, target_tokens, dnt.src_pattern)
+            if not matches:
+                issues.append(
+                    QualityIssue(
+                        segment_id=segment_id,
+                        category=Category.TERMINOLOGY,
+                        subtype="dnt_violation",
+                        severity=Severity.MAJOR,
+                        detector=Detector.DETERMINISTIC_RULE,
+                        source_span=source_text[source_span[0] : source_span[1]],
+                        target_span="",
+                        source_char_span=source_span,
+                        target_char_span=None,
+                        explanation=(
+                            f"Do-Not-Translate term '{dnt.src_pattern}' must remain "
+                            f"untranslated in domain '{self._domain}'."
+                        ),
+                        suggested_fix=dnt.src_pattern,
+                        confidence=0.95,
+                        rule_id="TERM_DNT_VIOLATION",
+                        document_revision=document_revision,
+                        is_hard_gate=False,
+                        is_repairable=True,
+                    )
+                )
+                continue
+            term_len = len(dnt.src_pattern)
+            for tgt_span, missing_hyphen in matches:
+                surface = target_text[tgt_span[0] : tgt_span[1]]
+                if dnt.hyphenate_suffix and missing_hyphen and len(surface) > term_len:
+                    fixed = f"{surface[:term_len]}-{surface[term_len:]}"
+                    issues.append(
+                        QualityIssue(
+                            segment_id=segment_id,
+                            category=Category.TERMINOLOGY,
+                            subtype="dnt_hyphen_missing",
+                            severity=Severity.MINOR,
+                            detector=Detector.MORPHOLOGICAL_VALIDATOR,
+                            source_span=source_text[source_span[0] : source_span[1]],
+                            target_span=surface,
+                            source_char_span=source_span,
+                            target_char_span=tgt_span,
+                            explanation=(
+                                f"DNT term '{dnt.src_pattern}' requires a hyphen before "
+                                f"Hungarian suffixes (use '{fixed}')."
+                            ),
+                            suggested_fix=fixed,
+                            confidence=0.92,
+                            rule_id="TERM_DNT_HYPHEN_MISSING",
+                            document_revision=document_revision,
+                            is_hard_gate=False,
+                            is_repairable=True,
+                        )
+                    )
+                if dnt.article in {"a", "az"}:
+                    prefix_match = _ARTICLE_BEFORE_RE.search(target_text[: tgt_span[0]])
+                    if prefix_match is not None:
+                        actual_art = prefix_match.group(1)
+                        if actual_art.lower() != dnt.article:
+                            expected_art = (
+                                dnt.article.capitalize()
+                                if actual_art[0].isupper()
+                                else dnt.article
+                            )
+                            issues.append(
+                                QualityIssue(
+                                    segment_id=segment_id,
+                                    category=Category.LINGUISTIC,
+                                    subtype="dnt_article_mismatch",
+                                    severity=Severity.MINOR,
+                                    detector=Detector.DETERMINISTIC_RULE,
+                                    source_span=source_text[source_span[0] : source_span[1]],
+                                    target_span=target_text[prefix_match.start(1) : tgt_span[1]],
+                                    source_char_span=source_span,
+                                    target_char_span=(prefix_match.start(1), tgt_span[1]),
+                                    explanation=(
+                                        f"Use article '{expected_art}' (not '{actual_art}') "
+                                        f"before '{dnt.src_pattern}'."
+                                    ),
+                                    suggested_fix=f"{expected_art} {surface}",
+                                    confidence=0.95,
+                                    rule_id="TERM_DNT_ARTICLE_MISMATCH",
+                                    document_revision=document_revision,
+                                    is_hard_gate=False,
+                                    is_repairable=True,
+                                )
+                            )
+
+        # Stage 7: Learned style / calque rules (optional trigger, regex or lemma match).
+        if self._kb.style_rules:
+            masked_target = mask_math_spans(target_text)
+            masked_tokens: tuple[MorphologicalToken, ...] | None = None
+            for style_rule in self._kb.style_rules:
+                if style_rule.domain not in {"general", self._domain}:
+                    continue
+                if style_rule.trigger_pattern:
+                    source_span = _find_exact_phrase_span(source_text, style_rule.trigger_pattern)
+                    if source_span is None:
+                        continue
+                    src_span_text = source_text[source_span[0] : source_span[1]]
+                else:
+                    source_span = None
+                    src_span_text = ""
+                if style_rule.is_regex:
+                    compiled = _compiled_style_regex(style_rule.bad_pattern)
+                    if compiled is None:
+                        continue
+                    match = compiled.search(masked_target)
+                    target_span = (match.start(), match.end()) if match is not None else None
+                else:
+                    target_span = _find_exact_phrase_span(masked_target, style_rule.bad_pattern)
+                    if target_span is None and self._analyzer.available:
+                        if masked_tokens is None:
+                            masked_tokens = self._analyzer.analyze(masked_target)
+                        target_span = _find_lemma_sequence_span(
+                            masked_tokens,
+                            self._lemmas_for(style_rule.bad_pattern),
+                        )
+                if target_span is None:
+                    continue
+                explanation = (
+                    f"Avoid '{style_rule.bad_pattern}' for '{style_rule.trigger_pattern}'; "
+                    f"prefer '{style_rule.preferred_pattern}'."
+                    if style_rule.trigger_pattern
+                    else f"Avoid '{style_rule.bad_pattern}'; prefer '{style_rule.preferred_pattern}'."
+                )
+                issues.append(
+                    QualityIssue(
+                        segment_id=segment_id,
+                        category=Category.STYLE,
+                        subtype="style_rule_violation",
+                        severity=Severity.MINOR,
+                        detector=Detector.DETERMINISTIC_RULE,
+                        source_span=src_span_text,
+                        target_span=target_text[target_span[0] : target_span[1]],
+                        source_char_span=source_span,
+                        target_char_span=target_span,
+                        explanation=explanation,
+                        suggested_fix=style_rule.preferred_pattern,
+                        confidence=0.90,
+                        rule_id="STYLE_RULE_VIOLATION",
+                        document_revision=document_revision,
+                        is_hard_gate=False,
+                        is_repairable=True,
+                    )
+                )
         return tuple(issues)
 
 
 __all__ = [
     "AcceptedVariantEntry",
+    "DntRuleEntry",
     "DeterministicHungarianAnalyzer",
     "DomainRuleEntry",
     "FalseFriendEntry",
     "GlossaryEntry",
     "KeepEnglishEntry",
+    "StyleRuleEntry",
     "MorphologicalAnalyzer",
     "MorphologicalToken",
     "NullMorphologicalAnalyzer",

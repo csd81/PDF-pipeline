@@ -8,16 +8,15 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from core.artifact_contract import (
+from pipeline.artifact_contract import (
     ArtifactManifest,
     artifact_descriptor,
     required_phase_outputs,
     validate_artifact_manifest,
 )
-from core.gates import GateManifest, GateReport
-from core.io_utils import read_json
+from pipeline.gates import GateManifest, GateReport
 from core.redaction import collect_secret_values, redact_structure
-from core.phase_contract import PhaseRequest, PhaseResult, phase_config_fingerprint
+from pipeline.phase_contract import PhaseRequest, PhaseResult, phase_config_fingerprint
 
 STAGING_DIR_NAME = "_staging"
 
@@ -271,43 +270,3 @@ def upstream_failed_result(
         outputs={},
         config=config,
     )
-
-def restore_source_config(project: Path | str, config: dict[str, Any]) -> None:
-    """Populate source_document/source_pdf from ingest artifacts so resumed runs match fingerprints."""
-    if config.get("source_document") and config.get("source_pdf"):
-        return
-    root = Path(project)
-    ingest_dir = root / "project" / "artifacts" / "ingest"
-    source_path: Path | None = None
-    manifest_path = ingest_dir / "manifest.json"
-    if manifest_path.is_file():
-        try:
-            manifest = read_json(manifest_path)
-            inputs = manifest.get("inputs") if isinstance(manifest, Mapping) else None
-            entry = inputs.get("source_document") if isinstance(inputs, Mapping) else None
-            raw = entry.get("path") if isinstance(entry, Mapping) else entry
-            if isinstance(raw, str) and raw:
-                candidate = Path(raw)
-                if not candidate.is_absolute():
-                    candidate = root / candidate
-                if candidate.is_file():
-                    source_path = candidate.resolve()
-        except (OSError, ValueError, TypeError):
-            source_path = None
-    if source_path is None and ingest_dir.is_dir():
-        for ext in (".pdf", ".tex", ".docx", ".md", ".txt"):
-            candidate = ingest_dir / f"source{ext}"
-            if candidate.is_file():
-                source_path = candidate.resolve()
-                break
-    if source_path is None:
-        return
-    src_str = str(source_path)
-    ext = source_path.suffix.lower()
-    config.setdefault("source_document", src_str)
-    config.setdefault("source_pdf", src_str)
-    if ext:
-        config.setdefault("source_format", ext.lstrip("."))
-    if "strict_source_lock" not in config:
-        config["strict_source_lock"] = ext in {".pdf", ".tex"}
-

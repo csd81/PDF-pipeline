@@ -16,20 +16,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from core.cli import build_config as build_pipeline_config
-from core.cli import build_parser as build_pipeline_parser
-from core.cli import normalize_argv
+from pipeline.cli import build_config as build_pipeline_config
+from pipeline.cli import build_parser as build_pipeline_parser
+from pipeline.cli import normalize_argv
 from core.concurrency import locked_path
-from core.decisions import decisions_file
+from pipeline.decisions import decisions_file
 from core.io_utils import read_json, write_json
-from core.learned_memory import resolve_learned_jsonl
-from core.llm import build_provider_callables, llm_translate_callable
-from core.orchestrator import PhaseOrchestrator
-from core.phase_contract import CONTRACT_PHASES
-from core.phase_helpers import resolve_translation_path
-from ui.knowledge_db import KnowledgeDB
+from pipeline.llm import build_provider_callables, llm_translate_callable
+from pipeline.orchestrator import PhaseOrchestrator
+from pipeline.phase_contract import CONTRACT_PHASES
+from pipeline.phase_helpers import resolve_translation_path
+from pipeline.review_tsv import review_tsv_path as _review_tsv_path
+from pipeline.review_store import ReviewStore
+from pipeline.rule_distiller import KnowledgeDB
 from ui.server import create_server
-from ui.store import ReviewStore
 
 ReviewHandler = Callable[[Path, Path, int], bool]
 
@@ -79,13 +79,11 @@ def lock_page_translations(
     page_numbers: Sequence[int],
     *,
     config: Mapping[str, Any] | None = None,
-    knowledge_db: KnowledgeDB | None = None,
 ) -> dict[str, Any]:
-    """Lock approved translations for ``page_numbers`` into decisions.json & learned_v1.jsonl.
+    """Lock approved translations for page_numbers into decisions.json.
 
-    Locking prevents previously finished pages from being re-translated when
-    glossary.tsv changes on later pages, while feeding verified pairs into
-    ``learned_v1.jsonl`` for few-shot retrieval on Page N+1.
+    Rule learning happens through explicit terminology promotions; approved
+    sentences are not written to sentence-level memory.
     """
     project_path = Path(project).resolve()
     cfg = dict(config or {})
@@ -96,7 +94,6 @@ def lock_page_translations(
     doc = read_json(trans_path)
     target_pages = {int(p) for p in page_numbers}
     updates: dict[str, str] = {}
-    learned_rows: list[dict[str, Any]] = []
 
     for seg in doc.get("segments") or ():
         if not isinstance(seg, Mapping) or seg.get("furniture"):
@@ -113,8 +110,6 @@ def lock_page_translations(
         if not sid or not tgt:
             continue
         updates[sid] = tgt
-        if src:
-            learned_rows.append({"sid": sid, "page": pno, "src": src, "tgt": tgt})
 
     dec_path = decisions_file(project_path, cfg)
     with locked_path(dec_path):
@@ -126,23 +121,6 @@ def lock_page_translations(
         # Preserve explicit human overrides already in decisions.json; fill in clean auto-passed segments.
         merged = {**updates, **existing}
         write_json(dec_path, merged, compact=False)
-
-    kb = knowledge_db or KnowledgeDB(
-        kb_dir=cfg.get("kb_dir"),
-        terminology_dir=cfg.get("terminology_dir"),
-        learned_jsonl=resolve_learned_jsonl(cfg),
-        knowledge_db_path=cfg.get("knowledge_db_path"),
-    )
-    for row in learned_rows:
-        kb.record_learned_example(
-            alignment_id=f"{row['sid']}:locked",
-            source_en=row["src"],
-            draft_hu=row["tgt"],
-            approved_hu=row["tgt"],
-            page=row["page"],
-            domain=str(cfg.get("terminology_domain") or cfg.get("domain") or "ml"),
-            project_id=project_path.name,
-        )
 
     return {
         "locked_segments": len(updates),
@@ -173,8 +151,6 @@ def interactive_review_barrier(
         tsv_path=tsv_path,
         kb_dir=cfg.get("kb_dir"),
         terminology_dir=cfg.get("terminology_dir"),
-        learned_jsonl=resolve_learned_jsonl(cfg),
-        knowledge_db_path=cfg.get("knowledge_db_path"),
         translator_fn=translator_fn,
         host=host,
         port=port,
@@ -223,11 +199,9 @@ def step_pages(
     kb = KnowledgeDB(
         kb_dir=base_cfg.get("kb_dir"),
         terminology_dir=base_cfg.get("terminology_dir"),
-        learned_jsonl=resolve_learned_jsonl(base_cfg),
-        knowledge_db_path=base_cfg.get("knowledge_db_path"),
     )
     translate_phases = tuple(required_translate_phases or ("ingest", "translate"))
-    review_tsv_path = project_path / "project" / "review" / "translate_human_review.tsv"
+    review_tsv_path = _review_tsv_path(project_path)
     translate_failed_phase = "translate"
 
     completed: list[int] = []
@@ -314,7 +288,6 @@ def step_pages(
             project_path,
             [page_no],
             config=page_cfg,
-            knowledge_db=kb,
         )
         completed.append(page_no)
         outcomes.append(
@@ -366,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-export",
         action="store_true",
-        help="Stop after translate for all selected pages without running p7-p9.",
+        help="Stop after translate for all selected pages without running export/publication.",
     )
     parser.add_argument(
         "--review-port",

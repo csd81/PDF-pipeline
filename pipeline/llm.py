@@ -19,6 +19,7 @@ from core.llm_transport import (
     resolve_settings,
 )
 from core.llm_transport import DEFAULT_PROMPT_VERSION as PROMPT_VERSION
+from pipeline.rule_distiller import DISTILLER_SYSTEM_PROMPT
 from core.settings import load_settings
 from core.protocols import (
     ProofreadingProvider,
@@ -33,7 +34,12 @@ TRANSLATE_SYSTEM = (
     "expression, placeholder and the values in named_entities exactly. Every string listed "
     "in named_entities must appear verbatim in the output; do not translate, inflect or reorder "
     "its words. Follow "
-    "glossary_hits, few_shot_examples (approved past translations) and context. Use the target language's conventional number and "
+    "glossary_hits and context. Apply kb_rules when present: keep dnt terms untranslated and "
+    "respect their hyphenate_suffix and article fields; use domain_rules and false_friends "
+    "preferred/use terms instead of avoid terms; accepted_variants are allowed translations; "
+    "and follow style_rules (avoid the bad pattern and use the preferred pattern; regex "
+    "patterns are regular expressions). Use the target "
+    "language's conventional number and "
     "cross-reference formatting without changing values or precision (for Hungarian: "
     "'1. ábra', '1. táblázat', decimal comma such as 0,1, and space thousands separators "
     "such as 1 425; never write 1,425 for one thousand four hundred twenty-five). "
@@ -107,6 +113,7 @@ def llm_translate_callable(config: Mapping[str, Any], project: Path | None = Non
             "target_language": target_lang,
             "source_text": str(segment.get("source_text") or ""),
             "glossary_hits": segment.get("glossary_hits") or dict(glossary or {}),
+            "kb_rules": segment.get("kb_rules") or {},
             "protected_tokens": segment.get("protected_tokens") or [],
             "named_entities": segment.get("named_entities") or [],
             "validation_issues": segment.get("validation_issues") or [],
@@ -114,8 +121,6 @@ def llm_translate_callable(config: Mapping[str, Any], project: Path | None = Non
             "adjacent_context": segment.get("adjacent_context") or {},
             "section": segment.get("section") or "",
         }
-        if segment.get("few_shot_examples"):
-            request_payload["few_shot_examples"] = segment["few_shot_examples"]
         response = chat([
             {"role": "system", "content": TRANSLATE_SYSTEM},
             {"role": "user", "content": _user_json(request_payload)},
@@ -150,6 +155,20 @@ def llm_vision_callable(config: Mapping[str, Any], project: Path | None = None) 
         return {"regions": regions, "usage": response["usage"]}
 
     return vision
+
+
+def llm_rule_distiller_callable(
+    config: Mapping[str, Any], project: Path | None = None,
+) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
+    def distill(payload: Mapping[str, Any]) -> dict[str, Any]:
+        request_payload = {k: v for k, v in payload.items() if k != "system"}
+        response = chat([
+            {"role": "system", "content": DISTILLER_SYSTEM_PROMPT},
+            {"role": "user", "content": _user_json(request_payload)},
+        ], config=config)
+        return {"text": response["text"].strip(), "usage": response["usage"]}
+
+    return distill
 
 
 def llm_proofread_callable(config: Mapping[str, Any], project: Path | None = None) -> ProofreadingProvider:
@@ -491,6 +510,7 @@ def build_provider_callables(config: Mapping[str, Any], project: Path | None = N
             project,
         ),
         "proofreader": llm_proofread_callable(text_config, project),
+        "rule_distiller": llm_rule_distiller_callable(text_config, project),
     }
     if strong_config is not None:
         providers["escalation_translator"] = llm_translate_callable(strong_config, project)
@@ -525,6 +545,7 @@ __all__ = [
     "chat",
     "llm_glossary_callable",
     "llm_proofread_callable",
+    "llm_rule_distiller_callable",
     "llm_reverse_callable",
     "llm_semantic_evaluator_callable",
     "llm_translate_callable",

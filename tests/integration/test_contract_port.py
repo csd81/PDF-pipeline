@@ -11,9 +11,9 @@ from _fixtures import MINIMAL_PDF, fake_tex_compiler
 
 from core.execution import invoke_tracked_callable
 from core.io_utils import read_json
-from core.orchestrator import PhaseOrchestrator
-from core.pre_translation import check_protected_and_glossary, scan_leaked_instructions
-from core.review_tsv import align_sentences, write_review_tsv
+from pipeline.orchestrator import PhaseOrchestrator
+from pipeline.pre_translation import check_protected_and_glossary, scan_leaked_instructions
+from pipeline.review_tsv import align_sentences, write_review_tsv
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -270,7 +270,7 @@ class ContractPipelineTests(unittest.TestCase):
             }
             report = p12_validator.validate(res)
             self.assertIn("unsafe_target_tex_command", {i["code"] for i in report["issues"]})
-        from core import publication as p14_validator
+        from pipeline import publication as p14_validator
         with tempfile.TemporaryDirectory() as tmp:
             md = Path(tmp) / "target.md"
             md.write_text("# Title\n")
@@ -300,7 +300,7 @@ class QualityIntegrationTests(unittest.TestCase):
         return PhaseOrchestrator(self.project, config=cfg).run()
 
     def test_quality_terminology_kb_and_config_override(self):
-        from core.quality_adapter import quality_hard_issues
+        from pipeline.quality_adapter import quality_hard_issues
         good = [{"segment_id": "s1", "source_text": "The learning rate is 42.", "target_text": "A tanulási ráta 42."}]
         bad = [{"segment_id": "s1", "source_text": "The learning rate is 42.", "target_text": "A tanulási sebesség 42."}]
         self.assertEqual(quality_hard_issues(good, {}), [])
@@ -330,7 +330,7 @@ class QualityIntegrationTests(unittest.TestCase):
         self.assertIn("MATH_L2_TOKEN_MISMATCH", codes)
 
     def test_quality_layout_adapter_detects_overflow(self):
-        from core.layout_adapter import validate_pdf_layout
+        from pipeline.layout_adapter import validate_pdf_layout
         doc = pymupdf.open()
         page = doc.new_page(width=200, height=200)
         page.insert_text((120, 80), "This text runs far beyond the page boundary")
@@ -414,7 +414,7 @@ class ProductionProviderTests(unittest.TestCase):
         self.assertIn("proofreader_missing", {i["code"] for i in res3.records[-1].issues})
 
     def test_cli_defaults_to_luna_flex_provider(self):
-        from core.cli import build_config, build_parser
+        from pipeline.cli import build_config, build_parser
         parser = build_parser()
         args = parser.parse_args(["run", str(self.pdf), "--json"])
         cfg = build_config(args)
@@ -436,7 +436,7 @@ class ProductionProviderTests(unittest.TestCase):
         self.assertNotIn("llm_model", mock_cfg)
 
     def test_llm_provider_callables_with_fake_transport(self):
-        from core.llm import PROOFREAD_SYSTEM, build_provider_callables
+        from pipeline.llm import PROOFREAD_SYSTEM, build_provider_callables
         calls = []
 
         def fake_transport(payload):
@@ -606,7 +606,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.pdf.write_bytes(MINIMAL_PDF)
 
     def test_callable_qualname_fingerprint_and_p10_llm_keys(self):
-        from core.phase_contract import phase_config_fingerprint
+        from pipeline.phase_contract import phase_config_fingerprint
 
         def callback_a(seg, glossary):
             return "model-a"
@@ -651,7 +651,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertFalse(by_phase["translate"])
 
     def test_publish_release_swap_and_rollback(self):
-        from core.publication import (
+        from pipeline.publication import (
             discard_release_backup,
             publish_release,
             rollback_release,

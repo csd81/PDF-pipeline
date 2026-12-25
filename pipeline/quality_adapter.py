@@ -3,8 +3,8 @@
 The quality package returns rich ``QualityReport`` records; the pipeline requires
 fail-closed gate reports with flat issue dicts. This module maps hard/terminology
 and linguistic findings into pipeline issues. PDF layout adaptation lives in
-``core.layout_adapter``, and terminology table loading lives in
-``core.terminology_loader``.
+``pipeline.layout_adapter``, and terminology table loading lives in
+``pipeline.terminology_loader``.
 
 Hungarian-target specific validators (terminology, linguistic/register, and the
 en->hu structural locale checks) are enabled only for ``target_language == "hu"``
@@ -19,9 +19,9 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from core.gates import QAReport, evaluator_verdict_failure
-from core.phase_contract import resolve_resource_limits
-from core.pre_translation import extract_named_entities, extract_protected_tokens
+from pipeline.gates import QAReport, evaluator_verdict_failure
+from pipeline.phase_contract import resolve_resource_limits
+from pipeline.pre_translation import extract_named_entities, extract_protected_tokens
 from quality import (
     Category,
     ChapterConsistencyAnalyzer,
@@ -39,10 +39,12 @@ from quality import (
     StructuralValidator,
     TerminologyValidator,
 )
-from core.terminology_loader import (  # noqa: F401 - re-export
+from pipeline.terminology_loader import (  # noqa: F401 - re-export
     DEFAULT_KB_DIR,
+    _resolve_domain,
     kb_dir,
     load_knowledge_base,
+    segment_rule_hints,
     terminology_hints,
     terminology_input_files,
 )
@@ -185,7 +187,7 @@ def _build_quality_evaluator(
             target_locale=target_language,
         )
     style = config.get("style") if isinstance(config.get("style"), dict) else {}
-    domain = str(config.get("terminology_domain") or style.get("domain") or "ml")
+    domain = _resolve_domain(config)
     terminology = None
     consistency = None
     if include_terminology and target_language == "hu":
@@ -303,8 +305,7 @@ def _run_quality(
     validation_complete = all(result.report.validation_complete for result in chunk_results)
 
     if include_terminology and target_language == "hu":
-        style = config.get("style") if isinstance(config.get("style"), dict) else {}
-        domain = str(config.get("terminology_domain") or style.get("domain") or "ml")
+        domain = _resolve_domain(config)
         kb = load_knowledge_base(config)
         analyzer, _analyzer_id = _configured_hungarian_analyzer(config)
         consistency = ChapterConsistencyAnalyzer(
@@ -450,5 +451,6 @@ __all__ = [
     "quality_hard_issues",
     "quality_qa_issues",
     "resolve_hungarian_analyzer",
+    "segment_rule_hints",
     "terminology_input_files",
 ]

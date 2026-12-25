@@ -1,9 +1,9 @@
 """Stage 1 phase: unified ingest, modeling, and strict PDF/TeX verification."""
 from __future__ import annotations
 
-from core.page_gate import PageReport, apply_page_gate
-from core.phase_contract import PhaseRequest, PhaseResult
-from core.phase_helpers import commit_phase_result, gate_path_for, staging_phase_dir
+from pipeline.page_gate import PageReport, apply_page_gate
+from pipeline.phase_contract import PhaseRequest, PhaseResult
+from pipeline.phase_helpers import commit_phase_result, gate_path_for, staging_phase_dir
 
 from . import contracts, implementation, validator
 

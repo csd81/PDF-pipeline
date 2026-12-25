@@ -4,17 +4,17 @@ from core.errors import BudgetExceededError
 import re
 from pathlib import Path
 from typing import Any
-from core.decisions import load_decisions
+from pipeline.decisions import load_decisions
 from core.geometry import (
     bbox_area as _area, bbox_overlap_ratio as _overlap_ratio,
     normalize_page_origin, parse_bbox, x_overlap_ratio as _x_overlap_ratio,
 )
 from core.io_utils import read_json, sha256_bytes, sha256_file, write_bytes_atomic, write_json
 from core.layout_render import expand_figure_bbox, font_for_measure, pdf_text_lines_with_text
-from core.phase_contract import resolve_resource_limits
-from core.phase_helpers import committed_artifact_path
+from pipeline.phase_contract import resolve_resource_limits
+from pipeline.phase_helpers import committed_artifact_path
 from core.protocols import TranslationProvider, VisionProvider
-from core.pre_translation import extract_protected_tokens, has_translatable_letters as _has_letters
+from pipeline.pre_translation import extract_protected_tokens, has_translatable_letters as _has_letters
 from core.text_utils import coverage_key, safe_filename_stem
 from core.schema import is_visual_object as _is_visual
 from core.execution import invoke_tracked_callable, invoke_tracked_mapping, run_bounded

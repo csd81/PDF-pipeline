@@ -9,8 +9,8 @@ from pathlib import Path
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
-from core.decisions import load_decisions
-from core.review_tsv import write_review_tsv
+from pipeline.decisions import load_decisions
+from pipeline.review_tsv import write_review_tsv
 from ui.knowledge_db import KnowledgeDB
 from ui.server import create_server
 from ui.store import ReviewStore
@@ -122,7 +122,7 @@ class TestReviewUI(unittest.TestCase):
             self.assertTrue(updated["resolved"])
             self.assertEqual(updated["proposed_target_text"], fixed)
 
-            # Verify core.decisions.load_decisions ingests the saved TSV override directly
+            # Verify pipeline.decisions.load_decisions ingests the saved TSV override directly
             decisions = load_decisions(project, {"review_tsv_path": str(tsv_path)})
             self.assertEqual(decisions["p1_b1"], fixed)
             self.assertNotIn("p1_b2", decisions)
@@ -380,11 +380,7 @@ class TestReviewUI(unittest.TestCase):
                         "proposed_target_text": "A modell 16 GB memóriát használ.",
                     },
                 )
-                self.assertTrue(learned.is_file())
-                lines = [json.loads(l) for l in learned.read_text(encoding="utf-8").splitlines() if l.strip()]
-                self.assertEqual(len(lines), 1)
-                self.assertTrue(lines[0]["was_edited"])
-                self.assertEqual(lines[0]["approved_hu"], "A modell 16 GB memóriát használ.")
+                self.assertFalse(learned.exists())
 
                 promo = post_json(
                     "/api/promote",
@@ -392,7 +388,7 @@ class TestReviewUI(unittest.TestCase):
                 )
                 self.assertEqual(promo["action"], "added")
                 self.assertEqual(promo["stats"]["counts"]["glossary"], 2)
-                self.assertEqual(promo["stats"]["counts"]["learned_examples"], 1)
+                self.assertNotIn("learned_examples", promo["stats"]["counts"])
             finally:
                 server.shutdown()
                 server.server_close()
@@ -408,10 +404,10 @@ class TestReviewUI(unittest.TestCase):
             term_dir = tmp_path / "terminology"
             learned = tmp_path / "learned_v1.jsonl"
 
-            seen_few_shot: list[list[dict[str, str]]] = []
+            seen_payloads: list[dict[str, object]] = []
 
             def fake_translator(seg: dict[str, object], glossary=None) -> str:
-                seen_few_shot.append(list(seg.get("few_shot_examples") or []))
+                seen_payloads.append(dict(seg))
                 return "A modell 16 GB memória használatával működik."
 
             server = create_server(
@@ -461,7 +457,8 @@ class TestReviewUI(unittest.TestCase):
                 self.assertTrue(
                     any(c["label"] == "Live Redraft (KB)" for c in redraft["item"]["candidates"])
                 )
-                self.assertEqual(len(seen_few_shot), 1)
+                self.assertEqual(len(seen_payloads), 1)
+                self.assertNotIn("few_shot_examples", seen_payloads[0])
             finally:
                 server.shutdown()
                 server.server_close()
@@ -590,8 +587,8 @@ class TestReviewUI(unittest.TestCase):
 
 class ReviewStudioCloseAndDefaultsTests(unittest.TestCase):
     def test_default_provider_is_gpt_6_luna_on_flex_tier(self) -> None:
-        from core.cli import build_parser as build_cli_parser
-        from core.llm import build_provider_config
+        from pipeline.cli import build_parser as build_cli_parser
+        from pipeline.llm import build_provider_config
         from ui.server import build_parser as build_review_parser
 
         cli_args = build_cli_parser().parse_args(["run", "x.pdf"])
@@ -608,6 +605,179 @@ class ReviewStudioCloseAndDefaultsTests(unittest.TestCase):
         self.assertEqual(build_provider_config(mock_args), {})
         review_mock_args = build_review_parser().parse_args([".", "--mock-mode"])
         self.assertEqual(build_provider_config(review_mock_args), {})
+
+    def test_save_auto_distills_rules_without_storing_sentence_pairs(self) -> None:
+        class FakeDistiller:
+            def __call__(self, payload: dict[str, object]) -> str:
+                return json.dumps({"rules": [{
+                    "type": "glossary",
+                    "src_term": "learning rate",
+                    "preferred_hu": "tanulási ráta",
+                    "confidence": 0.95,
+                }]})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            project = tmp_path / "proj"
+            _setup_project(project)
+            kb_dir = tmp_path / "kb"
+            server = create_server(
+                project,
+                kb_dir=kb_dir,
+                pipeline_config={
+                    "rule_distiller": FakeDistiller(),
+                    "terminology_domain": "ml",
+                },
+                host="127.0.0.1",
+                port=0,
+            )
+            thread = threading.Thread(
+                target=lambda s=server: s.serve_forever(poll_interval=0.01), daemon=True
+            )
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                def post(path: str, payload: dict[str, object]) -> dict[str, object]:
+                    req = urlrequest.Request(
+                        f"{base}{path}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlrequest.urlopen(req) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                first = post("/api/save", {
+                    "alignment_id": "p1_b1:s1",
+                    "proposed_target_text": "A tanulási ráta növelése csökkenti a varianciát.",
+                })
+                self.assertEqual(len(first["rule_candidates"]["staged"]), 1)
+                self.assertEqual(first["rule_candidates"]["promoted"], [])
+                self.assertTrue((kb_dir / "rule_candidates.json").is_file())
+                self.assertFalse((kb_dir / "memory.jsonl").exists())
+
+                with urlrequest.urlopen(f"{base}/api/rule-candidates") as resp:
+                    listing = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(listing["candidates"]), 1)
+                self.assertEqual(listing["candidates"][0]["src_term"], "learning rate")
+
+                second = post("/api/save", {
+                    "alignment_id": "p1_b2:s1",
+                    "proposed_target_text": "A modell 16 GB memóriát használ.",
+                })
+                self.assertEqual(len(second["rule_candidates"]["promoted"]), 1)
+                glossary = (kb_dir / "terminology" / "glossary.tsv").read_text(encoding="utf-8")
+                self.assertIn("learning rate\ttanulási ráta", glossary)
+                self.assertFalse((kb_dir / "memory.jsonl").exists())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_save_survives_distiller_budget_error_and_exposes_candidate_chips(self) -> None:
+        from core.errors import BudgetExceededError
+
+        class BudgetDistiller:
+            def __call__(self, payload: dict[str, object]) -> str:
+                raise BudgetExceededError("budget limit reached")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            project = tmp_path / "proj"
+            tsv_path = _setup_project(project)
+            server = create_server(
+                project,
+                kb_dir=tmp_path / "kb",
+                pipeline_config={"rule_distiller": BudgetDistiller()},
+                host="127.0.0.1",
+                port=0,
+            )
+            thread = threading.Thread(
+                target=lambda s=server: s.serve_forever(poll_interval=0.01), daemon=True
+            )
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with urlrequest.urlopen(f"{base}/") as resp:
+                    html = resp.read().decode("utf-8")
+                self.assertIn('id="candidateDrawer"', html)
+                self.assertIn("renderCandidateDrawer", html)
+                self.assertIn("formatCandidateLabel", html)
+                self.assertIn("toggleCandidateDrawer", html)
+                self.assertIn("loadRuleCandidates", html)
+                self.assertIn("actCandidate", html)
+                self.assertIn("openPromo('domain_rule')", html)
+                self.assertIn("openPromo('dnt')", html)
+                self.assertIn("openPromo('style')", html)
+
+                proposal = "A modell 16 GB memóriát használ."
+                req = urlrequest.Request(
+                    f"{base}/api/save",
+                    data=json.dumps({
+                        "alignment_id": "p1_b2:s1",
+                        "proposed_target_text": proposal,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlrequest.urlopen(req) as resp:
+                    self.assertEqual(resp.status, 200)
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(payload["saved"])
+                self.assertEqual(payload["rule_candidates"]["error"], "budget_exceeded")
+                self.assertEqual(payload["rule_candidates"]["staged"], [])
+                self.assertIn(proposal, tsv_path.read_text(encoding="utf-8"))
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_rule_candidate_approve_revalidates_and_returns_queue_stats(self) -> None:
+        from pipeline.rule_distiller import RuleProposal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            project = tmp_path / "proj"
+            _setup_project(project)
+            server = create_server(
+                project,
+                kb_dir=tmp_path / "kb",
+                pipeline_config={"mock_mode": True},
+                host="127.0.0.1",
+                port=0,
+            )
+            kb = server.store.knowledge_db
+            gate = kb.record_candidate_rules(
+                [RuleProposal(
+                    rule_type="glossary", src_term="learning rate",
+                    preferred_hu="tanulási ráta", domain="ml",
+                )],
+                segment_id="p1_b1:s1",
+                project_id=project.name,
+            )
+            rule_key = gate["staged"][0]["rule_key"]
+            thread = threading.Thread(
+                target=lambda s=server: s.serve_forever(poll_interval=0.01), daemon=True
+            )
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                req = urlrequest.Request(
+                    f"{base}/api/rule-candidates/approve",
+                    data=json.dumps({"rule_key": rule_key}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlrequest.urlopen(req) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(payload["approved"])
+                self.assertIn("revalidation", payload)
+                self.assertIn("queue_stats", payload)
+                self.assertIn("glossary", payload["stats"]["counts"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
 
     def test_open_project_by_folder_name_and_path_and_folder_drop_markup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

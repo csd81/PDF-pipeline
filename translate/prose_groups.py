@@ -6,7 +6,6 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from core.config import RuntimeConfig
 from core.progress import ProgressCallback, notify_progress
 from core.protocols import TranslationProvider
 from core.schema import kind_group
@@ -72,6 +71,83 @@ def _is_prose_segment(seg: dict[str, Any]) -> bool:
     if seg.get("furniture"):
         return False
     return kind_group(str(seg.get("kind") or "")) == "paragraph"
+
+
+def _combined_kb_rules(segments: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge per-segment KB rule hints into one bounded group payload."""
+    dnt: list[dict[str, Any]] = []
+    false_friends: list[dict[str, Any]] = []
+    domain_rules: list[dict[str, Any]] = []
+    variant_map: dict[str, tuple[str, list[str]]] = {}
+    triggered_style: list[dict[str, Any]] = []
+    global_style: list[dict[str, Any]] = []
+    seen_dnt: set[str] = set()
+    seen_ff: set[tuple[str, str, str]] = set()
+    seen_dr: set[tuple[str, str, tuple[str, ...]]] = set()
+    seen_style: set[tuple[str, str, str, bool]] = set()
+    for seg in segments:
+        hints = seg.get("kb_rules")
+        if not isinstance(hints, dict):
+            continue
+        for entry in hints.get("dnt") or []:
+            if isinstance(entry, dict):
+                term = str(entry.get("term") or "")
+                normalized = dict(entry)
+            else:
+                term = str(entry or "")
+                normalized = {"term": term, "hyphenate_suffix": False}
+            key_dnt = term.casefold()
+            if term and key_dnt not in seen_dnt:
+                seen_dnt.add(key_dnt)
+                dnt.append(normalized)
+        for item in hints.get("false_friends") or []:
+            if not isinstance(item, dict):
+                continue
+            key = (str(item.get("term") or ""), str(item.get("avoid") or ""), str(item.get("use") or ""))
+            if any(key) and key not in seen_ff:
+                seen_ff.add(key)
+                false_friends.append(dict(item))
+        for item in hints.get("domain_rules") or []:
+            if not isinstance(item, dict):
+                continue
+            kw = tuple(str(k) for k in (item.get("context_keywords") or ()))
+            key_dr = (str(item.get("term") or ""), str(item.get("use") or ""), kw)
+            if key_dr[0] and key_dr not in seen_dr:
+                seen_dr.add(key_dr)
+                domain_rules.append(dict(item))
+        for item in hints.get("accepted_variants") or []:
+            if not isinstance(item, dict):
+                continue
+            term = str(item.get("term") or "")
+            if not term:
+                continue
+            vkey = term.casefold()
+            label, allowed = variant_map.setdefault(vkey, (term, []))
+            for var in item.get("allow") or ():
+                vtext = str(var or "")
+                if vtext and vtext not in allowed:
+                    allowed.append(vtext)
+        for item in hints.get("style_rules") or []:
+            if not isinstance(item, dict):
+                continue
+            trigger = str(item.get("trigger") or "")
+            key = (
+                trigger,
+                str(item.get("avoid") or ""),
+                str(item.get("prefer") or ""),
+                bool(item.get("is_regex")),
+            )
+            if any(key) and key not in seen_style:
+                seen_style.add(key)
+                (triggered_style if trigger else global_style).append(dict(item))
+    accepted_variants = [{"term": lbl, "allow": alw} for lbl, alw in variant_map.values()]
+    return {
+        "dnt": dnt,
+        "false_friends": false_friends,
+        "domain_rules": domain_rules,
+        "accepted_variants": accepted_variants,
+        "style_rules": (triggered_style + global_style)[:5],
+    }
 
 
 def assemble_prose_groups(
@@ -196,24 +272,6 @@ def translate_prose_groups(
         protected = [token for seg in segments for token in seg.get("protected_tokens") or []]
         entities = [name for seg in segments for name in seg.get("named_entities") or []]
         hits = {key: value for seg in segments for key, value in (seg.get("glossary_hits") or {}).items()}
-        max_few_shot = RuntimeConfig.from_mapping(config).few_shot_max_examples
-        few_shot_merged: list[dict[str, str]] = []
-        seen_few_shot: set[str] = set()
-        few_shot_limit = max_few_shot * len(segments)
-        if max_few_shot > 0:
-            for seg in segments:
-                for ex in seg.get("few_shot_examples") or ():
-                    if not isinstance(ex, dict):
-                        continue
-                    src_key = str(ex.get("source_text") or "").strip()
-                    if not src_key or src_key in seen_few_shot:
-                        continue
-                    seen_few_shot.add(src_key)
-                    few_shot_merged.append(dict(ex))
-                    if len(few_shot_merged) >= few_shot_limit:
-                        break
-                if len(few_shot_merged) >= few_shot_limit:
-                    break
         contexts = [seg.get("adjacent_context") or {} for seg in segments]
         context = {k: v for k, v in contexts[0].items() if k.startswith("prev_")}
         context.update({k: v for k, v in contexts[-1].items() if k.startswith("next_")})
@@ -225,7 +283,7 @@ def translate_prose_groups(
             "protected_tokens": protected + marker_tokens,
             "named_entities": list(dict.fromkeys(entities)),
             "glossary_hits": hits,
-            "few_shot_examples": few_shot_merged,
+            "kb_rules": _combined_kb_rules(segments),
             "adjacent_context": context,
         }
         try:

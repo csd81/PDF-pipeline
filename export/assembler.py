@@ -14,8 +14,8 @@ from core.io_utils import (
     write_json,
     write_text_atomic,
 )
-from core.phase_contract import resolve_resource_limits
-from core.phase_helpers import (
+from pipeline.phase_contract import resolve_resource_limits
+from pipeline.phase_helpers import (
     committed_artifact_path,
     resolve_document_model_path,
     resolve_translation_path,

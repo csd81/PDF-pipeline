@@ -71,6 +71,7 @@ from quality.structural import StructuralValidator
 from quality.terminology import (
     AcceptedVariantEntry,
     DeterministicHungarianAnalyzer,
+    DntRuleEntry,
     DomainRuleEntry,
     FalseFriendEntry,
     GlossaryEntry,
@@ -78,6 +79,7 @@ from quality.terminology import (
     MorphologicalAnalyzer,
     MorphologicalToken,
     NullMorphologicalAnalyzer,
+    StyleRuleEntry,
     TerminologyKnowledgeBase,
     TerminologyValidator,
 )
@@ -90,6 +92,7 @@ __all__ = [
     "StructuralValidator", "MathSpan", "MathValidator", "extract_math_spans", "tokenize_math",
     "AcceptedVariantEntry", "DomainRuleEntry", "FalseFriendEntry", "GlossaryEntry",
     "DeterministicHungarianAnalyzer", "KeepEnglishEntry",
+    "DntRuleEntry", "StyleRuleEntry",
     "MorphologicalAnalyzer", "MorphologicalToken", "NullMorphologicalAnalyzer",
     "TerminologyKnowledgeBase", "TerminologyValidator",
     "ChapterConsistencyAnalyzer", "ChapterConsistencyResult", "TermConsistencySummary", "TermOccurrence",

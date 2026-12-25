@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from core.io_utils import read_json
-from core.review_tsv import row_segment_ids, sentence_order
+from pipeline.review_tsv import row_segment_ids, sentence_order
 
 
 def decisions_file(project: Path | str, config: Mapping[str, Any]) -> Path:

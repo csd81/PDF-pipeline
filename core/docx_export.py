@@ -11,7 +11,7 @@ from xml.sax.saxutils import escape
 
 from core.furniture import is_page_furniture
 from core.io_utils import write_bytes_atomic
-from core.schema import kind_group, ordered_page_objects, table_rows
+from core.schema import has_table_cells, kind_group, ordered_page_objects, table_rows
 
 # Characters that are illegal in XML 1.0 (control chars, lone surrogates, non-characters).
 _ILLEGAL_XML_CHARS = re.compile(
@@ -135,8 +135,7 @@ def render_docx_bytes(
                 if text_key == "target_text"
                 else table_rows(obj)
             )
-            has_table_cells = any(str(cell).strip() for row in rows for cell in row)
-            if group == "table" and has_table_cells:
+            if group == "table" and has_table_cells(rows):
                 body_parts.append(_xml_table(rows))
                 continue
             text = str(obj.get(text_key) or obj.get("text") or "").strip()

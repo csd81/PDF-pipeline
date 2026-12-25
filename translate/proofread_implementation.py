@@ -2,10 +2,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 from core.config import RuntimeConfig
-from core.decisions import decisions_file, load_decisions
+from pipeline.decisions import decisions_file, load_decisions
 from core.io_utils import read_json, write_json
-from core.phase_helpers import committed_artifact_path
+from pipeline.phase_helpers import committed_artifact_path
 from core.protocols import ProofreadingProvider
+from core.schema import flatten_table_rows, table_rows
 from core.execution import invoke_tracked_callable, run_bounded
 
 
@@ -38,7 +39,7 @@ def proofread(
             targets.append(str(seg.get("target_text") or seg.get("source_text") or ""))
         elif isinstance(seg.get("target_table"), dict):
             # Preserve structured cell translations; they were generated and
-            # checked cell-by-cell in p9.
+            # checked cell-by-cell in translate.
             targets.append(str(seg.get("target_text") or ""))
         elif not str(seg.get("source_text") or "").strip() and not str(seg.get("target_text") or "").strip():
             targets.append("")
@@ -74,8 +75,12 @@ def proofread(
     segments: list[dict[str, Any]] = []
     for seg, tgt in zip(trans["segments"], targets):
         updated = {**seg, "target_text": str(tgt or "")}
-        if str(seg.get("segment_id") or "") in decisions:
-            updated.pop("target_table", None)
+        sid = str(seg.get("segment_id") or "")
+        if sid in decisions and isinstance(updated.get("target_table"), dict):
+            if flatten_table_rows(table_rows(updated, "target_table")).strip() != str(
+                decisions[sid]
+            ).strip():
+                updated.pop("target_table", None)
         segments.append(updated)
     out_path = out_dir / "proofread_final.json"
     doc = {

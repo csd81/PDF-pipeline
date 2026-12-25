@@ -25,7 +25,7 @@ from core.layout_render import (
     text_fits_box,
     textblock,
 )
-from core.phase_helpers import committed_artifact_path
+from pipeline.phase_helpers import committed_artifact_path
 from core.schema import kind_group
 from core.text_utils import safe_filename_stem
 from core.tex_utils import LATEX_POSTAMBLE, compile_tex_to_pdf, render_text_with_math

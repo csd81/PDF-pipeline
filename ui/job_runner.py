@@ -10,8 +10,9 @@ from typing import Any
 
 from core.io_utils import write_bytes_atomic
 from core.multiformat_ingest import SUPPORTED_EXTENSIONS
-from core.orchestrator import PhaseOrchestrator
-from core.phase_helpers import collect_issue_codes
+from pipeline.orchestrator import PhaseOrchestrator
+from pipeline.phase_helpers import collect_issue_codes
+from pipeline.review_tsv import review_tsv_path
 from core.redaction import collect_secret_values, redact_text
 from core.text_utils import safe_filename_stem
 
@@ -153,7 +154,7 @@ class UploadJobRunner:
         if not cfg.get("translator") and not cfg.get("llm_model"):
             cfg["mock_mode"] = True
 
-        human_tsv = workspace / "project" / "review" / "translate_human_review.tsv"
+        human_tsv = review_tsv_path(workspace)
         clean_tsv = workspace / "project" / "artifacts" / "translate" / "review.tsv"
         for stale in (human_tsv, clean_tsv):
             try:

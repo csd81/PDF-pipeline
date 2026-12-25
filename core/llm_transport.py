@@ -254,7 +254,7 @@ def build_chat_completions_payload(
     payload: dict[str, Any] = {"model": settings["model"], "messages": messages}
     if config.get("llm_temperature") is not None:
         payload["temperature"] = float(config["llm_temperature"])
-    if provider_name != "openrouter" and settings["service_tier"] and config.get("llm_service_tier") is not None:
+    if provider_name != "openrouter" and settings["service_tier"]:
         payload["service_tier"] = settings["service_tier"]
     effort = settings["effort"].strip()
     if effort and effort.lower() not in {"none", "off"} and provider_name == "openrouter":

@@ -317,7 +317,7 @@ def ingest_document(
 
     return {
         "passed": True,
-        "mode": "pdf_strict" if strict else "pdf",
+        "mode": "pdf_strict",
         "strict": True,
         "scanned_pdf": False,
         "source_format": ext.lstrip("."),

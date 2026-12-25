@@ -1,4 +1,4 @@
-"""Shared bilingual sentence-aligned review TSV contract (10 columns) for p9 and p11."""
+"""Shared bilingual sentence-aligned review TSV contract (10 columns)."""
 from __future__ import annotations
 
 import csv
@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from core.io_utils import write_text_atomic
-from core.pre_translation import mask_protected
+from pipeline.pre_translation import mask_protected
 
 REVIEW_TSV_COLUMNS = (
     "alignment_id",
@@ -25,6 +25,21 @@ REVIEW_TSV_COLUMNS = (
 )
 
 _SENTENCE_END_RE = re.compile(r"[.!?]+[\"')\]]*(?=\s+|$)")
+
+
+def review_tsv_path(project: Path | str) -> Path:
+    """Canonical path of the human-review TSV for a project workspace."""
+    return Path(project) / "project" / "review" / "translate_human_review.tsv"
+
+
+def review_candidates_path(project: Path | str) -> Path:
+    """Canonical path of the review candidates sidecar for a project workspace."""
+    return Path(project) / "project" / "review" / "translate_candidates.json"
+
+
+def review_paths(project: Path | str) -> tuple[Path, Path]:
+    """Return (review TSV path, candidates sidecar path) for a project workspace."""
+    return review_tsv_path(project), review_candidates_path(project)
 
 
 def row_segment_ids(row: Mapping[str, Any]) -> list[str]:
@@ -159,6 +174,9 @@ def write_review_tsv(
 __all__ = [
     "REVIEW_TSV_COLUMNS",
     "align_sentences",
+    "review_candidates_path",
+    "review_paths",
+    "review_tsv_path",
     "row_segment_ids",
     "segment_statuses",
     "sentence_order",

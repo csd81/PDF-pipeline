@@ -8,8 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core.io_utils import read_json
-from core.orchestrator import CONTRACT_PHASES, PhaseOrchestrator
-from core.phase_contract import PhaseRequest
+from pipeline.orchestrator import CONTRACT_PHASES, PhaseOrchestrator
+from pipeline.phase_contract import PhaseRequest
 
 from _fixtures import MINIMAL_PDF, fake_tex_compiler
 
@@ -137,7 +137,7 @@ class ThreeStagePipelineTests(unittest.TestCase):
             self.assertTrue((project / "results/target.pdf").is_file())
 
     def test_cli_needs_review_then_resume_applies_edited_p2_review_tsv(self) -> None:
-        from core.cli import main as cli_main
+        from pipeline.cli import main as cli_main
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -145,7 +145,7 @@ class ThreeStagePipelineTests(unittest.TestCase):
             source.write_text("The model uses 16 GB of memory.\n", encoding="utf-8")
             project = tmp / "input"
             wrong = {"translator": lambda seg, g=None: "A modell 32 GB memóriát használ."}
-            with patch("core.cli.build_provider_callables", return_value=wrong):
+            with patch("pipeline.cli.build_provider_callables", return_value=wrong):
                 rc = cli_main([
                     "run", str(source),
                     "--kb-dir", str(tmp / "kb"), "--model", "fake-model", "--json",
@@ -159,7 +159,7 @@ class ThreeStagePipelineTests(unittest.TestCase):
             row[header.index("proposed_target_text")] = "A modell 16 GB memóriát használ."
             review_tsv.write_text("\n".join(["\t".join(header), "\t".join(row)]) + "\n", encoding="utf-8")
 
-            with patch("core.cli.build_provider_callables", return_value=wrong):
+            with patch("pipeline.cli.build_provider_callables", return_value=wrong):
                 rc2 = cli_main([
                     "run", str(source),
                     "--kb-dir", str(tmp / "kb"), "--model", "fake-model",

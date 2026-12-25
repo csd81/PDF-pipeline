@@ -6,9 +6,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.kb_ingest import check_bitext_pair, ingest_bitext
-from core.kb_ingest import main as ingest_main
-from core.knowledge_home import (
+from pipeline.kb_ingest import check_bitext_pair, ingest_bitext
+from pipeline.kb_ingest import main as ingest_main
+from pipeline.knowledge_home import (
     TRUST_TIER_BULK,
     TRUST_TIER_HUMAN,
     KnowledgeStore,

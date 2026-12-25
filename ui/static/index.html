@@ -112,6 +112,15 @@
     .promo-form { display: none; flex-wrap: wrap; gap: 6px; margin-top: 8px; padding: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
     .promo-form.open { display: flex; }
     .promo-form input { width: auto; flex: 1; min-width: 130px; }
+    .cand-drawer {
+      display: none; flex-direction: column; gap: 6px; padding: 8px 16px;
+      background: rgba(241, 196, 15, 0.08); border-bottom: 1px solid rgba(241, 196, 15, 0.35);
+      flex-shrink: 0; max-height: 160px; overflow-y: auto;
+    }
+    .cand-drawer.open { display: flex; }
+    .cand-drawer-head { display: flex; justify-content: space-between; align-items: center; }
+    .cand-chip { gap: 6px; flex-wrap: wrap; padding: 3px 8px; }
+    .cand-chip button { padding: 2px 6px; font-size: 11px; }
     .drop-overlay {
       position: fixed; inset: 0; background: rgba(15, 17, 23, 0.88);
       border: 3px dashed var(--accent); display: none; align-items: center;
@@ -143,7 +152,7 @@
     <div class="brand">
       <span>Translation QA Review Workbench</span>
       <span id="tsvLabel" class="pill">loading...</span>
-      <span id="kbStatsPill" class="pill ok" title="Accumulated Knowledge DB entries">KB: ...</span>
+      <span id="kbStatsPill" class="pill ok" style="cursor:pointer" onclick="toggleCandidateDrawer()" title="Accumulated Knowledge DB entries (click to view staged rule candidates)">KB: ...</span>
     </div>
     <div class="progress-wrap">
       <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
@@ -166,6 +175,13 @@
   <div id="exportBanner" class="job-banner" style="background:rgba(46,204,113,0.12);border-color:var(--ok)">
     <span id="exportSummary">Export ready</span>
     <div id="exportLinks" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+  </div>
+  <div id="candidateDrawer" class="cand-drawer">
+    <div class="cand-drawer-head">
+      <span id="candDrawerTitle" class="kbd">Pending rule candidates</span>
+      <button style="padding:2px 8px;font-size:11px" onclick="toggleCandidateDrawer(false)">Hide</button>
+    </div>
+    <div id="candidateList" class="promo-bar" style="border-top:none;margin-top:0;padding-top:4px"></div>
   </div>
   <div id="dropOverlay" class="drop-overlay">
     <div style="font-size:22px;font-weight:600;color:var(--text)">Drop .PDF, .MD, .DOCX, .TXT or a project folder</div>
@@ -211,6 +227,8 @@ const state = {
   selectedId: null,
   currentItem: null,
   compareIdx: 0,
+  candidates: [],
+  drawerOpen: false,
   validateTimer: null,
 };
 
@@ -378,7 +396,7 @@ function renderWorkspace() {
         <span>Compare Candidates &amp; Word Diff (vs. Editor)</span>
         <div style="display:flex;gap:8px;align-items:center">
           <span class="kbd">Keys: 1-9 load candidate</span>
-          <button id="redraftBtn" onclick="redraftCurrent()" title="Re-translate using latest glossary &amp; learned examples">Re-draft with KB</button>
+          <button id="redraftBtn" onclick="redraftCurrent()" title="Re-translate using latest terminology rules">Re-draft with KB</button>
           <button id="propagateBtn" onclick="propagateCurrent()" title="Auto-redraft similar pending sentences in this chapter using this fix">Propagate Fix</button>
         </div>
       </div>
@@ -409,9 +427,12 @@ function renderWorkspace() {
       <div class="promo-bar">
         <span class="kbd">Promote to Knowledge DB:</span>
         <button onclick="openPromo('glossary')">+ Glossary</button>
+        <button onclick="openPromo('domain_rule')">+ Domain Rule</button>
         <button onclick="openPromo('variant')">+ Allow Variant</button>
         <button onclick="openPromo('false_friend')">+ False Friend</button>
-        <span class="kbd" style="margin-left:auto">Auto-logs to learned_v1.jsonl on Save</span>
+        <button onclick="openPromo('dnt')">+ DNT</button>
+        <button onclick="openPromo('style')">+ Style Rule</button>
+        <span class="kbd" style="margin-left:auto">Save updates TSV only; promote terms to KB to teach rules</span>
       </div>
       <div id="promoForm" class="promo-form"></div>
     </div>
@@ -505,9 +526,111 @@ window.saveCurrent = async (advance) => {
   applyFilters();
   const badge = document.getElementById("saveStatus");
   if (badge) { badge.textContent = "Saved in TSV"; badge.className = "pill ok"; }
-  showToast(`Saved ${item.alignment_id}`);
+  const rc = data.rule_candidates || {};
+  const promoted = (rc.promoted || []).length;
+  const staged = (rc.staged || []).length;
+  if (promoted > 0) showToast(`Saved ${item.alignment_id} · learned ${promoted} rule(s)`);
+  else if (staged > 0) showToast(`Saved ${item.alignment_id} · ${staged} rule candidate(s) staged`);
+  else showToast(`Saved ${item.alignment_id}`);
+  await loadRuleCandidates(staged > 0);
   loadKbStats();
   if (advance) navigate(1, true);
+};
+
+function formatCandidateLabel(c) {
+  const t = c.rule_type || "rule";
+  const ctx = (c.context_keywords || []).length ? ` [ctx: ${c.context_keywords.join(",")}]` : "";
+  if (t === "dnt") {
+    const extra = [c.hyphenate_suffix ? "hyphen" : "", c.article ? `art:${c.article}` : ""].filter(Boolean);
+    return `DNT: ${c.src_term}${extra.length ? ` [${extra.join(", ")}]` : ""}`;
+  }
+  if (t === "false_friend") {
+    return `false_friend: ${c.src_term} (✗ ${c.forbidden_hu} → ✓ ${c.preferred_hu})${ctx}`;
+  }
+  if (t === "style") {
+    const trig = c.src_term ? `[${c.src_term}] ` : "[global] ";
+    const rx = c.is_regex ? " [regex]" : "";
+    return `style: ${trig}${c.forbidden_hu} → ${c.preferred_hu}${rx}`;
+  }
+  if (t === "domain_rule") {
+    return `domain_rule: ${c.src_term} → ${c.preferred_hu}${ctx}`;
+  }
+  return `${t}: ${c.src_term} → ${c.preferred_hu}`;
+}
+
+function renderCandidateDrawer() {
+  const drawer = document.getElementById("candidateDrawer");
+  const list = document.getElementById("candidateList");
+  const title = document.getElementById("candDrawerTitle");
+  if (!drawer || !list || !title) return;
+  const candidates = state.candidates || [];
+  title.textContent = `Pending rule candidates (${candidates.length})`;
+  if (!state.drawerOpen || (!candidates.length && !state._drawerForced)) {
+    drawer.classList.remove("open");
+    return;
+  }
+  drawer.classList.add("open");
+  if (!candidates.length) {
+    list.innerHTML = `<span class="kbd">No staged candidates awaiting review.</span>`;
+    return;
+  }
+  list.innerHTML = candidates.map((c) => {
+    const desc = formatCandidateLabel(c);
+    const tags = [
+      c.confirm_count ? `×${c.confirm_count}` : "",
+      c.source === "auto_escalation" ? "auto" : "",
+      c.hitl_required ? "HITL" : "",
+      c.conflict ? `conflict:${c.conflict}` : "",
+    ].filter(Boolean).join(" · ");
+    return `<span class="pill ${c.conflict ? "err" : "warn"} cand-chip" data-key="${esc(c.rule_key)}">
+      ${esc(desc)}
+      ${tags ? `<span class="kbd">(${esc(tags)})</span>` : ""}
+      <button onclick="actCandidate('${esc(c.rule_key)}','approve')">Approve</button>
+      <button onclick="actCandidate('${esc(c.rule_key)}','reject')">Ignore</button>
+    </span>`;
+  }).join("");
+}
+
+window.toggleCandidateDrawer = (force) => {
+  state.drawerOpen = typeof force === "boolean" ? force : !state.drawerOpen;
+  state._drawerForced = state.drawerOpen;
+  renderCandidateDrawer();
+};
+
+async function loadRuleCandidates(autoOpen = false) {
+  const res = await fetch("/api/rule-candidates");
+  if (!res.ok) return;
+  const data = await res.json();
+  state.candidates = data.candidates || [];
+  if (autoOpen && state.candidates.length) {
+    state.drawerOpen = true;
+    state._drawerForced = false;
+  } else if (!state.candidates.length) {
+    state._drawerForced = false;
+  }
+  renderCandidateDrawer();
+}
+
+window.actCandidate = async (ruleKey, action) => {
+  const res = await fetch(`/api/rule-candidates/${action}`, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({rule_key: ruleKey}),
+  });
+  let data = {};
+  try { data = await res.json(); } catch (_) {}
+  if (!res.ok) { showToast(`Rule ${action} failed: ${data.error || res.status}`); return; }
+  const cleanCount = data.revalidation ? data.revalidation.now_clean_count : 0;
+  showToast(action === "approve"
+    ? `Rule promoted to KB · ${cleanCount} pending now clean`
+    : "Rule candidate dismissed");
+  await loadRuleCandidates(false);
+  loadKbStats();
+  if (action === "approve") {
+    if (data.queue_stats) updateProgress(data.queue_stats.total, data.queue_stats.resolved);
+    loadQueue(true);
+    runLiveValidate();
+  }
 };
 
 window.navigate = (delta, preferPending = false) => {
@@ -553,7 +676,7 @@ function renderExportBanner(data) {
   const banner = document.getElementById("exportBanner");
   const summary = document.getElementById("exportSummary");
   const links = document.getElementById("exportLinks");
-  summary.textContent = `Exported (${data.mode}) · ${data.locked_examples} approved example(s) locked to central KB:`;
+  summary.textContent = `Exported (${data.mode}) · ${data.approved_segments ?? data.locked_examples ?? 0} approved segment(s):`;
   links.innerHTML = (data.files || []).map((f) =>
     `<a href="${esc(f.url)}" download="${esc(f.name)}" class="pill ok" style="text-decoration:none">${esc(f.name)} (${Math.max(1, Math.round((f.size || 0) / 1024))} KB)</a>`
   ).join("");
@@ -649,7 +772,8 @@ async function loadKbStats() {
   const data = await res.json();
   const c = data.counts || {};
   document.getElementById("kbStatsPill").textContent =
-    `KB: ${c.glossary || 0}G · ${c.variant || 0}V · ${c.false_friend || 0}FF · ${c.learned_examples || 0}Ex`;
+    `KB: ${c.glossary || 0}G · ${c.domain_rule || 0}DR · ${c.variant || 0}V · ${c.false_friend || 0}FF · ${c.dnt || 0}DNT · ${c.style || 0}S`
+    + (data.rule_candidates ? ` (${data.rule_candidates} cand)` : "");
 }
 
 window.openPromo = (kind) => {
@@ -663,12 +787,37 @@ window.openPromo = (kind) => {
       <input id="pDom" placeholder="Domain" value="ml" style="max-width:90px" />
       <button class="primary" onclick="submitPromo('glossary')">Add Glossary</button>
       <button onclick="closePromo()">Cancel</button>`;
+  } else if (kind === "domain_rule") {
+    form.innerHTML = `
+      <input id="pSrc" placeholder="Source term (EN)" value="${esc(selText)}" />
+      <input id="pPref" placeholder="Preferred HU" />
+      <input id="pCtx" placeholder="Context keywords (comma-sep)" />
+      <input id="pDom" placeholder="Domain" value="ml" style="max-width:90px" />
+      <button class="primary" onclick="submitPromo('domain_rule')">Add Domain Rule</button>
+      <button onclick="closePromo()">Cancel</button>`;
   } else if (kind === "variant") {
     form.innerHTML = `
       <input id="pSrc" placeholder="Source term (EN)" value="${esc(selText)}" />
       <input id="pVar" placeholder="Accepted HU variant" />
       <input id="pDom" placeholder="Domain" value="ml" style="max-width:90px" />
       <button class="primary" onclick="submitPromo('variant')">Allow Variant</button>
+      <button onclick="closePromo()">Cancel</button>`;
+  } else if (kind === "dnt") {
+    form.innerHTML = `
+      <input id="pSrc" placeholder="Term / pattern (EN)" value="${esc(selText)}" />
+      <input id="pArt" placeholder="Article (a/az)" style="max-width:90px" />
+      <label class="kbd"><input id="pHyphen" type="checkbox" /> Hyphenate suffix</label>
+      <input id="pDom" placeholder="Domain" value="ml" style="max-width:80px" />
+      <button class="primary" onclick="submitPromo('dnt')">Add DNT</button>
+      <button onclick="closePromo()">Cancel</button>`;
+  } else if (kind === "style") {
+    form.innerHTML = `
+      <input id="pSrc" placeholder="Trigger (optional)" value="${esc(selText)}" />
+      <input id="pForb" placeholder="Bad pattern / regex" />
+      <input id="pPref" placeholder="Preferred pattern" />
+      <label class="kbd"><input id="pRegex" type="checkbox" /> Regex</label>
+      <input id="pDom" placeholder="Domain" value="ml" style="max-width:80px" />
+      <button class="primary" onclick="submitPromo('style')">Add Style Rule</button>
       <button onclick="closePromo()">Cancel</button>`;
   } else {
     form.innerHTML = `
@@ -690,10 +839,22 @@ window.closePromo = () => {
 
 window.submitPromo = async (kind) => {
   const val = (id) => (document.getElementById(id)?.value || "").trim();
+  const checked = (id) => Boolean(document.getElementById(id)?.checked);
   const payload = { kind, source_term: val("pSrc"), domain: val("pDom") || "ml" };
   if (kind === "glossary") payload.canonical_hu = val("pTgt");
   else if (kind === "variant") payload.variant_hu = val("pVar");
-  else {
+  else if (kind === "domain_rule") {
+    payload.preferred_hu = val("pPref");
+    payload.context_keywords = val("pCtx");
+  } else if (kind === "dnt") {
+    payload.article = val("pArt");
+    payload.hyphenate_suffix = checked("pHyphen");
+  } else if (kind === "style") {
+    payload.trigger_pattern = val("pSrc");
+    payload.bad_pattern = val("pForb");
+    payload.preferred_pattern = val("pPref");
+    payload.is_regex = checked("pRegex");
+  } else {
     payload.forbidden_hu = val("pForb");
     payload.preferred_hu = val("pPref");
     payload.context_keywords = val("pCtx");
@@ -740,7 +901,7 @@ window.redraftCurrent = async () => {
     if (editor) editor.value = keepCustom ? customDraft : data.text;
     updateDiff();
     runLiveValidate();
-    showToast(`Redrafted using ${data.few_shot_used} learned example(s)`);
+    showToast("Redrafted using Knowledge DB terminology rules");
   } finally {
     const b2 = document.getElementById("redraftBtn");
     if (b2) { b2.disabled = false; b2.textContent = "Re-draft with KB"; }
@@ -824,6 +985,7 @@ async function openProjectByPayload(payload, fallbackName) {
   resetWorkspaceView(`Opened project: ${data.project || ""}`);
   await loadQueue(false);
   await loadKbStats();
+  await loadRuleCandidates(true);
   const name = String(data.project || "").split("/").filter(Boolean).slice(-1)[0] || "project";
   showToast(`Opened project: ${name}`);
   return true;
@@ -894,6 +1056,7 @@ function trackUploadJob(job) {
       state.selectedId = null;
       await loadQueue(false);
       await loadKbStats();
+      await loadRuleCandidates(true);
       setTimeout(() => banner.classList.remove("active"), 3000);
       return;
     }
@@ -993,6 +1156,7 @@ window.addEventListener("drop", (e) => {
 
 loadQueue(false);
 loadKbStats();
+loadRuleCandidates(true);
 resumeActiveJob();
 </script>
 </body>

@@ -96,6 +96,11 @@ def table_rows(obj: Mapping[str, Any], table_key: str = "table") -> list[list[st
     return rows
 
 
+def has_table_cells(rows: list[list[Any]] | None) -> bool:
+    """True when any cell in a table row grid contains non-whitespace text."""
+    return any(str(cell).strip() for row in (rows or ()) for cell in (row or ()))
+
+
 def flatten_table_rows(rows: list[list[str]]) -> str:
     """Join non-empty table cells into a single whitespace-normalized string."""
     return " ".join(str(cell).strip() for row in rows for cell in row if str(cell).strip())
@@ -173,6 +178,7 @@ def ordered_page_objects(page: Mapping[str, Any]) -> list[dict[str, Any]]:
 __all__ = [
     "CAPTION_KINDS", "EQUATION_KINDS", "HEADING_KINDS", "NOTE_KINDS",
     "NOTE_METADATA_KEYS", "TABLE_KINDS", "TABLE_METADATA_KEYS", "VISUAL_KINDS",
-    "copy_object_metadata", "flatten_table_rows", "is_visual_kind", "is_visual_object", "kind_group",
+    "copy_object_metadata", "flatten_table_rows", "has_table_cells",
+    "is_visual_kind", "is_visual_object", "kind_group",
     "ordered_page_objects", "table_rows",
 ]

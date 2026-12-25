@@ -11,20 +11,20 @@ from unittest.mock import patch
 
 import pymupdf
 
-from core import publication as publication
-from core.artifact_contract import ArtifactManifest, validate_artifact_manifest
+from pipeline import publication as publication
+from pipeline.artifact_contract import ArtifactManifest, validate_artifact_manifest
 from core.io_utils import read_json
-from core.cli import build_config, build_parser
+from pipeline.cli import build_config, build_parser
 from core.errors import BudgetExceededError, ConfigurationError, InsufficientDiskSpaceError
-from core.llm import _cost_usd, build_provider_callables, chat, llm_semantic_evaluator_callable
-from core.phase_contract import CONTRACT_PHASES, PHASE_CONFIG_KEYS, phase_config_fingerprint, validate_phase_config
-from core.phase_helpers import commit_phase_result
-from core.orchestrator import PhaseOrchestrator
-from core.publication import _check_deliverable
-from core.quality_adapter import _GenericLinguisticValidator, quality_hard_issues, quality_qa_issues, run_custom_evaluators
+from pipeline.llm import _cost_usd, build_provider_callables, chat, llm_semantic_evaluator_callable
+from pipeline.phase_contract import CONTRACT_PHASES, PHASE_CONFIG_KEYS, phase_config_fingerprint, validate_phase_config
+from pipeline.phase_helpers import commit_phase_result
+from pipeline.orchestrator import PhaseOrchestrator
+from pipeline.publication import _check_deliverable
+from pipeline.quality_adapter import _GenericLinguisticValidator, quality_hard_issues, quality_qa_issues, run_custom_evaluators
 from core.redaction import collect_secret_values, is_secret_key
 from core.tex_utils import TEX_UNICODE_FALLBACK_PREAMBLE, UNSAFE_TEX_RE, is_equation_line
-from core.semantic_qa import evaluate_semantic_qa
+from pipeline.semantic_qa import evaluate_semantic_qa
 from core import budget
 from core.budget import aggregate_api_usage
 from core.execution import invoke_tracked_callable, run_bounded
@@ -980,7 +980,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertFalse((project / "project/review/translate_human_review.tsv").exists())
 
     def test_strong_model_is_used_for_semantic_judge_and_translator_worker_stays_fast(self):
-        from core.llm import build_provider_callables
+        from pipeline.llm import build_provider_callables
 
         models: list[str] = []
 
@@ -1019,7 +1019,7 @@ class AuditRegressionTests(unittest.TestCase):
             cfg = {"source_pdf": str(pdf), "pdf_mode": "not_requested", "mock_mode": True,
                    "tex_compiler": fake_tex_compiler,
                    "vision_caller": lambda page: {"regions": [dict(r) for r in regions]}}
-            with patch("core.publication.publish_project", side_effect=OSError("disk full")):
+            with patch("pipeline.publication.publish_project", side_effect=OSError("disk full")):
                 result = PhaseOrchestrator(project, config=cfg).run()
             self.assertEqual(result.status, "validation_failed")
             self.assertEqual(result.failed_phase, "publication")
@@ -1029,7 +1029,7 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_hungarian_ordinal_cross_refs_and_non_prefix_negation_do_not_false_flag(self):
         from quality.structural import StructuralValidator
-        from core.semantic_qa import evaluate_semantic_qa, negation_mismatch
+        from pipeline.semantic_qa import evaluate_semantic_qa, negation_mismatch
 
         validator = StructuralValidator(source_locale="EN", target_locale="HU")
         issues = validator.validate_segment(
@@ -1138,8 +1138,8 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_translate_repairs_defective_table_cell(self):
         from core.io_utils import write_json
-        from core.phase_contract import PhaseRequest
-        from core.phase_helpers import commit_phase_result, staging_phase_dir
+        from pipeline.phase_contract import PhaseRequest
+        from pipeline.phase_helpers import commit_phase_result, staging_phase_dir
         from translate.phase import phase as p6_phase
 
         with tempfile.TemporaryDirectory() as td:
@@ -1340,7 +1340,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertNotIn("növeli", md)
 
     def test_layout_adapter_catches_clipped_short_equation(self) -> None:
-        from core.layout_adapter import validate_pdf_layout
+        from pipeline.layout_adapter import validate_pdf_layout
 
         with tempfile.TemporaryDirectory() as td:
             pdf = Path(td) / "eq_clip.pdf"
@@ -1405,7 +1405,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertIn("Tartalék sor", xml)
 
     def test_reflow_two_column_page_with_full_width_title_does_not_overlap_columns(self) -> None:
-        from core.layout_adapter import validate_pdf_layout
+        from pipeline.layout_adapter import validate_pdf_layout
         from core.tex_utils import compile_tex_to_pdf
         from export.reflow_latex import render_target_latex
 

@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 
 from core.errors import BudgetExceededError
-from core.pre_translation import analyze_segments, check_protected_and_glossary
-from core.semantic_qa import evaluate_semantic_qa
+from pipeline.pre_translation import analyze_segments, check_protected_and_glossary
+from pipeline.semantic_qa import evaluate_semantic_qa
 from core.budget import aggregate_api_usage, record_api_call
 from core.execution import invoke_tracked_callable
 

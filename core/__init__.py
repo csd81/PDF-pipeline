@@ -1,1 +1,1 @@
-"""Lean shared infrastructure for the 9-phase translation pipeline."""
+"""Lean shared infrastructure for the 3-stage translation pipeline."""

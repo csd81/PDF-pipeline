@@ -4,11 +4,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from core.decisions import optional_decision_inputs
-from core.io_utils import read_json, write_json
-from core.page_gate import apply_segment_page_gate
-from core.phase_contract import PhaseRequest, PhaseResult
-from core.phase_helpers import (
+from pipeline.decisions import optional_decision_inputs
+from core.io_utils import read_json, sha256_file, write_json
+from pipeline.page_gate import apply_segment_page_gate
+from pipeline.phase_contract import PhaseRequest, PhaseResult
+from pipeline.phase_helpers import (
     commit_phase_result,
     gate_path_for,
     require_upstream,
@@ -16,8 +16,8 @@ from core.phase_helpers import (
     staging_phase_dir,
     upstream_failed_result,
 )
-from core.quality_adapter import terminology_input_files
-from core.review_tsv import segment_statuses, write_review_tsv
+from pipeline.quality_adapter import terminology_input_files
+from pipeline.review_tsv import segment_statuses, write_review_tsv
 
 from . import contracts, implementation, validator
 
@@ -36,6 +36,11 @@ class TranslatePhase:
             )
 
         staged = staging_phase_dir(request.project, str(cfg.get("run_id") or "manual"), self.phase)
+        pre_term_hashes = {
+            p.name: sha256_file(p)
+            for p in terminology_input_files(cfg)
+            if p.is_file()
+        }
         progress = request.progress
         translate_progress = (
             (lambda message: progress(f"translate: {message}"))
@@ -94,9 +99,22 @@ class TranslatePhase:
                     staged / "final_approved.tsv", segments, self.phase, statuses,
                 )
 
+        post_term_files = terminology_input_files(cfg)
+        post_term_hashes = {
+            p.name: sha256_file(p)
+            for p in post_term_files
+            if p.is_file()
+        }
+        terminology_mutated = pre_term_hashes != post_term_hashes
+        if terminology_mutated and callable(progress):
+            progress(
+                "translate: KB rules updated mid-run; re-run translate cleanly "
+                "to apply newly promoted rules to earlier segments"
+            )
+
         inputs: dict[str, Path] = {
             "document_model": resolve_document_model_path(request.project),
-            **{f"terminology_{p.name}": p for p in terminology_input_files(cfg)},
+            **{f"terminology_{p.name}": p for p in post_term_files},
         }
         return commit_phase_result(
             phase=self.phase,
@@ -109,7 +127,13 @@ class TranslatePhase:
             outputs=outputs,
             staged_dir=staged,
             config=cfg,
-            detail={"segment_count": len(segments), "stage": res.get("stage", "")},
+            detail={
+                "segment_count": len(segments),
+                "stage": res.get("stage", ""),
+                "terminology_mutated_mid_run": terminology_mutated,
+                "pre_terminology_sha256": pre_term_hashes,
+                "post_terminology_sha256": post_term_hashes,
+            },
         )
 
 

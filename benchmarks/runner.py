@@ -13,7 +13,7 @@ from benchmarks.cache import BenchmarkCache
 from benchmarks.metrics import compute_metrics, diff_reports, format_markdown_report
 from benchmarks.schema import BenchmarkReport, load_dataset, validate_dataset
 from benchmarks.sweep import sweep_policy_thresholds
-from core.llm import SEMANTIC_JUDGE_SYSTEM, build_provider_callables
+from pipeline.llm import SEMANTIC_JUDGE_SYSTEM, build_provider_callables
 
 DEFAULT_DATASET_DIR = Path(__file__).resolve().parent / "dataset"
 DEFAULT_CACHE_PATH = Path(__file__).resolve().parent / "reports" / "cache.json"

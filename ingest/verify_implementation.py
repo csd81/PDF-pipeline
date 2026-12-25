@@ -14,10 +14,10 @@ from core.io_utils import (
     write_json,
 )
 from core.numeric_validation import numeric__values
-from core.phase_helpers import committed_artifact_path
+from pipeline.phase_helpers import committed_artifact_path
 from core.progress import ProgressCallback, notify_progress
 from core.protocols import VisionProvider
-from core.pre_translation import extract_protected_tokens
+from pipeline.pre_translation import extract_protected_tokens
 from core.schema import EQUATION_KINDS, kind_group
 from core.text_utils import coverage_key, math_coverage_key, safe_filename_stem
 from core.execution import invoke_tracked_mapping, run_bounded
@@ -412,7 +412,7 @@ def _check_visual_similarity(
     src_pdf: Path, rec_pdf: Path, model: dict[str, Any], config: dict[str, Any],
     base_failure: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    from core.phase_contract import resolve_resource_limits
+    from pipeline.phase_contract import resolve_resource_limits
 
     verification = VerificationConfig.from_mapping(config)
     threshold = verification.min_visual_similarity
@@ -489,7 +489,7 @@ def verify_and_lock(
     if not actual_source or actual_source != expected_source:
         return {"passed": False, "error": "source_hash_mismatch", **base_failure}
 
-    from core.phase_contract import resolve_resource_limits
+    from pipeline.phase_contract import resolve_resource_limits
 
     verification_dir = out_dir / "verification"
     verification_cfg = VerificationConfig.from_mapping(config)

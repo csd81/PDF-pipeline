@@ -10,10 +10,10 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 
 from core.docx_export import export_docx
-from core.knowledge_home import KnowledgeStore, resolve_knowledge_db_path
+from pipeline.knowledge_home import KnowledgeStore, resolve_knowledge_db_path
 from core.multiformat_ingest import ingest_to_document_model
-from core.quality_adapter import quality_hard_issues, resolve_hungarian_analyzer
-from core.review_tsv import write_review_tsv
+from pipeline.quality_adapter import quality_hard_issues, resolve_hungarian_analyzer
+from pipeline.review_tsv import write_review_tsv
 from ui.exporter import finalize_and_export
 from ui.knowledge_db import KnowledgeDB
 from ui.server import create_server
@@ -185,9 +185,10 @@ class TestStudioExportAndAnalyzer(unittest.TestCase):
                     self.assertEqual(exc.code, 400)
                     exc.close()
 
-                # 5. Approved segments were locked into central JSONL memory KB
-                stats = KnowledgeStore(resolve_knowledge_db_path({"kb_dir": str(kb_dir)})).stats()
-                self.assertGreaterEqual(stats["by_tier"]["tier_1_human"], 2)
+                # 5. Approved segments are exported without sentence-level memory writes
+                self.assertEqual(exp["locked_examples"], 0)
+                self.assertEqual(exp["approved_segments"], 2)
+                self.assertFalse((kb_dir / "memory.jsonl").exists())
             finally:
                 server.shutdown()
                 server.server_close()
@@ -243,13 +244,14 @@ class TestStudioExportAndAnalyzer(unittest.TestCase):
             with self.assertRaises(ValueError):
                 finalize_and_export(store, )
             self.assertFalse((project / "results" / "target.docx").exists())
-            store_db = resolve_knowledge_db_path({"kb_dir": str(kb_dir)})
-            self.assertEqual(KnowledgeStore(store_db).stats()["by_tier"]["tier_1_human"], 0)
+            self.assertFalse((kb_dir / "memory.jsonl").exists())
 
             store.save_proposal("p1_b2:s1", "Beta helyes.")
             result = finalize_and_export(store, )
             self.assertTrue(result["exported"])
-            self.assertEqual(KnowledgeStore(store_db).stats()["by_tier"]["tier_1_human"], 2)
+            self.assertEqual(result["locked_examples"], 0)
+            self.assertEqual(result["approved_segments"], 2)
+            self.assertFalse((kb_dir / "memory.jsonl").exists())
 
     def test_finalize_full_pipeline_failure_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -260,17 +262,12 @@ class TestStudioExportAndAnalyzer(unittest.TestCase):
                 knowledge_db=KnowledgeDB(kb_dir=kb_dir),
             )
             store.save_proposal("p1_b2:s1", "Beta helyes.")
-            store_db = resolve_knowledge_db_path({"kb_dir": str(kb_dir)})
-            tier1_before = KnowledgeStore(store_db).stats()["by_tier"]["tier_1_human"]
             (project / "project" / "artifacts" / "ingest" / "source.md").unlink()
             with self.assertRaises(RuntimeError) as ctx:
                 finalize_and_export(store, pipeline_config={"mock_mode": True})
             self.assertIn("ingest", str(ctx.exception))
             self.assertFalse((project / "results" / "target.docx").exists())
-            self.assertEqual(
-                KnowledgeStore(store_db).stats()["by_tier"]["tier_1_human"],
-                tier1_before,
-            )
+            self.assertFalse((kb_dir / "memory.jsonl").exists())
 
 
 if __name__ == "__main__":

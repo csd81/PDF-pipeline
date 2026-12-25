@@ -8,7 +8,7 @@ from typing import Any
 
 from core.furniture import is_page_furniture
 from core.io_utils import sha256_file
-from core.schema import kind_group, ordered_page_objects, table_rows
+from core.schema import has_table_cells, kind_group, ordered_page_objects, table_rows
 from core.tex_utils import UNSAFE_TEX_RE
 from core.text_utils import FORBIDDEN_MARKDOWN_MARKERS, HEADING_RE, TOC_LINK_RE, math_coverage_key, slugify
 
@@ -232,8 +232,7 @@ def md_val__validate_markdown(path: Path, text_key: str, objects: list[dict[str,
     for o in ordered_objects:
         kind = str(o.get("kind") or "").strip().casefold()
         rows = (table_rows(o, "target_table") if text_key == "target_text" else table_rows(o)) if kind == "table" else []
-        has_table_cells = any(str(cell).strip() for row in rows for cell in row)
-        if has_table_cells:
+        if has_table_cells(rows):
             cells = [c for r in rows for c in r]
             if any(
                 str(c).strip()
@@ -257,8 +256,7 @@ def md_val__validate_markdown(path: Path, text_key: str, objects: list[dict[str,
         table_rows_for_key = (
             table_rows(o, "target_table") if text_key == "target_text" else table_rows(o)
         ) if kind == "table" else []
-        has_table_cells = any(str(cell).strip() for row in table_rows_for_key for cell in row)
-        if kind_group(kind) in {"heading", "note"} or (kind == "table" and has_table_cells):
+        if kind_group(kind) in {"heading", "note"} or (kind == "table" and has_table_cells(table_rows_for_key)):
             continue
         raw = str(o.get(text_key) or "").strip()
         if not raw:
@@ -337,8 +335,8 @@ def md_val_validate_page(res: dict[str, Any], page: dict[str, Any]) -> dict[str,
         kind = str(obj.get("kind") or "").casefold()
         src_rows = table_rows(obj) if kind == "table" else []
         tgt_rows = table_rows(obj, "target_table") if kind == "table" else []
-        src_has_cells = any(str(cell).strip() for row in src_rows for cell in row)
-        tgt_has_cells = any(str(cell).strip() for row in tgt_rows for cell in row)
+        src_has_cells = has_table_cells(src_rows)
+        tgt_has_cells = has_table_cells(tgt_rows)
         src = str(obj.get("text") or "").strip()
         tgt = str(obj.get("target_text") or "").strip()
         if src_has_cells:

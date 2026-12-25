@@ -11,20 +11,20 @@ from unittest.mock import patch
 
 import pymupdf
 
-from core import publication as publication
-from core.artifact_contract import ArtifactManifest, validate_artifact_manifest
+from pipeline import publication as publication
+from pipeline.artifact_contract import ArtifactManifest, validate_artifact_manifest
 from core.io_utils import read_json
-from core.cli import build_config, build_parser
+from pipeline.cli import build_config, build_parser
 from core.errors import BudgetExceededError, ConfigurationError, InsufficientDiskSpaceError
-from core.llm import _cost_usd, build_provider_callables, chat, llm_semantic_evaluator_callable
-from core.phase_contract import CONTRACT_PHASES, PHASE_CONFIG_KEYS, phase_config_fingerprint, validate_phase_config
-from core.phase_helpers import commit_phase_result
-from core.orchestrator import PhaseOrchestrator
-from core.publication import _check_deliverable
-from core.quality_adapter import _GenericLinguisticValidator, quality_hard_issues, quality_qa_issues, run_custom_evaluators
+from pipeline.llm import _cost_usd, build_provider_callables, chat, llm_semantic_evaluator_callable
+from pipeline.phase_contract import CONTRACT_PHASES, PHASE_CONFIG_KEYS, phase_config_fingerprint, validate_phase_config
+from pipeline.phase_helpers import commit_phase_result
+from pipeline.orchestrator import PhaseOrchestrator
+from pipeline.publication import _check_deliverable
+from pipeline.quality_adapter import _GenericLinguisticValidator, quality_hard_issues, quality_qa_issues, run_custom_evaluators
 from core.redaction import collect_secret_values, is_secret_key
 from core.tex_utils import TEX_UNICODE_FALLBACK_PREAMBLE, UNSAFE_TEX_RE, is_equation_line
-from core.semantic_qa import evaluate_semantic_qa
+from pipeline.semantic_qa import evaluate_semantic_qa
 from core import budget
 from core.budget import aggregate_api_usage
 from core.execution import invoke_tracked_callable, run_bounded
@@ -120,7 +120,11 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertFalse(is_equation_line("This is a prose sentence with E = mc^2 inside."))
 
     def test_release_script_excludes_generated_archive(self):
-        script = (Path(__file__).resolve().parents[2] / "release.sh").read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parents[2]
+        script_path = root / "release.sh"
+        if not script_path.is_file():
+            script_path = root / "release_full.sh"
+        script = script_path.read_text(encoding="utf-8")
         self.assertIn('! -path "./$ARCHIVE_PATH"', script)
         self.assertIn("! -iname '*.zip'", script)
         self.assertIn("! -iname '*.txt'", script)
@@ -390,7 +394,6 @@ class AuditRegressionTests(unittest.TestCase):
                 "target_lang": "fr",
                 "pdf_mode": "optional",
                 "provider_max_workers": 3,
-                "few_shot_max_examples": 5,
                 "tex_engine": "xelatex",
                 "tex_timeout_s": 9.5,
                 "max_output_tokens": 123,
@@ -411,7 +414,6 @@ class AuditRegressionTests(unittest.TestCase):
                 self.assertEqual(cli_cfg["target_language"], "fr")
                 self.assertEqual(cli_cfg["pdf_mode"], "optional")
                 self.assertEqual(cli_cfg["provider_max_workers"], 3)
-                self.assertEqual(cli_cfg["few_shot_max_examples"], 5)
                 self.assertEqual(cli_cfg["tex_engine"], "xelatex")
                 self.assertEqual(cli_cfg["tex_timeout_s"], 9.5)
 
@@ -460,6 +462,58 @@ class AuditRegressionTests(unittest.TestCase):
         server_args = build_server_parser().parse_args(["workspace_dir"])
         self.assertEqual(server_args.target, Path("workspace_dir"))
 
+    def test_cli_and_server_auto_learn_defaults_and_overrides(self):
+        from core.settings import load_settings
+        from ui.server import build_parser as build_server_parser
+
+        defaults = load_settings()
+        self.assertEqual(defaults.get("llm_model"), "gpt-6-luna")
+        self.assertEqual(defaults.get("llm_strong_model"), "gpt-6.1-sol")
+        self.assertEqual(defaults.get("auto_learn_mode"), "auto_promote")
+        self.assertEqual(defaults.get("auto_learn_promotion_threshold"), 3)
+
+        cli_default = build_config(build_parser().parse_args(["run", "x.pdf"]))
+        self.assertEqual(cli_default.get("auto_learn_mode"), "auto_promote")
+        self.assertEqual(cli_default.get("auto_learn_promotion_threshold"), 3)
+
+        cli_override = build_config(build_parser().parse_args([
+            "run", "x.pdf", "--auto-learn-mode", "stage_only",
+            "--auto-learn-promotion-threshold", "4",
+        ]))
+        self.assertEqual(cli_override.get("auto_learn_mode"), "stage_only")
+        self.assertEqual(cli_override.get("auto_learn_promotion_threshold"), 4)
+
+        server_default = build_server_parser().parse_args(["."])
+        self.assertEqual(server_default.auto_learn_mode, "stage_only")
+        self.assertEqual(server_default.auto_learn_promotion_threshold, 3)
+        server_override = build_server_parser().parse_args([
+            ".", "--auto-learn-mode", "auto_promote",
+            "--auto-learn-promotion-threshold", "5",
+        ])
+        self.assertEqual(server_override.auto_learn_mode, "auto_promote")
+        self.assertEqual(server_override.auto_learn_promotion_threshold, 5)
+
+        # Without explicit shared-settings keys, CLI and UI have safe fallback defaults.
+        with tempfile.TemporaryDirectory() as td:
+            settings_file = Path(td) / "settings.json"
+            settings_file.write_text("{}", encoding="utf-8")
+            with patch.dict(os.environ, {"PIPELINE_SETTINGS_FILE": str(settings_file)}, clear=False):
+                cli_fallback = build_config(build_parser().parse_args(["run", "x.pdf"]))
+                self.assertEqual(cli_fallback.get("auto_learn_mode"), "auto_promote")
+                server_fallback = build_server_parser().parse_args(["."])
+                self.assertEqual(server_fallback.auto_learn_mode, "stage_only")
+
+            # UI ignores CLI auto_learn_mode and honors ui_auto_learn_mode instead.
+            settings_file.write_text(json.dumps({
+                "auto_learn_mode": "stage_only",
+                "ui_auto_learn_mode": "auto_promote",
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"PIPELINE_SETTINGS_FILE": str(settings_file)}, clear=False):
+                cli_split = build_config(build_parser().parse_args(["run", "x.pdf"]))
+                self.assertEqual(cli_split.get("auto_learn_mode"), "stage_only")
+                server_split = build_server_parser().parse_args(["."])
+                self.assertEqual(server_split.auto_learn_mode, "auto_promote")
+
     def test_cli_explicit_service_tier_and_effort_without_model(self):
         parser = build_parser()
         args = parser.parse_args([
@@ -500,7 +554,7 @@ class AuditRegressionTests(unittest.TestCase):
 
 
     def test_knowledge_store_relock_preserves_contrastive_draft(self) -> None:
-        from core.knowledge_home import KnowledgeStore
+        from pipeline.knowledge_home import KnowledgeStore
 
         with tempfile.TemporaryDirectory() as td:
             store = KnowledgeStore(Path(td) / "memory.jsonl")
@@ -545,7 +599,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(cfg["llm_strong_api"], "chat")
 
     def test_knowledge_import_jsonl_respects_argument_trust_tier_and_coerces_invalid_rows(self) -> None:
-        from core.knowledge_home import KnowledgeStore
+        from pipeline.knowledge_home import KnowledgeStore
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -615,7 +669,6 @@ class AuditRegressionTests(unittest.TestCase):
             "--target-pdf-engine", "xelatex", "--tex-engine", "xelatex",
             "--tex-timeout-s", "180",
             "--kb-dir", "kb_custom", "--terminology-dir", "term_custom",
-            "--learned-jsonl", "learned_custom.jsonl",
         ])
         self.assertEqual(args.command, "run")
         cfg = build_config(args)
@@ -625,12 +678,11 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(cfg["tex_timeout_s"], 180.0)
         self.assertEqual(cfg["kb_dir"], "kb_custom")
         self.assertEqual(cfg["terminology_dir"], "term_custom")
-        self.assertEqual(cfg["learned_jsonl"], "learned_custom.jsonl")
 
     def test_cli_top_level_export_only_and_module_entrypoint(self) -> None:
         import subprocess
         import sys
-        from core.cli import main as cli_main
+        from pipeline.cli import main as cli_main
 
         proc = subprocess.run(
             [sys.executable, "-m", "core", "--help"],

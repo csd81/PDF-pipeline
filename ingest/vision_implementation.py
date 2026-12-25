@@ -9,7 +9,7 @@ from typing import Any
 from core.io_utils import read_json, sha256_bytes, write_bytes_atomic, write_json
 from core.pdf_access import PdfAccessError, open_authenticated_pdf, resolve_pdf_password
 from core.page_strategy import analyze_page, normalize_strategy
-from core.phase_helpers import committed_artifact_path
+from pipeline.phase_helpers import committed_artifact_path
 from core.progress import ProgressCallback, notify_progress
 from core.protocols import VisionProvider
 from core.text_utils import alnum_tokens as _tokens, coverage_key
@@ -137,7 +137,7 @@ def _render_page_payloads(
     project: Path, out_dir: Path, extracted: dict[str, Any], config: dict[str, Any],
     *, p1_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    from core.phase_contract import resolve_resource_limits
+    from pipeline.phase_contract import resolve_resource_limits
 
     p1_root = Path(p1_dir) if p1_dir is not None else committed_artifact_path(project, "ingest")
     source_pdf = p1_root / "source.pdf"

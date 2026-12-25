@@ -12,7 +12,7 @@ from core.layout_render import (
     font_for_measure, is_math_text, layout_preamble, measure_text_height,
     pdf_text_lines_with_text, pdf_vector_rules, rules_in_bbox, textblock,
 )
-from core.schema import kind_group, table_rows
+from core.schema import is_visual_kind, kind_group, table_rows
 from core.tex_utils import LATEX_POSTAMBLE, is_equation_line, render_text_with_math
 from core.execution import run_bounded
 from core.text_utils import coverage_key, safe_filename_stem, token_overlap_ratio
@@ -164,6 +164,24 @@ def _subtract_intervals(
     return [(s, e) for s, e in result if e - s > 4.0]
 
 
+def _fits_column_width(text: str, width: float, size: float, font: Any) -> bool:
+    """Return False if any unbreakable prose word exceeds the available column width."""
+    if font is None:
+        return True
+    effective_width = max(4.0, width * 0.92)
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    for paragraph in re.split(r"\n\s*\n", raw):
+        if not paragraph.strip():
+            continue
+        for line in paragraph.split("\n"):
+            if is_equation_line(line):
+                continue
+            for word in line.split():
+                if font.text_length(word, fontsize=size) > effective_width + 1e-6:
+                    return False
+    return True
+
+
 def _flow_column_items(items: list[dict[str, Any]], intervals: list[tuple[float, float]],
                        x0: float, width: float, font: Any, base_size: float) -> list[tuple[dict[str, Any], float, float, float]] | None:
     if not items:
@@ -175,7 +193,10 @@ def _flow_column_items(items: list[dict[str, Any]], intervals: list[tuple[float,
         kind = str(item.get("kind") or "").casefold()
         scale = 1.45 if kind == "title" else (1.25 if kind_group(kind) == "heading" else (0.9 if kind_group(kind) == "note" else 1.0))
         size = max(1.5, round(base_size * scale, 2))
-        height = _estimate_flow_height(str(item.get("target_text") or ""), width, size, font) + 2.0
+        target_text = str(item.get("target_text") or "")
+        if not _fits_column_width(target_text, width, size, font):
+            return None
+        height = _estimate_flow_height(target_text, width, size, font) + 2.0
         placed = False
         while interval_index < len(intervals):
             start, end = intervals[interval_index]
@@ -487,9 +508,7 @@ def _flow_placements(
         and not is_page_furniture(obj, page)
         and not (isinstance(obj.get("figure"), dict) and obj["figure"].get("asset_path"))
         and str(obj.get("target_text") or "").strip()
-        and str(obj.get("kind") or "").casefold() not in {
-            "figure", "diagram", "visual", "image", "chart", "logo", "drawing",
-        }
+        and not is_visual_kind(obj.get("kind"))
     ]
     col_bounds, intervals_by_col, col_index = _compute_column_intervals(
         objects, page, width, height, fixed_anchors,

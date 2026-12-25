@@ -3,10 +3,10 @@ import inspect
 import unittest
 from pathlib import Path
 
-from core.llm import build_provider_callables
-from core.orchestrator import CONTRACT_PHASES
-from core.phase_contract import CONTRACT_PHASES as CONTRACT_PHASES_DIRECT
-from core.phase_contract import PHASE_CONFIG_KEYS, PHASE_SPECS, phase_ancestors
+from pipeline.llm import build_provider_callables
+from pipeline.orchestrator import CONTRACT_PHASES
+from pipeline.phase_contract import CONTRACT_PHASES as CONTRACT_PHASES_DIRECT
+from pipeline.phase_contract import PHASE_CONFIG_KEYS, PHASE_SPECS, phase_ancestors
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -116,6 +116,22 @@ class ArchitectureTests(unittest.TestCase):
                     elif isinstance(node, ast.ImportFrom) and node.module:
                         top = node.module.split(".")[0]
                         self.assertNotIn(top, stage_set - {stage}, f"{py} imports from {top}")
+
+    def test_core_is_stateless_and_does_not_import_workflow_or_ui(self) -> None:
+        forbidden = {"pipeline", "quality", "ingest", "translate", "export", "ui"}
+        for py in (ROOT / "core").glob("*.py"):
+            if py.name == "__main__.py":
+                # Explicit entrypoint shim: `python -m core` delegates to pipeline.cli.
+                continue
+            tree = ast.parse(py.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        self.assertNotIn(top, forbidden, f"{py} imports {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top = node.module.split(".")[0]
+                    self.assertNotIn(top, forbidden, f"{py} imports from {node.module}")
 
 
 if __name__ == "__main__":

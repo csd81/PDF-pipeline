@@ -11,9 +11,9 @@ from typing import Any
 
 from core.config import SemanticConfig
 from core.errors import BudgetExceededError
-from core.gates import evaluator_verdict_failure
+from pipeline.gates import evaluator_verdict_failure
 from core.numeric_validation import numeric__equal
-from core.pre_translation import extract_protected_tokens
+from pipeline.pre_translation import extract_protected_tokens
 from core.text_utils import NEG_EN_RE, NEG_HU_RE, word_tokens
 from core.execution import invoke_tracked_callable, invoke_tracked_mapping, run_bounded
 
@@ -247,7 +247,11 @@ def _evaluator_issues(
                 supplied[field_name] = parsed_score
         score_f = supplied.get("score", supplied.get("similarity"))
         if score_f is None:
-            core_scores = [supplied[k] for k in ("adequacy", "completeness") if k in supplied]
+            core_scores = [
+                supplied[k]
+                for k in ("adequacy", "completeness", "terminology", "fluency")
+                if k in supplied
+            ]
             if core_scores:
                 score_f = min(core_scores)
     else:

@@ -3,8 +3,8 @@ from pathlib import Path
 from typing import Any
 from core.furniture import is_page_furniture
 from core.io_utils import read_json, write_bytes_atomic, write_text_atomic
-from core.phase_contract import resolve_resource_limits
-from core.schema import kind_group, ordered_page_objects, table_rows
+from pipeline.phase_contract import resolve_resource_limits
+from core.schema import has_table_cells, kind_group, ordered_page_objects, table_rows
 from core.tex_utils import render_markdown_with_math, unicode_math_to_latex
 from core.text_utils import safe_filename_stem, slugify
 from core.execution import run_bounded
@@ -63,8 +63,7 @@ def render_markdown(pages: list[dict[str, Any]], text_key: str, title: str,
             group = kind_group(kind)
             text = str(obj.get(text_key) or "").strip()
             rows = table_rows(obj, "target_table") if text_key == "target_text" else table_rows(obj)
-            has_table_cells = any(str(cell).strip() for row in rows for cell in row)
-            if group == "table" and has_table_cells:
+            if group == "table" and has_table_cells(rows):
                 body.extend(_render_table(rows))
                 body.append("")
                 continue

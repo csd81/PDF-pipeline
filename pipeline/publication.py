@@ -12,9 +12,9 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from core.artifact_contract import required_phase_outputs, validate_artifact_manifest
+from pipeline.artifact_contract import required_phase_outputs, validate_artifact_manifest
 from core.config import RuntimeConfig
-from core.gates import GateManifest
+from pipeline.gates import GateManifest
 from core.io_utils import (
     read_json,
     sha256_file,
@@ -22,9 +22,9 @@ from core.io_utils import (
     write_json,
     write_text_atomic,
 )
-from core.phase_contract import CONTRACT_PHASES
-from core.phase_helpers import committed_artifact_path, resolve_translation_path
-from core.review_tsv import REVIEW_TSV_COLUMNS
+from pipeline.phase_contract import CONTRACT_PHASES
+from pipeline.phase_helpers import committed_artifact_path, resolve_translation_path
+from pipeline.review_tsv import REVIEW_TSV_COLUMNS
 from core.tex_utils import UNSAFE_TEX_RE
 from core.text_utils import (
     FORBIDDEN_MARKDOWN_MARKERS,

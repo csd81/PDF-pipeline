@@ -1,9 +1,9 @@
 """Stage 3 phase: multi-format export, QA validation, and atomic release."""
 from __future__ import annotations
 
-from core.page_gate import PageReport, apply_page_gate
-from core.phase_contract import PhaseRequest, PhaseResult
-from core.phase_helpers import (
+from pipeline.page_gate import PageReport, apply_page_gate
+from pipeline.phase_contract import PhaseRequest, PhaseResult
+from pipeline.phase_helpers import (
     commit_phase_result,
     committed_artifact_path,
     gate_path_for,

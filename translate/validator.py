@@ -5,17 +5,17 @@ from pathlib import Path
 from typing import Any
 
 from core.config import RuntimeConfig, is_pure_mock
-from core.gates import QAReport
+from pipeline.gates import QAReport
 from core.io_utils import sha256_file
 from core.numeric_validation import numeric__equal
-from core.pre_translation import (
+from pipeline.pre_translation import (
     check_protected_and_glossary,
     extract_protected_tokens,
     scan_leaked_instructions,
 )
-from core.quality_adapter import quality_hard_issues, quality_qa_issues, run_custom_evaluators
+from pipeline.quality_adapter import quality_hard_issues, quality_qa_issues, run_custom_evaluators
 from core.schema import is_visual_object
-from core.semantic_qa import evaluate_semantic_qa, negation_mismatch
+from pipeline.semantic_qa import evaluate_semantic_qa, negation_mismatch
 from .figure_implementation import FIGURE_CAPTION_RE
 
 # --- translation_validator ---

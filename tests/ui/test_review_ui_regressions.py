@@ -11,20 +11,20 @@ from unittest.mock import patch
 
 import pymupdf
 
-from core import publication as publication
-from core.artifact_contract import ArtifactManifest, validate_artifact_manifest
+from pipeline import publication as publication
+from pipeline.artifact_contract import ArtifactManifest, validate_artifact_manifest
 from core.io_utils import read_json
-from core.cli import build_config, build_parser
+from pipeline.cli import build_config, build_parser
 from core.errors import BudgetExceededError, ConfigurationError, InsufficientDiskSpaceError
-from core.llm import _cost_usd, build_provider_callables, chat, llm_semantic_evaluator_callable
-from core.phase_contract import CONTRACT_PHASES, PHASE_CONFIG_KEYS, phase_config_fingerprint, validate_phase_config
-from core.phase_helpers import commit_phase_result
-from core.orchestrator import PhaseOrchestrator
-from core.publication import _check_deliverable
-from core.quality_adapter import _GenericLinguisticValidator, quality_hard_issues, quality_qa_issues, run_custom_evaluators
+from pipeline.llm import _cost_usd, build_provider_callables, chat, llm_semantic_evaluator_callable
+from pipeline.phase_contract import CONTRACT_PHASES, PHASE_CONFIG_KEYS, phase_config_fingerprint, validate_phase_config
+from pipeline.phase_helpers import commit_phase_result
+from pipeline.orchestrator import PhaseOrchestrator
+from pipeline.publication import _check_deliverable
+from pipeline.quality_adapter import _GenericLinguisticValidator, quality_hard_issues, quality_qa_issues, run_custom_evaluators
 from core.redaction import collect_secret_values, is_secret_key
 from core.tex_utils import TEX_UNICODE_FALLBACK_PREAMBLE, UNSAFE_TEX_RE, is_equation_line
-from core.semantic_qa import evaluate_semantic_qa
+from pipeline.semantic_qa import evaluate_semantic_qa
 from core import budget
 from core.budget import aggregate_api_usage
 from core.execution import invoke_tracked_callable, run_bounded
@@ -48,8 +48,8 @@ from ui.redraft import propagate_fixes, redraft_item
 
 class AuditRegressionTests(unittest.TestCase):
     def test_review_tsv_joins_all_sentence_proposals_per_segment(self):
-        from core.decisions import load_decisions
-        from core.review_tsv import REVIEW_TSV_COLUMNS
+        from pipeline.decisions import load_decisions
+        from pipeline.review_tsv import REVIEW_TSV_COLUMNS
 
         header = "\t".join(REVIEW_TSV_COLUMNS)
         rows = [
@@ -81,8 +81,8 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertNotIn("p2_b1", decisions)
 
     def test_review_tsv_out_of_order_sentence_rows_join_in_sentence_order(self):
-        from core.decisions import load_decisions
-        from core.review_tsv import REVIEW_TSV_COLUMNS
+        from pipeline.decisions import load_decisions
+        from pipeline.review_tsv import REVIEW_TSV_COLUMNS
 
         header = "\t".join(REVIEW_TSV_COLUMNS)
         rows = [
@@ -270,8 +270,8 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(pdf_final["stage"], "Failed at ingest")
             self.assertIn("PDF_ENCRYPTED", pdf_final["error"])
 
-    def test_review_redraft_uses_central_sqlite_fts_examples(self) -> None:
-        from core.review_tsv import REVIEW_TSV_COLUMNS
+    def test_review_redraft_uses_rules_only_not_sentence_memory(self) -> None:
+        from pipeline.review_tsv import REVIEW_TSV_COLUMNS
         from ui.store import ReviewStore
 
         with tempfile.TemporaryDirectory() as td:
@@ -288,33 +288,24 @@ class AuditRegressionTests(unittest.TestCase):
                 "translate", "needs_review", "false_friend", "",
             ]
             tsv.write_text(header + "\n" + "\t".join(row) + "\n", encoding="utf-8")
-            kb = KnowledgeDB(
-                kb_dir=tmp / "kb",
-                learned_jsonl=tmp / "kb" / "learned_v1.jsonl",
-            )
-            kb.memory_store.record_example(
-                source_en="Regularization reduces variance at the cost of a small bias.",
-                draft_hu="A regularizáció kis elfogultsággal csökkenti a varianciát.",
-                approved_hu="A regularizáció kis torzítás árán csökkenti a varianciát.",
-                domain="ml",
-            )
+            kb = KnowledgeDB(kb_dir=tmp / "kb")
+            kb.promote_glossary("bias", "torzítás", domain="ml")
             store = ReviewStore(project, tsv_path=tsv, knowledge_db=kb)
             captured: dict[str, object] = {}
 
             def fake_translator(segment: dict[str, object], glossary: object = None) -> str:
-                captured["few_shot"] = segment.get("few_shot_examples")
+                captured["segment"] = dict(segment)
+                captured["glossary"] = dict(glossary or {})
                 return "A regularizáció kis torzítás árán csökkenti a varianciát."
 
             redraft_item(store, "p1_b1:s1", fake_translator)
-            few_shot = captured.get("few_shot")
-            self.assertIsInstance(few_shot, list)
-            assert isinstance(few_shot, list)
-            self.assertGreaterEqual(len(few_shot), 1)
-            self.assertIn("torzítás", few_shot[0]["approved_target"])
-            self.assertIn("elfogultsággal", few_shot[0]["rejected_draft"])
+            segment = captured["segment"]
+            assert isinstance(segment, dict)
+            self.assertNotIn("few_shot_examples", segment)
+            self.assertEqual(captured["glossary"].get("bias"), "torzítás")
 
     def test_review_export_decisions_sort_sentences_and_map_multi_source_ids(self) -> None:
-        from core.review_tsv import REVIEW_TSV_COLUMNS
+        from pipeline.review_tsv import REVIEW_TSV_COLUMNS
         from ui.knowledge_db import KnowledgeDB
         from ui.store import ReviewStore
 
@@ -348,9 +339,9 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(decisions["p2_b1"], "Közös javítva.")
             self.assertEqual(decisions["p2_b2"], "Közös javítva.")
 
-    def test_review_finalize_preserves_contrastive_draft_in_kb(self) -> None:
+    def test_review_finalize_does_not_write_sentence_memory(self) -> None:
         from core.io_utils import write_json
-        from core.review_tsv import write_review_tsv
+        from pipeline.review_tsv import write_review_tsv
         from ui.knowledge_db import KnowledgeDB
         from ui.store import ReviewStore
 
@@ -397,14 +388,12 @@ class AuditRegressionTests(unittest.TestCase):
             )
             result = finalize_and_export(store, )
             self.assertTrue(result["exported"])
-            hits = store.knowledge_db.memory_store.retrieve_few_shot(
-                "Beta.", domain="ml", max_examples=3, include_rejected=True
-            )
-            self.assertEqual(hits[0]["approved_target"], "Beta helyes.")
-            self.assertEqual(hits[0].get("rejected_draft"), "Beta rossz.")
+            self.assertEqual(result["locked_examples"], 0)
+            self.assertEqual(result["approved_segments"], 1)
+            self.assertFalse((tmp / "kb" / "memory.jsonl").exists())
 
     def test_review_redraft_and_propagate_use_tracked_callable_logging(self) -> None:
-        from core.review_tsv import REVIEW_TSV_COLUMNS
+        from pipeline.review_tsv import REVIEW_TSV_COLUMNS
         from ui.knowledge_db import KnowledgeDB
         from ui.store import ReviewStore
 
@@ -465,7 +454,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(prop_usage["by_phase"]["review_redraft"]["calls"], 1)
 
     def test_review_server_cli_exposes_strong_and_provider_options(self) -> None:
-        from core.llm import build_provider_config
+        from pipeline.llm import build_provider_config
         from ui.server import build_parser as build_review_parser
         from ui.server import create_server
 
@@ -509,7 +498,7 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_promote_auto_resolves_clean_pending_row_for_finalize_export(self):
         from core.io_utils import write_json
-        from core.review_tsv import write_review_tsv
+        from pipeline.review_tsv import write_review_tsv
         from ui.knowledge_db import KnowledgeDB
         from ui.store import ReviewStore
 
@@ -638,7 +627,7 @@ class AuditRegressionTests(unittest.TestCase):
                 thread.join(timeout=2)
 
     def test_promote_does_not_auto_resolve_semantic_failures(self) -> None:
-        from core.review_tsv import write_review_tsv
+        from pipeline.review_tsv import write_review_tsv
         from ui.knowledge_db import KnowledgeDB
         from ui.store import ReviewStore
 
@@ -699,8 +688,8 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_finalize_digital_export_blocks_deterministic_qa_regression(self):
         from core.io_utils import write_json
-        from core.knowledge_home import KnowledgeStore, resolve_knowledge_db_path
-        from core.review_tsv import write_review_tsv
+        from pipeline.knowledge_home import KnowledgeStore, resolve_knowledge_db_path
+        from pipeline.review_tsv import write_review_tsv
         from ui.knowledge_db import KnowledgeDB
         from ui.store import ReviewStore
 
@@ -798,12 +787,6 @@ class AuditRegressionTests(unittest.TestCase):
                 utf8_err = post_expect_400("/api/save", b"\xff\xfe")
                 self.assertIn("UTF-8", str(utf8_err.get("error") or ""))
 
-                redraft_err = post_expect_400(
-                    "/api/redraft",
-                    json.dumps({"alignment_id": "x", "max_examples": "many"}).encode("utf-8"),
-                )
-                self.assertIn("max_examples", str(redraft_err.get("error") or ""))
-
                 propagate_err = post_expect_400(
                     "/api/propagate",
                     json.dumps({"alignment_id": "x", "max_items": ["bad"]}).encode("utf-8"),
@@ -815,7 +798,7 @@ class AuditRegressionTests(unittest.TestCase):
                 thread.join(timeout=2)
 
     def test_export_decisions_json_removes_cleared_proposals(self) -> None:
-        from core.review_tsv import write_review_tsv
+        from pipeline.review_tsv import write_review_tsv
         from ui.knowledge_db import KnowledgeDB
         from ui.store import ReviewStore
 
@@ -842,7 +825,7 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_finalize_digital_export_uses_translation_glossary(self) -> None:
         from core.io_utils import write_json
-        from core.review_tsv import write_review_tsv
+        from pipeline.review_tsv import write_review_tsv
         from ui.knowledge_db import KnowledgeDB
         from ui.store import ReviewStore
 
@@ -932,8 +915,8 @@ class AuditRegressionTests(unittest.TestCase):
                 self.assertIn("Fraction", clipped[0].get_text())
 
     def test_cli_headless_propagate_forwards_fixes_and_auto_applies_clean(self) -> None:
-        from core.cli import main as cli_main
-        from core.review_tsv import write_review_tsv
+        from pipeline.cli import main as cli_main
+        from pipeline.review_tsv import write_review_tsv
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -973,7 +956,7 @@ class AuditRegressionTests(unittest.TestCase):
             )
 
             with patch(
-                "core.cli.build_provider_callables",
+                "pipeline.cli.build_provider_callables",
                 return_value={"translator": lambda seg, g=None: "Az L2 regularizáció kis torzítással csökkenti a varianciát."},
             ):
                 rc = cli_main([
@@ -990,9 +973,9 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertIn("Az L2 regularizáció kis torzítással csökkenti a varianciát.", updated_tsv)
 
     def test_cli_headless_promote_adds_rules_and_revalidates_workspace(self) -> None:
-        from core.cli import main as cli_main
+        from pipeline.cli import main as cli_main
         from quality import TerminologyKnowledgeBase
-        from core.review_tsv import write_review_tsv
+        from pipeline.review_tsv import write_review_tsv
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1047,8 +1030,8 @@ class AuditRegressionTests(unittest.TestCase):
             )
 
     def test_cli_headless_redraft_uses_kb_and_auto_applies_clean(self) -> None:
-        from core.cli import main as cli_main
-        from core.review_tsv import write_review_tsv
+        from pipeline.cli import main as cli_main
+        from pipeline.review_tsv import write_review_tsv
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1071,7 +1054,7 @@ class AuditRegressionTests(unittest.TestCase):
             )
 
             with patch(
-                "core.cli.build_provider_callables",
+                "pipeline.cli.build_provider_callables",
                 return_value={"translator": lambda seg, g=None: "A modell 16 GB memóriát használ."},
             ):
                 rc = cli_main([
@@ -1092,8 +1075,8 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_cli_headless_queue_and_show_inspect_tsv_and_candidates(self) -> None:
         import contextlib
-        from core.cli import main as cli_main
-        from core.review_tsv import write_review_tsv
+        from pipeline.cli import main as cli_main
+        from pipeline.review_tsv import write_review_tsv
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1150,7 +1133,7 @@ class AuditRegressionTests(unittest.TestCase):
     def test_cli_end_to_end_headless_docx_review_and_export_lifecycle(self) -> None:
         import contextlib
         import zipfile
-        from core.cli import main as cli_main
+        from pipeline.cli import main as cli_main
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1166,7 +1149,7 @@ class AuditRegressionTests(unittest.TestCase):
                 zf.writestr("word/document.xml", doc_xml)
 
             with patch(
-                "core.cli.build_provider_callables",
+                "pipeline.cli.build_provider_callables",
                 return_value={"translator": lambda seg, g=None: "A modell 32 GB memóriát használ."},
             ):
                 rc_run = cli_main([
@@ -1192,26 +1175,26 @@ class AuditRegressionTests(unittest.TestCase):
 
             self.assertEqual(
                 cli_main([
-                    "save", str(project), "--kb-dir", str(kb_dir),
+                    "save", str(project), "--kb-dir", str(kb_dir), "--mock-mode",
                     "--alignment-id", "p1_b1:s1", "--proposal", "A modell 16 GB memóriát használ.",
                 ]),
                 0,
             )
             buf_kb = io.StringIO()
             with contextlib.redirect_stdout(buf_kb):
-                self.assertEqual(cli_main(["kb-stats", "--kb-dir", str(kb_dir), "--json"]), 0)
-            self.assertEqual(json.loads(buf_kb.getvalue())["counts"]["memory_examples"], 1)
+                self.assertEqual(cli_main(["kb-stats", str(project), "--kb-dir", str(kb_dir), "--json"]), 0)
+            self.assertNotIn("memory_examples", json.loads(buf_kb.getvalue())["counts"])
 
             self.assertEqual(cli_main(["export-decisions", str(project), "--kb-dir", str(kb_dir)]), 0)
             self.assertTrue((project / "decisions.json").is_file())
 
-            self.assertEqual(cli_main(["export", str(project), "--kb-dir", str(kb_dir)]), 0)
+            self.assertEqual(cli_main(["export", str(project), "--kb-dir", str(kb_dir), "--mock-mode"]), 0)
             self.assertTrue((project / "results" / "target.docx").is_file())
             self.assertTrue((project / "results" / "target.md").is_file())
 
     def test_cli_export_passes_pdf_mode_and_archived_source_pdf_for_pdf_workspace(self) -> None:
-        from core.cli import main as cli_main
-        from core.review_tsv import write_review_tsv
+        from pipeline.cli import main as cli_main
+        from pipeline.review_tsv import write_review_tsv
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1249,7 +1232,7 @@ class AuditRegressionTests(unittest.TestCase):
                     "results_dir": str(project / "results"), "locked_examples": 1, "files": [],
                 }
 
-            with patch("core.cli.finalize_and_export", fake_finalize):
+            with patch("pipeline.cli.finalize_and_export", fake_finalize):
                 rc = cli_main([
                     "export", str(project),
                     "--kb-dir", str(tmp / "kb"),
@@ -1263,7 +1246,7 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_cli_headless_md_txt_docx_mock_run_exports_and_export_only(self) -> None:
         import zipfile
-        from core.cli import main as cli_main
+        from pipeline.cli import main as cli_main
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

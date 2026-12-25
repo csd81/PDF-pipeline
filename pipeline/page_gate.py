@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from core.gates import report_passed
+from pipeline.gates import report_passed
 from core.io_utils import write_json
 
 PAGE_REPORT_VERSION = 1

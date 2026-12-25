@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from core.artifact_contract import ArtifactManifest
-from core.gates import GateReport
+from pipeline.artifact_contract import ArtifactManifest
+from pipeline.gates import GateReport
 from core.io_utils import canonical_json_hash, sha256_file, sha256_text
 from core.progress import ProgressCallback
 from core.page_selection import parse_page_selection
@@ -221,7 +221,7 @@ _CALLABLE_CONFIG_KEYS = frozenset({
     "semantic_evaluator", "translation_qa", "proofreader", "proofread_qa",
     "figure_translator", "tex_compiler", "target_pdf_compiler", "llm_transport",
     "reconstruction_ocr_caller", "ocr_verifier", "reconstruction_verifier",
-    "escalation_translator", "strong_translator",
+    "escalation_translator", "strong_translator", "rule_distiller",
 })
 
 

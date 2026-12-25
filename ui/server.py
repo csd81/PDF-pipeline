@@ -17,22 +17,24 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from core.config import RuntimeConfig
+from core.errors import BudgetExceededError
 from core.multiformat_ingest import SUPPORTED_EXTENSIONS
 from core.io_utils import read_json
 from core.settings import load_settings
-from core.llm import (
+from pipeline.llm import (
     add_provider_args,
     build_provider_callables,
     build_provider_config,
     llm_translate_callable,
     normalize_provider_config,
 )
-from ui.exporter import finalize_and_export
+from pipeline.redraft import propagate_fixes, redraft_item
+from pipeline.review_export import finalize_and_export
+from pipeline.review_store import ReviewStore
+from pipeline.rule_distiller import KnowledgeDB
+from pipeline.rule_learning import distill_edit_to_candidates
+from pipeline.validator_api import validate_candidate_text
 from ui.job_runner import UploadJobRunner
-from ui.knowledge_db import KnowledgeDB
-from ui.redraft import propagate_fixes, redraft_item
-from ui.store import ReviewStore
-from ui.validator_api import validate_candidate_text
 
 STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
 MAX_BODY_BYTES = 50 * 1024 * 1024  # 50 MB cap for file uploads
@@ -224,6 +226,14 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             self._send_json(store.knowledge_db.stats())
             return
 
+        if path == "/api/rule-candidates":
+            kb = store.knowledge_db
+            self._send_json({
+                "candidates": kb.list_candidates(),
+                "stats": kb.stats(),
+            })
+            return
+
         if path == "/api/active-job":
             active_id = getattr(self.server, "active_job_id", "")
             if active_id and self.server.job_runner is not None:
@@ -359,6 +369,32 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
+            rule_candidates: dict[str, Any] = {"promoted": [], "staged": [], "proposals": []}
+            if store.project is not None:
+                cfg = self.server.pipeline_config
+                domain = str(cfg.get("terminology_domain") or cfg.get("domain") or "ml")
+                try:
+                    rule_candidates = distill_edit_to_candidates(
+                        store.knowledge_db,
+                        source_en=updated["source_text"],
+                        draft_hu=updated["target_text"],
+                        approved_hu=updated["proposed_target_text"],
+                        segment_id=updated["alignment_id"],
+                        project=store.project,
+                        config=cfg,
+                        project_id=store.project.name,
+                        domain=domain,
+                    )
+                except BudgetExceededError:
+                    rule_candidates = {
+                        "promoted": [], "staged": [], "proposals": [],
+                        "error": "budget_exceeded",
+                    }
+                except Exception as exc:  # noqa: BLE001 - rule learning must not block human save
+                    rule_candidates = {
+                        "promoted": [], "staged": [], "proposals": [],
+                        "error": type(exc).__name__,
+                    }
             queue = store.get_queue()
             self._send_json({
                 "saved": True,
@@ -368,6 +404,7 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                     "resolved": queue["resolved"],
                     "pending": queue["pending"],
                 },
+                "rule_candidates": rule_candidates,
             })
             return
 
@@ -423,6 +460,38 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                         context_keywords=str(body.get("context_keywords") or ""),
                         domain=domain,
                     )
+                elif kind == "domain_rule":
+                    res = kb.promote_domain_rule(
+                        str(body.get("source_term") or ""),
+                        str(
+                            body.get("preferred_hu")
+                            or body.get("target_term")
+                            or body.get("canonical_hu")
+                            or ""
+                        ),
+                        context_keywords=str(body.get("context_keywords") or ""),
+                        domain=domain,
+                    )
+                elif kind == "dnt":
+                    res = kb.promote_dnt(
+                        str(body.get("source_term") or body.get("src_pattern") or ""),
+                        hyphenate_suffix=bool(body.get("hyphenate_suffix", False)),
+                        article=str(body.get("article") or ""),
+                        domain=domain,
+                    )
+                elif kind == "style":
+                    res = kb.promote_style(
+                        str(body.get("trigger_pattern") or body.get("source_term") or ""),
+                        str(body.get("bad_pattern") or body.get("forbidden_hu") or ""),
+                        str(
+                            body.get("preferred_pattern")
+                            or body.get("preferred_hu")
+                            or body.get("target_term")
+                            or ""
+                        ),
+                        is_regex=bool(body.get("is_regex", False)),
+                        domain=domain,
+                    )
                 else:
                     self._send_json(
                         {"error": f"Unsupported promotion kind: {kind!r}"},
@@ -462,19 +531,10 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             try:
-                max_examples = int(body.get("max_examples") or 3)
-            except (TypeError, ValueError):
-                self._send_json(
-                    {"error": "max_examples must be an integer."},
-                    status=HTTPStatus.BAD_REQUEST,
-                )
-                return
-            try:
                 result = redraft_item(
                     store,
                     alignment_id,
                     self.server.translator_fn,
-                    max_examples=max_examples,
                     config=self.server.pipeline_config,
                 )
             except KeyError as exc:
@@ -514,6 +574,53 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                     "pending": queue["pending"],
                 },
             })
+            return
+
+        if path in {
+            "/api/rule-candidates/approve",
+            "/api/rule-candidates/reject",
+            "/api/rule-candidates/override",
+        }:
+            rule_key = str(body.get("rule_key") or "").strip()
+            if not rule_key:
+                self._send_json({"error": "rule_key is required"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            kb = store.knowledge_db
+            if path.endswith("/approve"):
+                try:
+                    changed = kb.approve_candidate(rule_key)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                reval = (
+                    store.revalidate_pending(mark_clean_resolved=True)
+                    if changed
+                    else {
+                        "checked": 0,
+                        "now_clean_count": 0,
+                        "now_clean_ids": [],
+                        "still_failing_count": 0,
+                    }
+                )
+                queue = store.get_queue()
+                self._send_json({
+                    "rule_key": rule_key,
+                    "approved": changed,
+                    "stats": kb.stats(),
+                    "revalidation": reval,
+                    "queue_stats": {
+                        "total": queue["total"],
+                        "resolved": queue["resolved"],
+                        "pending": queue["pending"],
+                    },
+                })
+                return
+            if path.endswith("/reject"):
+                changed = kb.reject_candidate(rule_key)
+                self._send_json({"rule_key": rule_key, "rejected": changed, "stats": kb.stats()})
+                return
+            entry = kb.record_rule_override(rule_key)
+            self._send_json({"rule_key": rule_key, "override": entry, "stats": kb.stats()})
             return
 
         if path == "/api/open-project":
@@ -693,7 +800,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--candidates", type=Path, default=_path_default("candidates"), help="Optional candidates JSON sidecar.")
     parser.add_argument("--kb-dir", type=Path, default=_path_default("kb_dir"), help="Centralized Knowledge Home directory (default: <repo>/kb).")
     parser.add_argument("--terminology-dir", type=Path, default=_path_default("terminology_dir"), help="Terminology TSV directory for Knowledge DB promotion.")
-    parser.add_argument("--learned-jsonl", type=Path, default=_path_default("learned_jsonl"), help="JSONL file for auto-logged human-verified examples.")
     add_provider_args(parser)
     default_source_lang = str(settings.get("source_language") or RuntimeConfig.source_language)
     default_target_lang = str(settings.get("target_language") or RuntimeConfig.target_language)
@@ -705,10 +811,65 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["not_requested", "optional", "required"],
         help=f"Conditional target PDF policy for uploads (default: {default_pdf_mode}).",
     )
+    default_tex_engine = settings.get("tex_engine")
+    default_tex_timeout = settings.get("tex_timeout_s")
     parser.add_argument(
-        "--glossary", type=Path, default=_path_default("glossary"),
-        help="Optional glossary JSON applied to upload jobs and live redraft.",
+        "--target-pdf-engine", default=settings.get("target_pdf_engine"),
+        help="TeX engine for target PDF compilation (e.g. 'tectonic', 'xelatex').",
     )
+    parser.add_argument(
+        "--tex-engine", default=default_tex_engine,
+        help=f"Default TeX engine for reconstruction and target PDF builds (default: {default_tex_engine or 'tectonic'}).",
+    )
+    parser.add_argument(
+        "--tex-timeout-s", type=float,
+        default=float(default_tex_timeout) if default_tex_timeout not in (None, "") else None,
+        help="Timeout in seconds for TeX compilation.",
+    )
+    default_workers = int(settings.get("provider_max_workers", 10))
+    parser.add_argument("--provider-max-workers", type=int, default=default_workers,
+                        help=f"Max concurrent provider calls (default: {default_workers}).")
+    default_budget = settings.get("budget_usd")
+    default_est_cost = settings.get("estimated_call_cost_usd")
+    parser.add_argument("--budget-usd", type=float,
+                        default=float(default_budget) if default_budget not in (None, "") else None,
+                        help="Optional hard API budget ceiling in USD.")
+    parser.add_argument("--estimated-call-cost-usd", type=float,
+                        default=float(default_est_cost) if default_est_cost not in (None, "") else None,
+                        help="Estimated cost per provider call (multiplied by retries).")
+    parser.add_argument("--strict-budget-admission", action="store_true",
+                        help="Reject provider calls when no conservative cost estimate is available.")
+    parser.add_argument("--input-price-per-million", type=float, default=None,
+                        help="LLM input price per million tokens (USD).")
+    parser.add_argument("--output-price-per-million", type=float, default=None,
+                        help="LLM output price per million tokens (USD).")
+    parser.add_argument("--cached-input-price-per-million", type=float, default=None,
+                        help="LLM cached-input price per million tokens (USD).")
+    parser.add_argument("--glossary", type=Path, default=_path_default("glossary"),
+                        help="Optional glossary JSON applied to upload jobs and live redraft.")
+    parser.add_argument("--decisions", type=Path, default=_path_default("decisions"),
+                        help="Optional human decisions JSON path.")
+    default_human_fallback = settings.get("human_review_fallback")
+    parser.add_argument("--human-fallback", choices=["human", "strong"], default=default_human_fallback,
+                        help="Where unresolved flagged sentences go.")
+    parser.add_argument("--pages", default=settings.get("pages"),
+                        help="Optional 1-based page selection, e.g. '1-3'.")
+    parser.add_argument("--reverse-translation", action="store_true",
+                        help="Enable targeted reverse-translation QA with the configured model.")
+    parser.add_argument("--no-glossary-mining", action="store_true",
+                        help="Disable automatic document glossary mining.")
+    parser.add_argument("--auto-distill-rules", action=argparse.BooleanOptionalAction,
+                        default=bool(settings.get("auto_distill_rules", True)),
+                        help="Automatically distill human edits into KB rule candidates.")
+    parser.add_argument("--rule-promotion-threshold", type=int,
+                        default=int(settings.get("rule_promotion_threshold", 2)),
+                        help="Distinct-segment confirmations required before auto-promoting a rule.")
+    parser.add_argument("--auto-learn-mode", choices=["off", "stage_only", "auto_promote"],
+                        default=str(settings.get("ui_auto_learn_mode") or "stage_only"),
+                        help="Distill rules from verified worker->strong escalations (UI default: stage_only for HITL approval; ignores CLI auto_learn_mode in settings.json).")
+    parser.add_argument("--auto-learn-promotion-threshold", type=int,
+                        default=int(settings.get("auto_learn_promotion_threshold") or 3),
+                        help="Distinct-segment confirmations required before auto-promoting an escalated rule.")
     parser.add_argument(
         "--no-strict-lock", action="store_true",
         help="Skip strict LaTeX reconstruction/OCR source validation for uploads.",
@@ -767,6 +928,49 @@ def main(argv: list[str] | None = None) -> int:
         llm_cfg["glossary"] = {str(k): str(v) for k, v in glossary.items()}
     if args.no_strict_lock:
         llm_cfg["strict_source_lock"] = False
+    if args.decisions is not None:
+        llm_cfg["decisions_path"] = str(args.decisions)
+    if args.provider_max_workers is not None:
+        llm_cfg["provider_max_workers"] = args.provider_max_workers
+    for cfg_key, arg_name in (
+        ("target_pdf_engine", "target_pdf_engine"),
+        ("tex_engine", "tex_engine"),
+        ("tex_timeout_s", "tex_timeout_s"),
+    ):
+        value = getattr(args, arg_name, None)
+        if value is not None:
+            llm_cfg[cfg_key] = value
+    if args.human_fallback is not None:
+        llm_cfg["human_review_fallback"] = args.human_fallback
+    if args.pages is not None:
+        from core.page_selection import parse_page_selection
+        try:
+            llm_cfg["pages"] = parse_page_selection(args.pages)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+    if args.budget_usd is not None:
+        llm_cfg["budget_usd"] = args.budget_usd
+    if args.estimated_call_cost_usd is not None:
+        llm_cfg["estimated_call_cost_usd"] = args.estimated_call_cost_usd
+    if args.strict_budget_admission:
+        llm_cfg["strict_budget_admission"] = True
+    pricing: dict[str, float] = {}
+    if args.input_price_per_million is not None:
+        pricing["input"] = args.input_price_per_million
+    if args.output_price_per_million is not None:
+        pricing["output"] = args.output_price_per_million
+    if args.cached_input_price_per_million is not None:
+        pricing["cached_input"] = args.cached_input_price_per_million
+    if pricing:
+        llm_cfg["llm_pricing_usd_per_million"] = pricing
+    if args.reverse_translation:
+        llm_cfg["enable_reverse_translation"] = True
+    if args.no_glossary_mining:
+        llm_cfg["enable_glossary_mining"] = False
+    llm_cfg["auto_distill_rules"] = bool(args.auto_distill_rules)
+    llm_cfg["rule_promotion_threshold"] = max(1, int(args.rule_promotion_threshold or 2))
+    llm_cfg["auto_learn_mode"] = str(args.auto_learn_mode or "stage_only")
+    llm_cfg["auto_learn_promotion_threshold"] = max(2, int(args.auto_learn_promotion_threshold or 3))
     providers: dict[str, Any] = {}
     translator_fn = None
     if not args.mock_mode and (llm_cfg.get("llm_model") or llm_cfg.get("llm_strong_model")):
@@ -781,7 +985,6 @@ def main(argv: list[str] | None = None) -> int:
         candidates_path=args.candidates,
         kb_dir=getattr(args, "kb_dir", None),
         terminology_dir=args.terminology_dir,
-        learned_jsonl=args.learned_jsonl,
         translator_fn=translator_fn,
         workspaces_dir=args.workspaces_dir,
         pipeline_config=pipeline_config,

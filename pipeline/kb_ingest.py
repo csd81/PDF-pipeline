@@ -18,14 +18,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from core.knowledge_home import (
+from pipeline.knowledge_home import (
     TRUST_TIER_BULK,
     KnowledgeStore,
     resolve_knowledge_db_path,
 )
 from core.numeric_validation import numeric__equal
 from quality.math_validation import MathValidator
-from core.semantic_qa import negation_mismatch
+from pipeline.semantic_qa import negation_mismatch
 
 SUPPORTED_BITEXT_EXTS = frozenset({".tsv", ".jsonl", ".tmx"})
 _XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
@@ -298,7 +298,7 @@ def ingest_bitext(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python -m core.kb_ingest",
+        prog="python -m pipeline.kb_ingest",
         description="Bulk bitext importer (.tsv/.jsonl/.tmx) with deterministic QA admission & trust tiers.",
     )
     parser.add_argument(

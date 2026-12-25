@@ -6,14 +6,14 @@ from core.io_utils import read_json, sha256_bytes, write_bytes_atomic, write_jso
 from core.pdf_access import PdfAccessError, open_authenticated_pdf, resolve_pdf_password
 from core.furniture import is_page_furniture
 from core.layout_render import extract_drawing_rules, rules_in_bbox
-from core.phase_helpers import committed_artifact_path
+from pipeline.phase_helpers import committed_artifact_path
 from core.page_strategy import analyze_page
 from core.text_utils import coverage_key, sanitize_text
 
 
 _MATH_FONT_HINTS = (
     "CMMI", "CMSY", "CMEX", "CMMIB", "CMBSY", "MSBM", "MSAM", "STIX",
-    "LATINMODERNMATH", "CAMBRIA MATH", "CAMBRIA MATH", "MATH", "XITS",
+    "LATINMODERNMATH", "CAMBRIA MATH", "MATH", "XITS",
     "TEXGYRE", "EUCID", "MTMI", "MTSY", "DSMT", "RSFS", "EUFM", "EUSM",
 )
 _MATH_TEXT_SYMBOLS = frozenset("∂ΔΣ∑∏∫√∞≈≠≤≥±∓×÷·½¼¾⅓⅔αβγδεζηθικλμνξπρστυφχψωℓ")
@@ -409,7 +409,7 @@ def _extract_single_page(
 
 def extract_native(project: Path, out_dir: Path, config: dict[str, Any],
                    p1_dir: Path | None = None) -> dict[str, Any]:
-    from core.phase_contract import resolve_resource_limits
+    from pipeline.phase_contract import resolve_resource_limits
     from core.execution import run_bounded
 
     p1_dir = Path(p1_dir) if p1_dir is not None else committed_artifact_path(project, "ingest")

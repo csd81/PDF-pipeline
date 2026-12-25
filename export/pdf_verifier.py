@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from core.furniture import is_page_furniture
-from core.layout_adapter import validate_pdf_layout
+from pipeline.layout_adapter import validate_pdf_layout
 from core.numeric_validation import numeric__compare, numeric__values
-from core.pre_translation import extract_protected_tokens
+from pipeline.pre_translation import extract_protected_tokens
 from quality import MISSING_GLYPH_CHARS
 from core.schema import kind_group
 from core.tex_utils import MATH_SYMBOL_RE

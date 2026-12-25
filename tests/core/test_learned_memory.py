@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.knowledge_home import KnowledgeStore
-from core.llm import llm_translate_callable
+from pipeline.knowledge_home import KnowledgeStore
+from pipeline.llm import llm_translate_callable
 from translate.translation_implementation import translate
 
 
@@ -48,7 +48,7 @@ class TestLearnedMemory(unittest.TestCase):
             self.assertEqual(len(hits), 1)
             self.assertIn("torzítás", hits[0]["approved_target"])
 
-    def test_translate_injects_few_shot_examples_into_translator_and_llm_payload(self) -> None:
+    def test_translate_uses_rules_only_and_does_not_inject_sentence_memory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             project = tmp_path / "proj"
@@ -113,16 +113,13 @@ class TestLearnedMemory(unittest.TestCase):
                     "translator": llm_fn,
                     "learned_jsonl": str(learned),
                     "kb_dir": str(tmp_path / "kb"),
-                    "few_shot_max_examples": 2,
                     "max_repair_attempts": 0,
                 },
             )
             self.assertTrue(res["passed"])
             self.assertEqual(len(captured_payloads), 1)
             user_msg = json.loads(captured_payloads[0]["messages"][1]["content"])
-            self.assertIn("few_shot_examples", user_msg)
-            self.assertEqual(len(user_msg["few_shot_examples"]), 1)
-            self.assertIn("torzítást", user_msg["few_shot_examples"][0]["approved_target"])
+            self.assertNotIn("few_shot_examples", user_msg)
 
 
 if __name__ == "__main__":

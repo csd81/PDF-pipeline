@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 
 from core.io_utils import write_json
-from core.phase_contract import PhaseRequest, PhaseResult
-from core.phase_helpers import commit_phase_result, gate_path_for, staging_phase_dir
+from pipeline.phase_contract import PhaseRequest, PhaseResult
+from pipeline.phase_helpers import commit_phase_result, gate_path_for, staging_phase_dir
 from translate.phase import phase as translate_phase
 from ui.knowledge_db import KnowledgeDB
 from ui.page_stepper import step_pages
@@ -81,7 +81,7 @@ class _StubIngestPhase:
 
 
 class TestPageStepper(unittest.TestCase):
-    def test_page1_review_locks_and_feeds_few_shot_into_page2(self) -> None:
+    def test_page1_review_locks_and_learns_rules_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             project = tmp_path / "proj"
@@ -89,12 +89,11 @@ class TestPageStepper(unittest.TestCase):
             learned = tmp_path / "learned_v1.jsonl"
             term_dir = tmp_path / "terminology"
 
-            translator_calls: list[tuple[str, list[dict[str, str]]]] = []
+            translator_calls: list[tuple[str, dict[str, object]]] = []
 
             def translator(seg: dict[str, object], glossary=None) -> str:
                 sid = str(seg.get("segment_id") or "")
-                few_shot = list(seg.get("few_shot_examples") or [])
-                translator_calls.append((sid, few_shot))
+                translator_calls.append((sid, dict(seg)))
                 if sid == "p1_b1":
                     # Deliberately bad draft on Page 1 to trigger human review barrier
                     return "A regularizáció növeli a varianciát."
@@ -127,6 +126,7 @@ class TestPageStepper(unittest.TestCase):
                     "p1_b1:s1",
                     "A regularizáció kis torzítással csökkenti a varianciát.",
                 )
+                store.knowledge_db.promote_glossary("regularization", "regularizáció", domain="ml")
                 return True
 
             cfg = {
@@ -165,9 +165,9 @@ class TestPageStepper(unittest.TestCase):
             self.assertEqual(len(p1_calls), 1)
             self.assertEqual(len(p2_calls), 1)
 
-            # Page 2 received Page 1's human-approved translation as a few-shot example
-            self.assertGreaterEqual(len(p2_calls[0][1]), 1)
-            self.assertIn("torzítással", p2_calls[0][1][0]["approved_target"])
+            # Sentence pairs are not stored; Page 2 receives terminology rules only.
+            self.assertNotIn("few_shot_examples", p2_calls[0][1])
+            self.assertFalse(learned.exists())
 
             # Both pages are locked in decisions.json
             decisions = json.loads((project / "decisions.json").read_text(encoding="utf-8"))

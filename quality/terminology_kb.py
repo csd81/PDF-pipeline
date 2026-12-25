@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +47,23 @@ class DomainRuleEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class DntRuleEntry:
+    src_pattern: str
+    hyphenate_suffix: bool = False
+    domain: str = "general"
+    article: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class StyleRuleEntry:
+    trigger_pattern: str
+    bad_pattern: str
+    preferred_pattern: str
+    domain: str = "general"
+    is_regex: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class TerminologyKnowledgeBase:
     """Immutable terminology tables separated from morphological analysis."""
 
@@ -54,6 +72,8 @@ class TerminologyKnowledgeBase:
     false_friends: tuple[FalseFriendEntry, ...] = ()
     accepted_variants: tuple[AcceptedVariantEntry, ...] = ()
     domain_rules: tuple[DomainRuleEntry, ...] = ()
+    dnt_rules: tuple[DntRuleEntry, ...] = ()
+    style_rules: tuple[StyleRuleEntry, ...] = ()
 
     @classmethod
     def from_directory(cls, directory: str | Path) -> TerminologyKnowledgeBase:
@@ -64,6 +84,8 @@ class TerminologyKnowledgeBase:
             false_friends=_load_false_friends(base / "false_friends.tsv"),
             accepted_variants=_load_accepted_variants(base / "accepted_variants.tsv"),
             domain_rules=_load_domain_rules(base / "domain_rules.tsv"),
+            dnt_rules=_load_dnt_rules(base / "dnt.tsv"),
+            style_rules=_load_style_rules(base / "style_rules.tsv"),
         )
 
 
@@ -278,11 +300,85 @@ def _load_domain_rules(path: Path) -> tuple[DomainRuleEntry, ...]:
     return tuple(entries)
 
 
+def _load_dnt_rules(path: Path) -> tuple[DntRuleEntry, ...]:
+    entries: list[DntRuleEntry] = []
+    for line_number, row in _read_tsv(
+        path,
+        required_columns=("src_pattern", "hyphenate_suffix", "domain"),
+    ):
+        _require_fields(row, ("src_pattern",), path=path, line_number=line_number)
+        article = row.get("article", "").strip().lower()
+        if article not in {"", "a", "az"}:
+            raise ValueError(
+                f"{path}:{line_number}: invalid article value: {article!r} "
+                "(expected 'a', 'az', or empty)"
+            )
+        entries.append(
+            DntRuleEntry(
+                src_pattern=row["src_pattern"],
+                hyphenate_suffix=_parse_bool(
+                    row["hyphenate_suffix"] or "0",
+                    path=path,
+                    line_number=line_number,
+                    column="hyphenate_suffix",
+                ),
+                domain=row["domain"] or "general",
+                article=article,
+            )
+        )
+    return tuple(entries)
+
+
+def _load_style_rules(path: Path) -> tuple[StyleRuleEntry, ...]:
+    entries: list[StyleRuleEntry] = []
+    for line_number, row in _read_tsv(
+        path,
+        required_columns=("bad_pattern", "preferred_pattern", "domain"),
+    ):
+        _require_fields(
+            row, ("bad_pattern", "preferred_pattern"),
+            path=path, line_number=line_number,
+        )
+        is_regex = (
+            _parse_bool(
+                row["is_regex"] or "0",
+                path=path,
+                line_number=line_number,
+                column="is_regex",
+            )
+            if "is_regex" in row
+            else False
+        )
+        if is_regex:
+            try:
+                compiled = re.compile(row["bad_pattern"], re.IGNORECASE)
+            except re.error as exc:
+                raise ValueError(
+                    f"{path}:{line_number}: invalid regex in bad_pattern: {exc}"
+                ) from exc
+            if compiled.search("") is not None:
+                raise ValueError(
+                    f"{path}:{line_number}: style regex must not match empty string"
+                )
+        entries.append(
+            StyleRuleEntry(
+                trigger_pattern=row.get("trigger_pattern", ""),
+                bad_pattern=row["bad_pattern"],
+                preferred_pattern=row["preferred_pattern"],
+                domain=row["domain"] or "general",
+                is_regex=is_regex,
+            )
+        )
+    return tuple(entries)
+
+
 __all__ = [
     "AcceptedVariantEntry",
+    "DntRuleEntry",
     "DomainRuleEntry",
     "FalseFriendEntry",
     "GlossaryEntry",
     "KeepEnglishEntry",
+    "StyleRuleEntry",
     "TerminologyKnowledgeBase",
 ]

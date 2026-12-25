@@ -7,8 +7,8 @@ from typing import Any
 
 from core.geometry import is_number as _is_number, validate_bbox_on_page
 from core.io_utils import canonical_json_hash, read_json, sha256_file
-from core.layout_adapter import validate_pdf_layout
-from core.pre_translation import extract_protected_tokens
+from pipeline.layout_adapter import validate_pdf_layout
+from pipeline.pre_translation import extract_protected_tokens
 
 
 
@@ -759,13 +759,16 @@ def reconstruct_qa__object_has_image(tex: str, oid: Any) -> bool:
     return "\\includegraphics" in tex[start:end]
 
 
-def reconstruct_qa__page_diagnostics(res: dict[str, Any], page: dict[str, Any]) -> list[dict[str, Any]]:
+def reconstruct_qa__page_diagnostics(
+    res: dict[str, Any], page: dict[str, Any], *, tex: str | None = None,
+) -> list[dict[str, Any]]:
     if not res.get("passed"):
         return [{"code": res.get("error") or "reconstruction_qa_failed"}]
-    try:
-        tex = res["tex_path"].read_text(encoding="utf-8")
-    except OSError:
-        return [{"code": "missing_tex"}]
+    if tex is None:
+        try:
+            tex = res["tex_path"].read_text(encoding="utf-8")
+        except OSError:
+            return [{"code": "missing_tex"}]
     issues: list[dict[str, Any]] = []
     objects = [o for o in page.get("objects", []) if isinstance(o, dict)]
     missing_ids = [o.get("id") for o in objects if f"% OBJ {o.get('id')}" not in tex]
@@ -800,21 +803,26 @@ def reconstruct_qa_evaluate(res: dict[str, Any], config: dict[str, Any] | None =
     except OSError:
         return {"status": "failed", "passed": False, "issues": [{"code": "missing_tex"}]}
     pages = res["model"].get("pages", [])
-    objects = [o for p in pages for o in p.get("objects", [])]
-    missing_ids = [o["id"] for o in objects if f"% OBJ {o['id']}" not in tex]
-    image_ids = {str(o.get("id")) for o in objects if reconstruct_qa__object_has_image(tex, o.get("id"))}
+    missing_ids: list[Any] = []
     missing_math: list[dict[str, str]] = []
-    for o in objects:
-        if str(o["id"]) in image_ids:
+    page_issues: list[dict[str, Any]] = []
+    for page in pages:
+        if not isinstance(page, dict):
             continue
-        for token in extract_protected_tokens(o.get("text") or ""):
-            if token["kind"].startswith("math") and token["token"] not in tex:
-                missing_math.append({"id": o["id"], "token": token["token"]})
+        for issue in reconstruct_qa__page_diagnostics(res, page, tex=tex):
+            code = issue.get("code")
+            if code == "missing_object_in_tex":
+                missing_ids.extend(issue.get("ids") or [])
+            elif code == "missing_math_in_tex":
+                missing_math.extend(issue.get("tokens") or [])
+            else:
+                page_issues.append(issue)
     issues: list[dict[str, Any]] = []
     if missing_ids:
         issues.append({"code": "missing_object_in_tex", "ids": missing_ids})
     if missing_math:
         issues.append({"code": "missing_math_in_tex", "tokens": missing_math})
+    issues.extend(page_issues)
     if pages:
         marker_pages = [p.get("page") for p in pages]
         if any(f"% PAGE {pno}" not in tex for pno in marker_pages):

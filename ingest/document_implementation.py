@@ -11,8 +11,8 @@ from core.geometry import (
     normalize_page_origin as _normalize_extracted_page_origin,
     parse_bbox as _bbox,
 )
-from core.phase_helpers import committed_artifact_path
-from core.schema import kind_group
+from pipeline.phase_helpers import committed_artifact_path
+from core.schema import is_visual_kind, kind_group
 from core.text_utils import alnum_tokens as _tokens, coverage_key
 
 
@@ -291,12 +291,6 @@ def _check_vision_only_content(
                 unresolved.append({"page": pno, "code": "unverified_vision_only", "region_id": region.get("id")})
 
 
-_IMAGE_LAYER_KINDS = frozenset({
-    "figure", "diagram", "chart", "image", "photo", "photograph",
-    "graphic", "drawing", "panel", "illustration", "logo",
-})
-
-
 def _box_center_in(box: list[float] | None, outer: list[float] | None) -> bool:
     if not box or not outer:
         return False
@@ -330,8 +324,7 @@ def _absorb_image_layer_text(
     for obj in objects:
         if not isinstance(obj, dict):
             continue
-        kind = str(obj.get("kind") or "").strip().casefold()
-        if kind not in _IMAGE_LAYER_KINDS and kind != "visual":
+        if not is_visual_kind(obj.get("kind")):
             continue
         obox = _bbox(obj.get("bbox"))
         if not obox:
@@ -361,8 +354,7 @@ def _absorb_image_layer_text(
     for obj in objects:
         if not isinstance(obj, dict) or id(obj) in figure_ids:
             continue
-        kind = str(obj.get("kind") or "").strip().casefold()
-        if kind in _IMAGE_LAYER_KINDS or kind == "visual":
+        if is_visual_kind(obj.get("kind")):
             continue
         text = str(obj.get("text") or "").strip()
         obox = _bbox(obj.get("bbox"))

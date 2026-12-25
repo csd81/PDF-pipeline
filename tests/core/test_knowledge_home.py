@@ -6,14 +6,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.knowledge_home import (
+from pipeline.knowledge_home import (
     KnowledgeStore,
     ensure_kb_home,
     resolve_central_terminology_dir,
     resolve_knowledge_db_path,
 )
-from core.learned_memory import retrieve_central_few_shot
-from core.terminology_loader import load_knowledge_base
+from pipeline.terminology_loader import load_knowledge_base
 from ui.knowledge_db import KnowledgeDB
 
 
@@ -26,17 +25,9 @@ class TestKnowledgeHome(unittest.TestCase):
             self.assertTrue((term_dir / "glossary.tsv").is_file())
             self.assertTrue((term_dir / "false_friends.tsv").is_file())
 
-            # Project A promotes a new term and records a human-edited example
+            # Project A promotes a terminology rule; only rules persist in the KB
             kdb_a = KnowledgeDB(kb_dir=kb_root)
             kdb_a.promote_glossary("attention head", "figyelmi fej", domain="ml")
-            kdb_a.record_learned_example(
-                alignment_id="p1_b1:s1",
-                source_en="Regularization reduces variance at the cost of a small bias.",
-                draft_hu="A regularizáció csökkenti a varianciát, kis elfogultsággal.",
-                approved_hu="A regularizáció csökkenti a varianciát, kis torzítás árán.",
-                project_id="project_alpha",
-                domain="ml",
-            )
 
             # Project B (completely separate workspace) reads from the same central kb_root
             cfg_b = {"kb_dir": str(kb_root)}
@@ -48,22 +39,10 @@ class TestKnowledgeHome(unittest.TestCase):
                     for e in loaded_kb.glossary
                 )
             )
-
-            # JSONL memory retrieval returns Project A's fix with contrastive rejected_draft
-            hits = retrieve_central_few_shot(
-                "L2 regularization reduces model variance with small bias.",
-                cfg_b,
-                domain="ml",
-                max_examples=2,
-            )
-            self.assertEqual(len(hits), 1)
-            self.assertIn("torzítás", hits[0]["approved_target"])
-            self.assertIn("elfogultsággal", hits[0]["rejected_draft"])
-
-            stats = KnowledgeStore(resolve_knowledge_db_path(cfg_b)).stats()
-            self.assertEqual(stats["examples"], 1)
-            self.assertEqual(stats["edited_examples"], 1)
-            self.assertEqual(stats["projects_seen"], 1)
+            stats = KnowledgeDB(kb_dir=kb_root).stats()
+            self.assertGreaterEqual(stats["counts"]["glossary"], 1)
+            self.assertNotIn("memory_examples", stats["counts"])
+            self.assertFalse((kb_root / "memory.jsonl").exists())
 
     def test_import_jsonl_migrates_into_jsonl_memory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,7 +68,7 @@ class TestKnowledgeHome(unittest.TestCase):
     def test_retrieve_few_shot_caches_pretokenized_index_and_reloads_on_change(self) -> None:
         from unittest.mock import patch
 
-        from core import knowledge_home as kh
+        from pipeline import knowledge_home as kh
         from core.io_utils import iter_jsonl_objects as real_iter
 
         with tempfile.TemporaryDirectory() as tmp:

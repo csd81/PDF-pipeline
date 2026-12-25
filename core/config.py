@@ -200,7 +200,6 @@ class RuntimeConfig:
     tex_timeout_s: float = 120.0
     max_expansion_ratio: float = 1.25
     min_readable_font_size: float = 6.0
-    few_shot_max_examples: int = 3
     render_dpi: int = 72
     min_visual_reconcile_area_ratio: float = 0.002
     glossary_mining_max_chars: int = 12000
@@ -209,12 +208,6 @@ class RuntimeConfig:
     @classmethod
     def from_mapping(cls, config: Mapping[str, Any] | None) -> "RuntimeConfig":
         cfg = config or {}
-        raw_few_shot = cfg.get("few_shot_max_examples")
-        few_shot = (
-            cls.few_shot_max_examples
-            if raw_few_shot is None or raw_few_shot == ""
-            else max(0, _int(cfg, "few_shot_max_examples", cls.few_shot_max_examples))
-        )
         return cls(
             source_language=str(cfg.get("source_language") or cls.source_language),
             target_language=str(cfg.get("target_language") or cls.target_language),
@@ -222,7 +215,6 @@ class RuntimeConfig:
             tex_timeout_s=_float(cfg, "tex_timeout_s", cls.tex_timeout_s),
             max_expansion_ratio=_float(cfg, "max_expansion_ratio", cls.max_expansion_ratio),
             min_readable_font_size=_float(cfg, "min_readable_font_size", cls.min_readable_font_size),
-            few_shot_max_examples=few_shot,
             render_dpi=max(1, _int(cfg, "render_dpi", cls.render_dpi)),
             min_visual_reconcile_area_ratio=_float(
                 cfg, "min_visual_reconcile_area_ratio", cls.min_visual_reconcile_area_ratio

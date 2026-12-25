@@ -11,20 +11,20 @@ from unittest.mock import patch
 
 import pymupdf
 
-from core import publication as publication
-from core.artifact_contract import ArtifactManifest, validate_artifact_manifest
+from pipeline import publication as publication
+from pipeline.artifact_contract import ArtifactManifest, validate_artifact_manifest
 from core.io_utils import read_json
-from core.cli import build_config, build_parser
+from pipeline.cli import build_config, build_parser
 from core.errors import BudgetExceededError, ConfigurationError, InsufficientDiskSpaceError
-from core.llm import _cost_usd, build_provider_callables, chat, llm_semantic_evaluator_callable
-from core.phase_contract import CONTRACT_PHASES, PHASE_CONFIG_KEYS, phase_config_fingerprint, validate_phase_config
-from core.phase_helpers import commit_phase_result
-from core.orchestrator import PhaseOrchestrator
-from core.publication import _check_deliverable
-from core.quality_adapter import _GenericLinguisticValidator, quality_hard_issues, quality_qa_issues, run_custom_evaluators
+from pipeline.llm import _cost_usd, build_provider_callables, chat, llm_semantic_evaluator_callable
+from pipeline.phase_contract import CONTRACT_PHASES, PHASE_CONFIG_KEYS, phase_config_fingerprint, validate_phase_config
+from pipeline.phase_helpers import commit_phase_result
+from pipeline.orchestrator import PhaseOrchestrator
+from pipeline.publication import _check_deliverable
+from pipeline.quality_adapter import _GenericLinguisticValidator, quality_hard_issues, quality_qa_issues, run_custom_evaluators
 from core.redaction import collect_secret_values, is_secret_key
 from core.tex_utils import TEX_UNICODE_FALLBACK_PREAMBLE, UNSAFE_TEX_RE, is_equation_line
-from core.semantic_qa import evaluate_semantic_qa
+from pipeline.semantic_qa import evaluate_semantic_qa
 from core import budget
 from core.budget import aggregate_api_usage
 from core.execution import invoke_tracked_callable, run_bounded

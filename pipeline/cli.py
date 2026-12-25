@@ -1,4 +1,4 @@
-"""Command line entry point: ``python -m core ...`` / ``python -m core.cli ...``."""
+"""Command line entry point: ``python -m pipeline ...`` / ``python -m pipeline.cli ...``."""
 from __future__ import annotations
 
 import argparse
@@ -9,23 +9,26 @@ from types import SimpleNamespace
 from typing import Any
 
 from core.config import RuntimeConfig
+from core.errors import BudgetExceededError
 from core.io_utils import read_json
-from core.llm import (
+from pipeline.llm import (
     add_provider_args,
     build_provider_callables,
     build_provider_config,
+    normalize_provider_config,
 )
 from core.multiformat_ingest import SUPPORTED_EXTENSIONS
-from core.orchestrator import PhaseOrchestrator
+from pipeline.orchestrator import PhaseOrchestrator, restore_source_config
 from core.page_selection import parse_page_selection
+from pipeline.review_tsv import review_tsv_path
 from core.execution import DEFAULT_MAX_WORKERS
-from core.phase_helpers import restore_source_config
 from core.settings import load_settings
-from ui.exporter import finalize_and_export
-from ui.knowledge_db import KnowledgeDB
-from ui.redraft import propagate_fixes, redraft_item
-from ui.store import ReviewStore, default_review_tsv
-from ui.validator_api import validate_candidate_text
+from pipeline.redraft import propagate_fixes, redraft_item
+from pipeline.review_export import finalize_and_export
+from pipeline.review_store import ReviewStore, default_review_tsv
+from pipeline.rule_distiller import KnowledgeDB
+from pipeline.rule_learning import distill_edit_to_candidates
+from pipeline.validator_api import validate_candidate_text
 
 _COMMANDS = [
     "run", "export", "export-decisions", "propagate", "promote",
@@ -33,18 +36,8 @@ _COMMANDS = [
 ]
 
 
-class _PipelineArgumentParser(argparse.ArgumentParser):
-    def parse_args(self, args: Any = None, namespace: Any = None) -> argparse.Namespace:
-        parsed = super().parse_args(args, namespace)
-        if getattr(parsed, "command", None) != "kb-stats" and getattr(parsed, "target", None) is None:
-            self.error(
-                f"'{parsed.command}' requires a project directory or input document positional argument"
-            )
-        return parsed
-
-
-def build_parser(prog: str = "python -m core") -> argparse.ArgumentParser:
-    parser = _PipelineArgumentParser(
+def build_parser(prog: str = "python -m pipeline") -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
         prog=prog,
         description=(
             "Run the 3-stage (ingest -> translate -> export) "
@@ -63,9 +56,7 @@ def build_parser(prog: str = "python -m core") -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "target",
-        nargs="?",
         type=Path,
-        default=None,
         help=(
             "Required positional target: an input document (.pdf/.tex/.docx/.md/.txt) "
             "for 'run', or a project workspace directory for project commands"
@@ -100,11 +91,6 @@ def build_parser(prog: str = "python -m core") -> argparse.ArgumentParser:
         "--redraft-id", default="",
         help="Target alignment_id (e.g. 'p1_b1:s1') for 'redraft'",
     )
-    default_few_shot = int(settings.get("few_shot_max_examples", RuntimeConfig.few_shot_max_examples))
-    parser.add_argument(
-        "--few-shot-max-examples", type=int, default=default_few_shot,
-        help=f"Maximum JSONL/learned few-shot examples during 'redraft' (default: {default_few_shot})",
-    )
     parser.add_argument(
         "--status", choices=["all", "pending", "resolved"], default=str(settings.get("status") or "all"),
         help="Filter items in 'queue' by status: 'all' (default), 'pending', or 'resolved'",
@@ -122,8 +108,10 @@ def build_parser(prog: str = "python -m core") -> argparse.ArgumentParser:
         help="Approved translation text to save with 'save' (pass empty string to clear)",
     )
     parser.add_argument(
-        "--promote-kind", choices=["glossary", "variant", "false_friend"], default="glossary",
-        help="Rule kind to promote: 'glossary' (default), 'variant', or 'false_friend'",
+        "--promote-kind",
+        choices=["glossary", "domain_rule", "variant", "false_friend", "dnt", "style"],
+        default="glossary",
+        help="Rule kind to promote: glossary (default), domain_rule, variant, false_friend, dnt, or style",
     )
     parser.add_argument("--source-term", default="", help="Source-language term for 'promote'")
     parser.add_argument(
@@ -136,7 +124,19 @@ def build_parser(prog: str = "python -m core") -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--context-keywords", default="",
-        help="Comma-separated context keywords for false_friend promotion",
+        help="Comma-separated context keywords for false_friend/domain_rule promotion",
+    )
+    parser.add_argument(
+        "--hyphenate-suffix", action="store_true",
+        help="Require a hyphen before Hungarian suffixes (for 'promote --promote-kind dnt')",
+    )
+    parser.add_argument(
+        "--article", choices=["", "a", "az"], default="",
+        help="Expected Hungarian article before a DNT term ('a', 'az', or empty)",
+    )
+    parser.add_argument(
+        "--is-regex", action="store_true",
+        help="Treat forbidden term as a regex (for 'promote --promote-kind style')",
     )
     parser.add_argument("--domain", default=str(settings.get("domain") or "ml"), help="Terminology domain tag for 'promote' (default: ml)")
     parser.add_argument(
@@ -189,11 +189,7 @@ def build_parser(prog: str = "python -m core") -> argparse.ArgumentParser:
         help="Optional terminology TSV directory override",
     )
     parser.add_argument(
-        "--learned-jsonl", type=Path, default=_path_default("learned_jsonl"),
-        help="Optional learned examples JSONL file path",
-    )
-    parser.add_argument(
-        "--pages", default=settings.get("pages"),
+        "--pages", default=None,
         help="Optional 1-based page selection, e.g. '1', '1-3', '1,3-5' (default: all pages)",
     )
     parser.add_argument(
@@ -251,6 +247,27 @@ def build_parser(prog: str = "python -m core") -> argparse.ArgumentParser:
         "--no-glossary-mining", action="store_true",
         help="Disable automatic document glossary mining",
     )
+    parser.add_argument(
+        "--auto-distill-rules", action=argparse.BooleanOptionalAction,
+        default=bool(settings.get("auto_distill_rules", True)),
+        help="Automatically distill review TSV edits into KB rule candidates (default: enabled)",
+    )
+    parser.add_argument(
+        "--rule-promotion-threshold", type=int,
+        default=int(settings.get("rule_promotion_threshold", 2)),
+        help="Distinct-segment confirmations required before auto-promoting a rule (default: 2)",
+    )
+    parser.add_argument(
+        "--auto-learn-mode",
+        choices=["off", "stage_only", "auto_promote"],
+        default=str(settings.get("auto_learn_mode") or "auto_promote"),
+        help="Distill rules from verified worker->strong escalations: auto_promote (CLI default), stage_only, or off",
+    )
+    parser.add_argument(
+        "--auto-learn-promotion-threshold", type=int,
+        default=int(settings.get("auto_learn_promotion_threshold") or 3),
+        help="Distinct-segment confirmations required before auto-promoting an escalated rule (default: 3)",
+    )
     parser.add_argument("--run-id", default=None, help="Explicit run identifier")
     parser.add_argument("--resume", action="store_true", help="Skip phases whose gates and inputs are still valid")
     parser.add_argument("--json", action="store_true", help="Print the result as JSON")
@@ -258,15 +275,13 @@ def build_parser(prog: str = "python -m core") -> argparse.ArgumentParser:
 
 
 def build_config(args: argparse.Namespace) -> dict[str, Any]:
+    settings = load_settings()
     config: dict[str, Any] = {
         "pdf_mode": args.pdf_mode,
         "source_language": args.source_lang,
         "target_language": args.target_lang,
         "provider_max_workers": args.provider_max_workers,
     }
-    few_shot_max_examples = getattr(args, "few_shot_max_examples", None)
-    if few_shot_max_examples is not None:
-        config["few_shot_max_examples"] = few_shot_max_examples
     source_path = getattr(args, "source_path", None)
     if source_path is None:
         target = getattr(args, "target", None)
@@ -286,7 +301,6 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
     for key, arg_name in (
         ("kb_dir", "kb_dir"),
         ("terminology_dir", "terminology_dir"),
-        ("learned_jsonl", "learned_jsonl"),
         ("target_pdf_engine", "target_pdf_engine"),
         ("tex_engine", "tex_engine"),
         ("tex_timeout_s", "tex_timeout_s"),
@@ -307,13 +321,15 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         config["strict_source_lock"] = False
     if getattr(args, "human_fallback", None) is not None:
         config["human_review_fallback"] = args.human_fallback
-    if args.pages is not None and args.first_page:
+    cli_pages = getattr(args, "pages", None)
+    if cli_pages is not None and getattr(args, "first_page", False):
         raise SystemExit("Use either --pages or --first-page, not both")
-    if args.first_page:
+    effective_pages = cli_pages if cli_pages is not None else settings.get("pages")
+    if getattr(args, "first_page", False):
         config["pages"] = [1]
-    elif args.pages is not None:
+    elif effective_pages is not None:
         try:
-            config["pages"] = parse_page_selection(args.pages)
+            config["pages"] = parse_page_selection(effective_pages)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
     if args.mock_mode:
@@ -338,6 +354,12 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         config["enable_reverse_translation"] = True
     if args.no_glossary_mining:
         config["enable_glossary_mining"] = False
+    config["auto_distill_rules"] = bool(getattr(args, "auto_distill_rules", True))
+    config["rule_promotion_threshold"] = max(1, int(getattr(args, "rule_promotion_threshold", 2) or 2))
+    config["auto_learn_mode"] = str(getattr(args, "auto_learn_mode", "auto_promote") or "auto_promote")
+    config["auto_learn_promotion_threshold"] = max(
+        2, int(getattr(args, "auto_learn_promotion_threshold", 3) or 3)
+    )
     return config
 
 
@@ -357,7 +379,6 @@ def _knowledge_db(config: dict[str, Any]) -> Any:
     return KnowledgeDB(
         kb_dir=config.get("kb_dir"),
         terminology_dir=config.get("terminology_dir"),
-        learned_jsonl=config.get("learned_jsonl"),
     )
 
 
@@ -388,8 +409,11 @@ def _require_store(args: argparse.Namespace, parser: argparse.ArgumentParser, co
 
 
 def _attach_providers(config: dict[str, Any], project: Path) -> None:
-    if not config.get("mock_mode") and config.get("llm_model"):
-        config.update(build_provider_callables(config, project))
+    if not config.get("mock_mode"):
+        normalized = normalize_provider_config(config)
+        if normalized.get("llm_model"):
+            config.update(normalized)
+            config.update(build_provider_callables(config, project))
 
 
 def _handle_kb_stats(args: argparse.Namespace) -> int:
@@ -403,7 +427,8 @@ def _handle_kb_stats(args: argparse.Namespace) -> int:
         print(
             f"kb_dir={stats['terminology_dir']} glossary={c.get('glossary', 0)} "
             f"variants={c.get('variant', 0)} false_friends={c.get('false_friend', 0)} "
-            f"memory_examples={c.get('memory_examples', 0)}"
+            f"dnt={c.get('dnt', 0)} style={c.get('style', 0)} "
+            f"rule_candidates={stats.get('rule_candidates', 0)}"
         )
     return 0
 
@@ -437,21 +462,47 @@ def _handle_save(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
     alignment_id = str(args.alignment_id or "").strip()
     if not alignment_id:
         parser.error("'save' requires --alignment-id <alignment_id>")
-    _project, _config, _kb, store = _require_store(args, parser, "save")
+    project, config, _kb, store = _require_store(args, parser, "save")
+    _attach_providers(config, project)
     try:
         updated = store.save_proposal(alignment_id, str(args.proposal or ""))
     except KeyError as exc:
         parser.error(str(exc))
+    domain = str(config.get("terminology_domain") or config.get("domain") or "ml")
+    rule_candidates: dict[str, Any] = {"promoted": [], "staged": [], "proposals": []}
+    try:
+        rule_candidates = distill_edit_to_candidates(
+            store.knowledge_db,
+            source_en=updated["source_text"],
+            draft_hu=updated["target_text"],
+            approved_hu=updated["proposed_target_text"],
+            segment_id=updated["alignment_id"],
+            project=project,
+            config=config,
+            project_id=project.name,
+            domain=domain,
+        )
+    except BudgetExceededError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - rule learning must not block human save
+        rule_candidates = {
+            "promoted": [], "staged": [], "proposals": [], "error": type(exc).__name__,
+        }
     q = store.get_queue()
     payload = {
         "saved": True,
         "item": updated,
         "stats": {"total": q["total"], "resolved": q["resolved"], "pending": q["pending"]},
+        "rule_candidates": rule_candidates,
     }
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     else:
-        print(f"saved=True alignment_id={alignment_id} resolved={q['resolved']}/{q['total']}")
+        print(
+            f"saved=True alignment_id={alignment_id} resolved={q['resolved']}/{q['total']} "
+            f"rules_promoted={len(rule_candidates.get('promoted') or [])} "
+            f"rules_staged={len(rule_candidates.get('staged') or [])}"
+        )
     return 0
 
 
@@ -542,6 +593,28 @@ def _handle_promote(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 context_keywords=str(args.context_keywords or ""),
                 domain=domain,
             )
+        elif kind == "domain_rule":
+            promo_res = kb.promote_domain_rule(
+                str(args.source_term or ""),
+                str(args.target_term or ""),
+                context_keywords=str(args.context_keywords or ""),
+                domain=domain,
+            )
+        elif kind == "dnt":
+            promo_res = kb.promote_dnt(
+                str(args.source_term or ""),
+                hyphenate_suffix=bool(args.hyphenate_suffix),
+                article=str(args.article or ""),
+                domain=domain,
+            )
+        elif kind == "style":
+            promo_res = kb.promote_style(
+                str(args.source_term or ""),
+                str(args.forbidden_term or ""),
+                str(args.target_term or ""),
+                is_regex=bool(args.is_regex),
+                domain=domain,
+            )
         else:
             parser.error(f"Unsupported promote kind: {kind!r}")
     except ValueError as exc:
@@ -592,7 +665,6 @@ def _handle_redraft(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             store,
             alignment_id,
             translator_fn,
-            max_examples=int(args.few_shot_max_examples or 3),
             config=config,
         )
     except KeyError as exc:
@@ -613,8 +685,7 @@ def _handle_redraft(args: argparse.Namespace, parser: argparse.ArgumentParser) -
     else:
         print(
             f"status=complete alignment_id={alignment_id} "
-            f"qa_passed={redraft_res['validation']['passed']} "
-            f"few_shot_used={redraft_res['few_shot_used']} auto_applied={auto_applied}"
+            f"qa_passed={redraft_res['validation']['passed']} auto_applied={auto_applied}"
         )
     return 0
 
@@ -677,7 +748,7 @@ def _handle_export(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
 
 
 def normalize_argv(argv: list[str]) -> list[str]:
-    """Allow omitting ``run``: ``python -m core paper.pdf`` == ``run paper.pdf``."""
+    """Allow omitting ``run``: ``python -m pipeline paper.pdf`` == ``run paper.pdf``."""
     if not argv:
         return list(argv)
     first = argv[0]
@@ -686,7 +757,7 @@ def normalize_argv(argv: list[str]) -> list[str]:
     return ["run", *argv]
 
 
-def main(argv: list[str] | None = None, *, prog: str = "python -m core") -> int:
+def main(argv: list[str] | None = None, *, prog: str = "python -m pipeline") -> int:
     parser = build_parser(prog=prog)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(normalize_argv(raw_argv))
@@ -732,13 +803,13 @@ def main(argv: list[str] | None = None, *, prog: str = "python -m core") -> int:
         restore_source_config(project, config)
         if not config.get("source_document"):
             parser.error(f"No source document recorded in project ingest artifacts: {project}")
-    if not config.get("mock_mode") and not config.get("llm_model"):
+    if not config.get("mock_mode") and not (config.get("llm_model") or config.get("llm_strong_model")):
         parser.error(
             "No provider configured: pass --model with credentials or --mock-mode "
             "for offline skeleton mode"
         )
     _attach_providers(config, project)
-    human_tsv = project / "project" / "review" / "translate_human_review.tsv"
+    human_tsv = review_tsv_path(project)
     if args.resume and human_tsv.is_file() and not config.get("review_tsv_path"):
         config["review_tsv_path"] = str(human_tsv)
     result = PhaseOrchestrator(

@@ -16,10 +16,10 @@ dependencies = [
 test = ["pytest>=7"]
 
 [project.scripts]
-pdf-pipeline = "core.cli:main"
+pdf-pipeline = "pipeline.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["core*", "quality*", "ingest*", "translate*", "export*", "ui*", "benchmarks*"]
+include = ["core*", "pipeline*", "quality*", "ingest*", "translate*", "export*", "ui*", "benchmarks*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

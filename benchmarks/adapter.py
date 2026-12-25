@@ -29,8 +29,8 @@ from quality import (
 from quality.evaluator import count_source_words
 from quality.models import MergedQualityIssue
 from quality.policy import policy_digest
-from core.quality_adapter import resolve_hungarian_analyzer as _resolve_analyzer
-from core.terminology_loader import load_knowledge_base
+from pipeline.quality_adapter import resolve_hungarian_analyzer as _resolve_analyzer
+from pipeline.terminology_loader import load_knowledge_base
 
 
 def resolve_hungarian_analyzer(

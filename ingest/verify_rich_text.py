@@ -2,7 +2,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 from core.io_utils import read_json, write_json
-from core.pre_translation import extract_protected_tokens
+from pipeline.pre_translation import extract_protected_tokens
 from core.schema import copy_object_metadata
 
 
