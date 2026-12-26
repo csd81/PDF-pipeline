@@ -10,17 +10,59 @@ readme = "CONTRACT.md"
 requires-python = ">=3.10"
 dependencies = [
     "pymupdf>=1.24",
+    "python-docx>=1.1",
+    "pydantic>=2.7",
+    "openai>=1.50",
+    "tenacity>=8.2",
+    "fastapi>=0.111",
+    "uvicorn>=0.30",
+    "filelock>=3.14",
+    "rapidfuzz>=3.9",
+    "snowballstemmer>=2.2",
+    "pylatexenc>=2.10",
+    "markdown-it-py>=3.0",
+    "babel>=2.14",
 ]
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+dev = [
+    "ruff>=0.8.4",
+    "vulture>=2.14",
+    "radon>=6.0",
+    "pre-commit>=3.6",
+]
 
 [project.scripts]
 pdf-pipeline = "pipeline.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["core*", "pipeline*", "quality*", "ingest*", "translate*", "export*", "ui*", "benchmarks*"]
+include = ["core*", "pipeline*", "quality*", "ingest*", "translate*", "export*", "ui*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W",
+    "C90",
+    "PLR",
+    "SIM",
+    "RET",
+    "ARG",
+    "ERA",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 8
+
+[tool.ruff.lint.pylint]
+max-statements = 35
+max-branches = 8
+max-args = 5
+max-returns = 3
 

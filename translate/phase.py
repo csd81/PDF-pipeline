@@ -4,34 +4,29 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from pipeline.decisions import optional_decision_inputs
+from pipeline.decisions import optional_decision_inputs, review_tsv_file
 from core.io_utils import read_json, sha256_file, write_json
-from pipeline.page_gate import apply_segment_page_gate
-from pipeline.phase_contract import PhaseRequest, PhaseResult
-from pipeline.phase_helpers import (
-    commit_phase_result,
-    gate_path_for,
-    require_upstream,
-    resolve_document_model_path,
-    staging_phase_dir,
-    upstream_failed_result,
+from pipeline.state import (
+    PhaseRequest, PhaseResult, commit_phase_result, require_upstream,
+    resolve_document_model_path, staging_phase_dir, upstream_failed_result,
 )
-from pipeline.quality_adapter import terminology_input_files
-from pipeline.review_tsv import segment_statuses, write_bitext_tsv, write_review_tsv
+from pipeline.kb import terminology_input_files
+from pipeline.review_tsv import (
+    merge_review_proposals, segment_statuses, write_bitext_tsv, write_review_tsv,
+)
 
-from . import contracts, implementation, validator
+from . import implementation, validator
 
 
 class TranslatePhase:
-    phase = contracts.PHASE
+    phase = "translate"
 
     def run(self, request: PhaseRequest) -> PhaseResult:
-        gp = gate_path_for(request)
         cfg = dict(request.config)
-        _, up_err = require_upstream(request.project, gp, "ingest")
+        _, up_err = require_upstream(request.project, "ingest")
         if up_err:
             return upstream_failed_result(
-                phase=self.phase, project=request.project, gate_path=gp,
+                phase=self.phase, project=request.project,
                 issues=up_err, config=cfg,
             )
 
@@ -103,12 +98,15 @@ class TranslatePhase:
                 outputs["translation_bitext"] = write_bitext_tsv(
                     staged / "bitext.tsv", segments,
                 )
-            v = apply_segment_page_gate(staged, self.phase, segments, v, q, outputs)
             if v.get("passed") and q.get("passed"):
                 statuses = segment_statuses(segments, v, q)
-                outputs["review_tsv"] = write_review_tsv(
+                review_out = write_review_tsv(
                     staged / "review.tsv", segments, self.phase, statuses,
                 )
+                review_source = review_tsv_file(request.project, cfg)
+                if review_source is not None:
+                    merge_review_proposals(review_out, review_source)
+                outputs["review_tsv"] = review_out
                 outputs["final_tsv"] = write_review_tsv(
                     staged / "final_approved.tsv", segments, self.phase, statuses,
                 )
@@ -130,17 +128,23 @@ class TranslatePhase:
             "document_model": resolve_document_model_path(request.project),
             **{f"terminology_{p.name}": p for p in post_term_files},
         }
+        effective_cfg = cfg
+        translate_res = res.get("translate") if isinstance(res.get("translate"), dict) else {}
+        fallback_decisions = translate_res.get("fallback_decisions") or res.get("fallback_decisions")
+        if fallback_decisions and not cfg.get("review_tsv_path"):
+            from pipeline.review_tsv import review_tsv_path
+            if review_tsv_path(request.project).is_file():
+                effective_cfg = {**cfg, "review_tsv_path": str(review_tsv_path(request.project))}
         return commit_phase_result(
             phase=self.phase,
             project=request.project,
-            gate_path=gp,
             validator_report=v,
             qa_report=q,
             inputs=inputs,
-            optional_inputs=optional_decision_inputs(request.project, cfg),
+            optional_inputs=optional_decision_inputs(request.project, effective_cfg),
             outputs=outputs,
             staged_dir=staged,
-            config=cfg,
+            config=effective_cfg,
             detail={
                 "segment_count": len(segments),
                 "stage": res.get("stage", ""),

@@ -6,7 +6,7 @@ from typing import Any
 
 def __getattr__(name: str) -> Any:
     if name == "phase":
-        from .phase import phase
+        from .implementation import phase
         return phase
     raise AttributeError(name)
 

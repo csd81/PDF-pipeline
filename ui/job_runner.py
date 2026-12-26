@@ -10,7 +10,7 @@ from typing import Any
 
 from core.multiformat_ingest import SUPPORTED_EXTENSIONS
 from pipeline.orchestrator import PhaseOrchestrator
-from pipeline.phase_helpers import collect_issue_codes
+from pipeline.state import collect_issue_codes
 from pipeline.review_tsv import review_tsv_path
 from pipeline.workspaces import (
     add_workspace_files,
@@ -209,16 +209,12 @@ class UploadJobRunner:
             return
         first = source_paths[0]
         exts = [path.suffix.lower() for path in source_paths]
-        strict_default = any(ext in {".pdf", ".tex"} for ext in exts)
-        strict_override = self._base_config.get("strict_source_lock")
         cfg = {
-            "pdf_mode": "not_requested",
             **self._base_config,
             "run_id": f"upload-{job_id}",
             "source_document": str(first),
             "source_pdf": str(first),
             "source_format": exts[0].lstrip("."),
-            "strict_source_lock": strict_default if strict_override is None else bool(strict_override),
         }
         if len(source_paths) > 1:
             cfg["source_documents"] = [str(path) for path in source_paths]
@@ -250,7 +246,6 @@ class UploadJobRunner:
                 provider_label += f" via {provider}"
             if tier:
                 provider_label += f" [{tier}]"
-        strict_label = "strict PDF source lock ON" if cfg.get("strict_source_lock") else "strict source lock OFF"
         size_kb = sum(path.stat().st_size for path in source_paths if path.is_file()) / 1024.0
         if len(source_paths) == 1:
             saved_message = f"Saved {first.name} ({size_kb:.1f} KB) into {workspace.name}"
@@ -263,7 +258,7 @@ class UploadJobRunner:
             stage_label = f"Starting ingest → translate ({len(source_paths)} files)"
         self._append_log(
             job_id,
-            f"{saved_message}; model={provider_label}; {strict_label}",
+            f"{saved_message}; model={provider_label}",
             stage=stage_label,
             status="ingesting",
             started_at=started_at,

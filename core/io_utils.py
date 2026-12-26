@@ -1,23 +1,22 @@
-"""Shared versioned canonical serialization and atomic I/O helpers.
+"""Shared canonical serialization and atomic I/O helpers.
 
 All phases use this module for stable canonical hashes, SHA-256 byte/text
-hashing, JSON reads and atomic staged writes. Canonical serialization is
-versioned so hashes remain an explicit contract rather than accidental
-`json.dumps` settings in one phase.
+hashing, JSON reads and atomic staged writes.
 """
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import os
 import tempfile
 import threading
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-CANONICAL_JSON_VERSION = 1
 _FILE_HASH_CACHE_LIMIT = 4096
 _FILE_HASH_CACHE: "OrderedDict[tuple[int, int, int, int, int], str]" = OrderedDict()
 _FILE_HASH_CACHE_LOCK = threading.Lock()
@@ -39,9 +38,7 @@ def clear_file_hash_cache() -> None:
         _FILE_HASH_CACHE.clear()
 
 
-def canonical_json_bytes(payload: Any, *, version: int = CANONICAL_JSON_VERSION) -> bytes:
-    if version != CANONICAL_JSON_VERSION:
-        raise ValueError(f"Unsupported canonical JSON version: {version!r}")
+def canonical_json_bytes(payload: Any) -> bytes:
     return json.dumps(
         payload,
         ensure_ascii=False,
@@ -52,12 +49,8 @@ def canonical_json_bytes(payload: Any, *, version: int = CANONICAL_JSON_VERSION)
     ).encode("utf-8")
 
 
-def canonical_json_hash(payload: Any, *, version: int = CANONICAL_JSON_VERSION) -> str:
-    return hashlib.sha256(canonical_json_bytes(payload, version=version)).hexdigest()
-
-
-def canonical_json_text(payload: Any, *, version: int = CANONICAL_JSON_VERSION) -> str:
-    return canonical_json_bytes(payload, version=version).decode("utf-8")
+def canonical_json_hash(payload: Any) -> str:
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
 def sha256_bytes(data: bytes | bytearray | str) -> str:
@@ -137,6 +130,40 @@ def write_text_atomic(path: Path | str, text: str) -> Path:
     return write_bytes_atomic(path, str(text).encode("utf-8"))
 
 
+def write_tsv_rows(
+    path: Path | str,
+    columns: Sequence[str],
+    rows: Iterable[Sequence[Any]],
+) -> Path:
+    """Write a UTF-8 tab-separated table atomically."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter="\t", lineterminator="\n")
+    writer.writerow(columns)
+    writer.writerows(rows)
+    return write_text_atomic(path, buf.getvalue())
+
+
+def read_tsv_rows(
+    path: Path | str,
+    columns: Sequence[str],
+    *,
+    id_column: str | None = None,
+) -> list[dict[str, str]]:
+    """Read a UTF-8 tab-separated table into column-normalized dicts."""
+    target = Path(path)
+    if not target.is_file():
+        return []
+    with target.open("r", encoding="utf-8", newline="") as handle:
+        rows: list[dict[str, str]] = []
+        for raw in csv.DictReader(handle, delimiter="\t"):
+            row = {col: str(raw.get(col) or "") for col in columns}
+            if id_column is not None and not row.get(id_column, "").strip():
+                continue
+            if any(row.values()):
+                rows.append(row)
+        return rows
+
+
 def write_json(path: Path | str, payload: Any, *, compact: bool = True) -> Path:
     """Write a JSON artifact atomically, compact by default for machine output."""
     if compact:
@@ -154,39 +181,17 @@ def read_json(path: Path | str) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def iter_jsonl_objects(path: Path | str) -> Iterator[dict[str, Any]]:
-    """Yield parsed JSON dict objects from a UTF-8 JSONL file, skipping blank/malformed lines."""
-    target = Path(path)
-    if not target.is_file():
-        return
-    try:
-        with target.open("r", encoding="utf-8-sig") as handle:
-            for raw_line in handle:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(row, dict):
-                    yield row
-    except (OSError, UnicodeDecodeError):
-        return
-
-
 __all__ = [
-    "CANONICAL_JSON_VERSION",
     "canonical_json_bytes",
     "canonical_json_hash",
-    "canonical_json_text",
     "clear_file_hash_cache",
-    "iter_jsonl_objects",
     "read_json",
+    "read_tsv_rows",
     "sha256_bytes",
     "sha256_file",
     "sha256_text",
     "write_bytes_atomic",
     "write_json",
     "write_text_atomic",
+    "write_tsv_rows",
 ]

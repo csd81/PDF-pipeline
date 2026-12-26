@@ -3,17 +3,22 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
+from tenacity import (
+    Retrying,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+)
+
 from core.budget import (
-    budget_after,
     budget_before,
     record_api_call,
     validate_provider_cost,
-    with_request_estimate,
 )
 from core.config import ProviderConfig
 from core.protocols import validate_text_provider_result
@@ -26,7 +31,9 @@ _API_SEMAPHORES_LOCK = threading.Lock()
 _API_SEMAPHORES: dict[tuple[str, str, int], threading.BoundedSemaphore] = {}
 
 
-def _api_semaphore(project: Path | str, config: Mapping[str, Any], max_workers: int) -> threading.BoundedSemaphore:
+def _api_semaphore(
+    project: Path | str, config: Mapping[str, Any], max_workers: int,
+) -> threading.BoundedSemaphore:
     """Return a shared per-(project, run_id, cap) semaphore limiting global API concurrency."""
     limit = max(1, int(max_workers or DEFAULT_MAX_WORKERS))
     key = (str(Path(project).resolve()), str(config.get("run_id") or ""), limit)
@@ -65,34 +72,43 @@ def call_with_policy(
     max_retries: int,
     backoff_s: float,
 ) -> tuple[Any, int, float]:
-    """Call a provider with optional timeout and transient-only retry/backoff."""
+    """Call a provider with optional timeout and Tenacity transient-only retry/backoff."""
     started = time.monotonic()
     attempts = 0
-    while True:
+    timed_out = False
+
+    def _should_retry(exc: BaseException) -> bool:
+        return not timed_out and _is_transient(exc)
+
+    def _invoke() -> Any:
+        nonlocal attempts, timed_out
         attempts += 1
         timed_out = False
-        try:
-            if timeout_s is not None and timeout_s > 0:
-                pool = ThreadPoolExecutor(max_workers=1)
-                try:
-                    raw = pool.submit(fn, *args).result(timeout=timeout_s)
-                except TimeoutError:
-                    timed_out = True
-                    raise
-                finally:
-                    pool.shutdown(wait=False)
-            else:
-                raw = fn(*args)
-            return raw, attempts, time.monotonic() - started
-        except Exception as exc:  # noqa: BLE001 - provider boundary
-            # A timed-out worker thread cannot be cancelled; retrying would
-            # leave a duplicate provider call running in the background.
-            if timed_out or attempts > max_retries or not _is_transient(exc):
+        if timeout_s is not None and timeout_s > 0:
+            pool = ThreadPoolExecutor(max_workers=1)
+            try:
+                return pool.submit(fn, *args).result(timeout=timeout_s)
+            except TimeoutError:
+                timed_out = True
                 raise
-            time.sleep(max(0.0, backoff_s) * (2 ** (attempts - 1)))
+            finally:
+                pool.shutdown(wait=False)
+        return fn(*args)
+
+    retrying = Retrying(
+        stop=stop_after_attempt(1 + max(0, int(max_retries))),
+        wait=wait_exponential(multiplier=max(0.0, float(backoff_s)), min=0.0),
+        retry=retry_if_exception(_should_retry),
+        reraise=True,
+    )
+    raw = retrying(_invoke)
+    return raw, attempts, time.monotonic() - started
+
+def _first_str(*values: Any) -> str:
+    return str(next((value for value in values if value), ""))
 
 
-def _invoke_tracked(
+def _invoke_tracked(  # noqa: PLR0913
     fn: Callable[..., Any],
     args: tuple[Any, ...],
     *,
@@ -108,41 +124,37 @@ def _invoke_tracked(
     timeout_raw = config.get("provider_timeout_s")
     timeout_s = provider.timeout_s if timeout_raw not in (None, "") else None
     with _api_semaphore(project, config, provider.max_workers):
-        ticket = budget_before(project, with_request_estimate(config, args))
-        actual_cost: float | None = None
-        attempts = 1
-        try:
-            raw, attempts, latency_s = call_with_policy(
-                fn, args, timeout_s=timeout_s, max_retries=provider.max_retries, backoff_s=provider.backoff_s,
-            )
-            value, usage = extract_result(raw)
-            budget_raw = config.get("budget_usd")
-            budget_usd = float(budget_raw) if budget_raw is not None else None
-            actual_cost = validate_provider_cost(usage.get("cost_usd"))
-            record_api_call(
-                project,
-                phase=phase,
-                run_id=str(config.get("run_id") or ""),
-                provider=str(usage.get("provider") or config.get("provider") or default_provider),
-                model=str(usage.get("model") or config.get("model") or default_model),
-                prompt_version=str(usage.get("prompt_version") or prompt_version),
-                input_tokens=int(usage.get("input_tokens") or 0),
-                output_tokens=int(usage.get("output_tokens") or 0),
-                cost_usd=actual_cost,
-                latency_s=float(usage.get("latency_s") or latency_s),
-                cache_hit=bool(usage.get("cache_hit", False)),
-                budget_usd=budget_usd,
-                attempts=attempts,
-                source_language=str(usage.get("source_language") or config.get("source_language") or ""),
-                target_language=str(usage.get("target_language") or config.get("target_language") or ""),
-                secret_values=collect_secret_values(config),
-            )
-            return value
-        finally:
-            budget_after(ticket, actual_cost, attempts)
+        budget_before(project, config)
+        raw, attempts, latency_s = call_with_policy(
+            fn, args, timeout_s=timeout_s,
+            max_retries=provider.max_retries, backoff_s=provider.backoff_s,
+        )
+        value, usage = extract_result(raw)
+        budget_raw = config.get("budget_usd")
+        budget_usd = float(budget_raw) if budget_raw is not None else None
+        actual_cost = validate_provider_cost(usage.get("cost_usd"))
+        record_api_call(
+            project,
+            phase=phase,
+            run_id=str(config.get("run_id") or ""),
+            provider=_first_str(usage.get("provider"), config.get("provider"), default_provider),
+            model=_first_str(usage.get("model"), config.get("model"), default_model),
+            prompt_version=_first_str(usage.get("prompt_version"), prompt_version),
+            input_tokens=int(usage.get("input_tokens") or 0),
+            output_tokens=int(usage.get("output_tokens") or 0),
+            cost_usd=actual_cost,
+            latency_s=float(usage.get("latency_s") or latency_s),
+            cache_hit=bool(usage.get("cache_hit", False)),
+            budget_usd=budget_usd,
+            attempts=attempts,
+            source_language=_first_str(usage.get("source_language"), config.get("source_language")),
+            target_language=_first_str(usage.get("target_language"), config.get("target_language")),
+            secret_values=collect_secret_values(config),
+        )
+        return value
 
 
-def invoke_tracked_callable(
+def invoke_tracked_callable(  # noqa: PLR0913
     fn: Callable[..., Any],
     *args: Any,
     project: Path | str,
@@ -160,7 +172,7 @@ def invoke_tracked_callable(
     )
 
 
-def invoke_tracked_mapping(
+def invoke_tracked_mapping(  # noqa: PLR0913
     fn: Callable[..., Any],
     *args: Any,
     project: Path | str,
@@ -184,53 +196,63 @@ def invoke_tracked_mapping(
     )
 
 
-def run_bounded(func: Callable[..., Any], items: list[Any], max_workers: Any = None) -> list[Any]:
-    """Bounded task submission with cancellation on first failure, preserving order."""
+def _resolve_workers(max_workers: Any, item_count: int) -> int:
     if max_workers is None:
         max_workers = DEFAULT_MAX_WORKERS
     try:
         workers = max(1, int(max_workers))
     except (TypeError, ValueError):
         workers = DEFAULT_MAX_WORKERS
+    return min(workers, item_count)
+
+
+def _fill_futures(
+    pool: ThreadPoolExecutor, func: Callable[..., Any],
+    iterator: Iterator[tuple[int, Any]], futures: dict[Any, int], workers: int,
+) -> None:
+    while len(futures) < workers:
+        try:
+            index, item = next(iterator)
+        except StopIteration:
+            return
+        futures[pool.submit(func, item)] = index
+
+
+def _harvest_done(done: set[Any], futures: dict[Any, int], results: list[Any]) -> None:
+    error: BaseException | None = None
+    for future in done:
+        index = futures.pop(future)
+        if future.cancelled():
+            continue
+        try:
+            results[index] = future.result()
+        except BaseException as exc:  # noqa: BLE001 - propagate first failure
+            error = exc
+    if error is not None:
+        for pending in list(futures):
+            pending.cancel()
+        raise error
+
+
+def run_bounded(func: Callable[..., Any], items: list[Any], max_workers: Any = None) -> list[Any]:
+    """Bounded task submission with cancellation on first failure, preserving order."""
+    workers = _resolve_workers(max_workers, len(items))
     if workers <= 1 or len(items) <= 1:
         return [func(item) for item in items]
-    workers = min(workers, len(items))
     results: list[Any] = [None] * len(items)
     iterator = iter(enumerate(items))
     futures: dict[Any, int] = {}
     pool = ThreadPoolExecutor(max_workers=workers)
-
-    def fill() -> None:
-        while len(futures) < workers:
-            try:
-                index, item = next(iterator)
-            except StopIteration:
-                return
-            futures[pool.submit(func, item)] = index
-
     try:
-        fill()
+        _fill_futures(pool, func, iterator, futures, workers)
         while futures:
             done, _ = wait(list(futures), return_when=FIRST_COMPLETED)
-            error: BaseException | None = None
-            for future in done:
-                index = futures.pop(future)
-                if future.cancelled():
-                    continue
-                try:
-                    results[index] = future.result()
-                except BaseException as exc:  # noqa: BLE001 - propagate first failure
-                    error = exc
-            if error is not None:
-                for pending in list(futures):
-                    pending.cancel()
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise error
-            fill()
-    except BaseException:
-        pool.shutdown(wait=False, cancel_futures=True)
-        raise
-    pool.shutdown(wait=True)
+            _harvest_done(done, futures, results)
+            _fill_futures(pool, func, iterator, futures, workers)
+    finally:
+        # Wait for already-running worker threads to finish so in-flight API
+        # records settle cleanly before returning to the caller.
+        pool.shutdown(wait=True, cancel_futures=True)
     return results
 
 

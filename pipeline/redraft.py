@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from core.execution import invoke_tracked_callable, run_bounded
-from pipeline.terminology_loader import segment_rule_hints, terminology_hints
+from pipeline.kb import segment_rule_hints, terminology_hints
 from core.text_utils import alnum_tokens
 from pipeline.validator_api import validate_candidate_text
 
@@ -28,7 +28,7 @@ def redraft_item(
     if item is None:
         raise KeyError(f"Unknown alignment_id: {alignment_id!r}")
 
-    term_dir = store.knowledge_db.terminology_dir
+    term_dir = store.kb_paths.terminology_dir
     kb_glossary = terminology_hints({"terminology_dir": str(term_dir)})
     merged_glossary = {**kb_glossary, **dict(item.get("glossary_hits") or {})}
     rule_cfg = {"terminology_dir": str(term_dir), **dict(config or {})}

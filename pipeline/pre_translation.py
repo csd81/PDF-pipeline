@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from core.text_utils import MATH_SPAN_RE, fold_accents
+from core.text_utils import MATH_SPAN_RE
 
 # Protected token patterns (order matters: display math before inline math)
 _PROTECTED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -75,6 +75,8 @@ _GENERIC_TITLE_WORDS = frozenset({
     "core", "basic", "simple", "general", "common", "practical", "hands-on",
     "content", "structure", "book", "books", "preface", "foundation", "foundations",
     "import", "imports", "framework", "frameworks", "explorer",
+    "see", "fig", "figure", "table", "tab", "equation", "eq", "section", "sec",
+    "chapter", "ch", "appendix", "appendices", "algorithm", "theorem", "lemma",
 })
 
 _HEADING_KINDS = frozenset({"title", "heading", "heading1", "heading2", "heading3", "heading4", "heading5", "heading6"})
@@ -255,85 +257,3 @@ def analyze_segments(
         "entity_frequencies": dict(sorted(all_entities.items())),
         "segments": segment_analyses,
     }
-
-
-def _target_phrase_present(expected: str, target_text: str) -> bool:
-    """Exact phrase match, accepting Hungarian suffixes on expected words."""
-    expected = expected.strip().casefold()
-    if not expected:
-        return True
-    lowered = target_text.casefold()
-    if expected in lowered:
-        return True
-    expected_words = re.findall(r"[^\W_]+", expected)
-    target_words = re.findall(r"[^\W_]+", lowered)
-    if not expected_words or not target_words:
-        return False
-    span = len(expected_words)
-    for start in range(0, len(target_words) - span + 1):
-        window = target_words[start:start + span]
-        if all(
-            w == e
-            or w.startswith(e)
-            or fold_accents(w) == fold_accents(e)
-            or fold_accents(w).startswith(fold_accents(e))
-            for w, e in zip(window, expected_words)
-        ):
-            return True
-    return False
-
-
-def check_protected_and_glossary(
-    segments: Sequence[Mapping[str, Any]],
-    *,
-    glossary: Mapping[str, Any] | None = None,
-    decisions: Mapping[str, str] | None = None,
-) -> list[dict[str, Any]]:
-    """Validate protected tokens, glossary terms, and leaked instructions."""
-    issues: list[dict[str, Any]] = []
-    user_glossary = {str(k): v for k, v in (glossary or {}).items() if str(k).strip()}
-    override_ids = set((decisions or {}).keys())
-
-    for seg in segments:
-        sid = str(seg.get("segment_id") or "")
-        src = str(seg.get("source_text") or "")
-        tgt = str(seg.get("target_text") or "")
-
-        # 1. Protected tokens (math, URLs, inline code, citations) must survive verbatim
-        for item in extract_protected_tokens(src):
-            if item["token"] not in tgt:
-                issues.append({
-                    "code": "protected_token_missing",
-                    "id": sid,
-                    "kind": item["kind"],
-                    "token": item["token"],
-                })
-
-        # 2. Named entities must survive (exact stems, target inflection allowed)
-        for entity in extract_named_entities(src, kind=seg.get("kind")):
-            if not _target_phrase_present(entity, tgt):
-                issues.append({"code": "named_entity_missing", "id": sid, "entity": entity})
-
-        # 3. Leaked instructions must never appear in output
-        for leak in scan_leaked_instructions(tgt):
-            issues.append({"code": leak["code"], "id": sid})
-
-        # 4. Glossary adherence (human decisions take precedence over glossary)
-        if sid not in override_ids:
-            src_lower = src.lower()
-            for term, expected_value in user_glossary.items():
-                if term.lower() not in src_lower:
-                    continue
-                options = (
-                    [str(v) for v in expected_value]
-                    if isinstance(expected_value, (list, tuple)) else [str(expected_value)]
-                )
-                if not any(_target_phrase_present(option, tgt) for option in options):
-                    issues.append({
-                        "code": "glossary_term_missing",
-                        "id": sid,
-                        "source_term": term,
-                        "expected_target_term": options,
-                    })
-
-    return issues

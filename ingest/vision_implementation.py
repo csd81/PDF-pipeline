@@ -1,42 +1,16 @@
 from __future__ import annotations
 from core.config import RuntimeConfig
 from core.errors import BudgetExceededError
-from core.geometry import bbox_overlap_ratio
 from core.execution import invoke_tracked_mapping, run_bounded
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from core.io_utils import read_json, sha256_bytes, write_bytes_atomic, write_json
 from core.pdf_access import PdfAccessError, open_authenticated_pdf, resolve_pdf_password
-from core.page_strategy import analyze_page, normalize_strategy
-from pipeline.phase_helpers import committed_artifact_path
+from core.page_strategy import normalize_strategy
+from pipeline.state import committed_artifact_path
 from core.progress import ProgressCallback, notify_progress
 from core.protocols import VisionProvider
-from core.text_utils import alnum_tokens as _tokens, coverage_key
-
-
-def _region_verified(region: dict[str, Any], verifier_regions: list[Any]) -> bool:
-    rtext = str(region.get("text") or "")
-    rkey = coverage_key(rtext)
-    rtokens = _tokens(rtext)
-    for other in verifier_regions:
-        if not isinstance(other, dict):
-            continue
-        if bbox_overlap_ratio(region.get("bbox"), other.get("bbox")) >= 0.2:
-            return True
-        vtext = str(other.get("text") or "")
-        vkey = coverage_key(vtext)
-        if rkey and vkey and (rkey in vkey or vkey in rkey):
-            return True
-        if rtokens:
-            vtokens = _tokens(vtext)
-            if len(rtokens & vtokens) / len(rtokens) >= 0.35:
-                return True
-        if rkey and vkey:
-            import difflib
-            if difflib.SequenceMatcher(None, rkey, vkey, autojunk=False).ratio() >= 0.5:
-                return True
-    return False
 
 
 def _normalize_regions(regions: list[Any], page_no: int, width: float, height: float) -> list[Any]:
@@ -99,23 +73,20 @@ def _render_single_page_payload(
     always_render: bool = False,
 ) -> dict[str, Any]:
     idx = int(extracted_page["page"])
+    strategy_page = normalize_strategy(dict(extracted_page))
+    payload = {
+        **strategy_page,
+        "page": idx,
+        "snapshot_path": None,
+        "snapshot_sha256": None,
+        "snapshot_width_px": None,
+        "snapshot_height_px": None,
+        "snapshot_dpi": None,
+    }
+    if not (always_render or (allow_snapshot and bool(strategy_page.get("needs_vision")))):
+        return payload
     with open_authenticated_pdf(source_pdf, password=password) as pdf:
         pdf_page = pdf[idx - 1]
-        strategy_page = normalize_strategy({**extracted_page, **analyze_page(pdf_page)})
-        payload = {
-            **strategy_page, "page": idx,
-            "width": round(float(pdf_page.rect.width), 3),
-            "height": round(float(pdf_page.rect.height), 3),
-            "snapshot_path": None,
-            "snapshot_sha256": None,
-            "snapshot_width_px": None,
-            "snapshot_height_px": None,
-            "snapshot_dpi": None,
-        }
-        # Render page snapshots only when a vision provider will actually use them,
-        # unless the caller explicitly requests snapshots for every page.
-        if not (always_render or (allow_snapshot and bool(strategy_page.get("needs_vision")))):
-            return payload
         try:
             pixmap = pdf_page.get_pixmap(dpi=dpi)
             png = pixmap.tobytes("png")
@@ -123,6 +94,8 @@ def _render_single_page_payload(
             write_bytes_atomic(snapshot_path, png)
         except Exception:  # noqa: BLE001 - renderer boundary
             return {"error": "page_render_failed", "page": idx}
+        payload["width"] = round(float(pdf_page.rect.width), 3)
+        payload["height"] = round(float(pdf_page.rect.height), 3)
         payload.update({
             "snapshot_path": str(snapshot_path),
             "snapshot_sha256": sha256_bytes(png),
@@ -137,7 +110,7 @@ def _render_page_payloads(
     project: Path, out_dir: Path, extracted: dict[str, Any], config: dict[str, Any],
     *, p1_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    from pipeline.phase_contract import resolve_resource_limits
+    from pipeline.state import resolve_resource_limits
 
     p1_root = Path(p1_dir) if p1_dir is not None else committed_artifact_path(project, "ingest")
     source_pdf = p1_root / "source.pdf"
@@ -199,24 +172,15 @@ def _analyze_payload(
             "strategy": payload.get("strategy") or "vision_ocr", "vision_used": True}
 
 
-def _uncertain_regions(regions: list[dict[str, Any]], payload: dict[str, Any]) -> list[dict[str, Any]]:
-    native_key = coverage_key(" ".join(str(b.get("text") or "") for b in payload.get("blocks", [])))
-    return [
-        r for r in regions
-        if isinstance(r, dict) and coverage_key(r.get("text"))
-        and coverage_key(r.get("text")) not in native_key
-    ]
-
-
 def _build_page_record(
     payload: dict[str, Any], result: dict[str, Any],
-) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+) -> dict[str, Any]:
     regions = _normalize_regions(
         result["regions"], int(payload["page"]),
         float(payload.get("width") or 0), float(payload.get("height") or 0),
     )
     snapshot = f"snapshots/page_{payload['page']:03d}.png" if payload.get("snapshot_path") else None
-    page_doc = {
+    return {
         "page": payload["page"],
         "snapshot": snapshot,
         "snapshot_sha256": payload.get("snapshot_sha256"),
@@ -228,41 +192,6 @@ def _build_page_record(
         "vision_used": bool(result.get("vision_used")),
         "regions": regions,
     }
-    uncertain = _uncertain_regions(regions, payload)
-    needs_verify = bool(
-        result.get("vision_used")
-        and not (payload.get("is_blank") and not regions)
-        and (uncertain or (payload.get("needs_vision") and not regions))
-    )
-    return page_doc, uncertain, needs_verify
-
-
-def _verify_single_page(
-    project: Path, config: dict[str, Any], verifier: VisionProvider,
-    payload: dict[str, Any], uncertain: list[dict[str, Any]],
-) -> dict[str, Any]:
-    try:
-        verified = invoke_tracked_mapping(
-            verifier, dict(payload), project=project, phase="ingest",
-            config=config, default_provider="vision_verifier", default_model="vision",
-        )
-    except BudgetExceededError:
-        raise
-    except Exception:  # noqa: BLE001 - independent verifier fails closed
-        return {"error": "vision_verification_failed", "page": payload["page"]}
-    verified_regions = verified.get("regions") or [] if isinstance(verified, Mapping) else []
-    verified_regions = _normalize_regions(
-        list(verified_regions), int(payload["page"]),
-        float(payload.get("width") or 0), float(payload.get("height") or 0),
-    )
-    if not uncertain:
-        code = "vision_regions_missing" if not verified_regions else "vision_primary_regions_missing"
-        return {"page": payload["page"], "issues": [{"code": code, "page": payload["page"]}]}
-    issues = [
-        {"code": "vision_region_unverified", "page": payload["page"], "id": region.get("id")}
-        for region in uncertain if not _region_verified(region, verified_regions)
-    ]
-    return {"page": payload["page"], "issues": issues}
 
 
 def run_vision(
@@ -280,12 +209,6 @@ def run_vision(
     if any(bool(payload.get("needs_vision")) for payload in payloads) and not callable(caller) and not mock_mode:
         return {"passed": False, "error": "vision_provider_missing"}
 
-    verifier: VisionProvider | None = config.get("vision_verifier") or config.get("verification_vision_caller")
-    if not callable(verifier) and config.get("llm_model"):
-        return {"passed": False, "error": "vision_verifier_missing"}
-    if not callable(verifier):
-        verifier = config.get("vision_caller")
-
     total_pages = len(payloads)
 
     def _process_page(payload: dict[str, Any]) -> dict[str, Any]:
@@ -294,17 +217,10 @@ def run_vision(
         if outcome.get("error"):
             notify_progress(progress, f"vision: page {page_no}/{total_pages} failed ({outcome['error']})")
             return {"error_result": {**{k: v for k, v in outcome.items() if k != "error"}, "passed": False, "error": outcome["error"]}}
-        page_doc, uncertain, needs_verify = _build_page_record(payload, outcome)
-        issues: list[dict[str, Any]] = []
-        if callable(verifier) and needs_verify:
-            v_out = _verify_single_page(project, config, verifier, payload, uncertain)
-            if v_out.get("error"):
-                notify_progress(progress, f"vision: page {page_no}/{total_pages} verification failed ({v_out['error']})")
-                return {"error_result": {**{k: v for k, v in v_out.items() if k != "error"}, "passed": False, "error": v_out["error"]}}
-            issues = list(v_out.get("issues") or [])
+        page_doc = _build_page_record(payload, outcome)
         strategy = str(outcome.get("strategy") or payload.get("strategy") or "native")
         notify_progress(progress, f"vision: page {page_no}/{total_pages} processed ({strategy})")
-        return {"page_doc": page_doc, "issues": issues}
+        return {"page_doc": page_doc}
 
     outcomes = run_bounded(_process_page, payloads, config.get("provider_max_workers"))
     for item in outcomes:
@@ -312,7 +228,6 @@ def run_vision(
             return item["error_result"]
 
     pages = [item["page_doc"] for item in outcomes]
-    verification_issues = [issue for item in outcomes for issue in item["issues"]]
 
     doc = {
         "schema_version": 1, "source_sha256": extracted["source_sha256"],
@@ -325,5 +240,4 @@ def run_vision(
         "passed": True, "path": out_path, "doc": doc, "extracted": extracted,
         "snapshot_root": out_dir,
         "snapshots": [snapshots_dir.parent / p["snapshot"] for p in pages if p.get("snapshot")],
-        "verification_issues": verification_issues,
     }

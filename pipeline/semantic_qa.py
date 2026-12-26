@@ -1,7 +1,6 @@
 """Independent semantic QA and targeted reverse-translation checks."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import re
 import hashlib
 import math
@@ -9,23 +8,32 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from rapidfuzz import fuzz
+import snowballstemmer
+
 from core.config import SemanticConfig
 from core.errors import BudgetExceededError
-from pipeline.gates import evaluator_verdict_failure
-from core.numeric_validation import numeric__equal
+from pipeline.state import evaluator_verdict_failure
 from pipeline.pre_translation import extract_protected_tokens
 from core.text_utils import NEG_EN_RE, NEG_HU_RE, word_tokens
 from core.execution import invoke_tracked_callable, invoke_tracked_mapping, run_bounded
 
+_EN_STEMMER = snowballstemmer.stemmer("english")
+
 
 def _token_similarity(a: str, b: str) -> float:
-    ta = set(word_tokens(a))
-    tb = set(word_tokens(b))
+    """Blended Snowball stem-token Jaccard and RapidFuzz WRatio for MT comparison."""
+    ta = set(_EN_STEMMER.stemWords([tok.casefold() for tok in word_tokens(a)]))
+    tb = set(_EN_STEMMER.stemWords([tok.casefold() for tok in word_tokens(b)]))
     if not ta and not tb:
         return 1.0
     if not ta or not tb:
         return 0.0
-    return len(ta & tb) / len(ta | tb)
+    stem_jaccard = len(ta & tb) / len(ta | tb)
+    sa = " ".join(a.casefold().split())
+    sb = " ".join(b.casefold().split())
+    chrf = fuzz.WRatio(sa, sb) / 100.0
+    return 0.5 * stem_jaccard + 0.5 * chrf
 
 
 def _strip_protected(text: str) -> str:
@@ -117,16 +125,12 @@ def _screen_segments(
 
         src_prose = _strip_protected(src)
         tgt_prose = _strip_protected(tgt)
-        if any(item["token"] not in tgt for item in extract_protected_tokens(src)):
-            high_risk_ids.add(sid)
         same_text = " ".join(src.split()) == " ".join(tgt.split())
         if sid not in override_ids and not same_text and negation_mismatch(
             src, tgt, source_language=source_language, target_language=target_language,
         ):
             flagged_ids.add(sid)
             issues.append({"code": "semantic_negation_mismatch", "id": sid})
-        if not numeric__equal(src, tgt, source_lang=source_language, target_lang=target_language):
-            high_risk_ids.add(sid)
         flags = _risk_flags(src, tgt)
         if flags:
             risk_flags_by_id[sid] = flags
@@ -142,8 +146,10 @@ def _screen_segments(
                 issues.append({"code": "semantic_length_expansion", "id": sid, "ratio": round(ratio, 3)})
 
         if (
-            settings.flag_untranslated_copy
+            (settings.flag_untranslated_copy or target_language.lower() == "hu")
             and source_language.lower() != target_language.lower()
+            and len(src_prose) >= 20
+            and len(re.findall(r"[^\W\d_]{3,}", src_prose)) >= 3
             and src_prose.lower() == tgt_prose.lower()
         ):
             flagged_ids.add(sid)
@@ -417,39 +423,20 @@ def evaluate_semantic_qa(
     reverse_checked: list[dict[str, Any]] = []
 
     if has_judge and has_reverse:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            judge_future = pool.submit(
-                _evaluate_candidates,
-                segments,
-                high_risk_ids,
-                settings=settings,
-                semantic_evaluator=semantic_evaluator,
-                config=config,
-                project=project,
-                phase=phase,
-                override_ids=override_ids,
-            )
-            reverse_future = pool.submit(
-                _check_backtranslations,
-                segments,
-                high_risk_ids,
-                settings=settings,
-                reverse_fn=reverse_fn,
-                source_language=source_language,
-                target_language=target_language,
-                config=config,
-                project=project,
-                phase=phase,
-                override_ids=override_ids,
-            )
-            try:
-                eval_issues, semantic_checked = judge_future.result()
-                reverse_issues, reverse_checked = reverse_future.result()
-            except BaseException:
-                judge_future.cancel()
-                reverse_future.cancel()
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise
+        tasks = [
+            lambda: _evaluate_candidates(
+                segments, high_risk_ids, settings=settings, semantic_evaluator=semantic_evaluator,
+                config=config, project=project, phase=phase, override_ids=override_ids,
+            ),
+            lambda: _check_backtranslations(
+                segments, high_risk_ids, settings=settings, reverse_fn=reverse_fn,
+                source_language=source_language, target_language=target_language,
+                config=config, project=project, phase=phase, override_ids=override_ids,
+            ),
+        ]
+        (eval_issues, semantic_checked), (reverse_issues, reverse_checked) = run_bounded(
+            lambda fn: fn(), tasks, max_workers=2,
+        )
         issues.extend(eval_issues)
         issues.extend(reverse_issues)
     elif has_judge:

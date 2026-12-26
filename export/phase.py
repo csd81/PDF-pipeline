@@ -1,36 +1,60 @@
 """Stage 3 phase: multi-format export, QA validation, and atomic release."""
 from __future__ import annotations
 
-from pipeline.page_gate import PageReport, apply_page_gate
-from pipeline.phase_contract import PhaseRequest, PhaseResult
-from pipeline.phase_helpers import (
-    commit_phase_result,
-    committed_artifact_path,
-    gate_path_for,
-    require_upstream,
-    resolve_document_model_path,
-    resolve_translation_path,
-    staging_phase_dir,
+from pipeline.state import (
+    PhaseRequest, PhaseResult, commit_phase_result, committed_artifact_path,
+    require_upstream, resolve_document_model_path, resolve_translation_path, staging_phase_dir,
     upstream_failed_result,
 )
 from . import assembler, markdown_export, validator
 
-from . import contracts
+
+def _upstream_failure(request: PhaseRequest, cfg: dict):
+    for upstream in ("ingest", "translate"):
+        _, up_err = require_upstream(request.project, upstream)
+        if up_err:
+            return upstream_failed_result(
+                phase=ExportPhase.phase, project=request.project,
+                issues=up_err, config=cfg,
+            )
+    return None
+
+
+def _phase_inputs(request: PhaseRequest, s1_dir, s2_dir) -> dict:
+    inputs = {
+        "document_model": resolve_document_model_path(request.project, ingest_dir=s1_dir),
+        "translation": resolve_translation_path(request.project, translate_dir=s2_dir),
+    }
+    figures_path = s2_dir / "figures.json"
+    if figures_path.is_file():
+        inputs["figures"] = figures_path
+    return inputs
+
+
+def _collect_outputs(build_res: dict, md_res: dict) -> dict:
+    outputs = {"target_document": build_res["path"]}
+    docx_path = build_res.get("docx_path")
+    if docx_path is not None and docx_path.is_file():
+        outputs["target_docx"] = docx_path
+    for key, asset_path in build_res.get("asset_paths", []):
+        outputs[key] = asset_path
+    for key in ("source_md", "target_md"):
+        value = md_res.get(key)
+        if value is not None and getattr(value, "is_file", lambda: False)():
+            outputs[key] = value
+    for key, asset_path in md_res.get("asset_paths", []):
+        outputs[key] = asset_path
+    return outputs
 
 
 class ExportPhase:
-    phase = contracts.PHASE
+    phase = "export"
 
     def run(self, request: PhaseRequest) -> PhaseResult:
-        gp = gate_path_for(request)
         cfg = dict(request.config)
-        for upstream in ("ingest", "translate"):
-            _, up_err = require_upstream(request.project, gp, upstream)
-            if up_err:
-                return upstream_failed_result(
-                    phase=self.phase, project=request.project, gate_path=gp,
-                    issues=up_err, config=cfg,
-                )
+        failure = _upstream_failure(request, cfg)
+        if failure is not None:
+            return failure
 
         s1_dir = committed_artifact_path(request.project, "ingest")
         s2_dir = committed_artifact_path(request.project, "translate")
@@ -50,59 +74,18 @@ class ExportPhase:
         outputs: dict = {}
         detail: dict = {}
         if res.get("passed"):
-            outputs["target_document"] = build_res["path"]
-            if build_res.get("docx_path") is not None and build_res["docx_path"].is_file():
-                outputs["target_docx"] = build_res["docx_path"]
-            if build_res.get("tex_path") is not None and build_res["tex_path"].is_file():
-                outputs["target_tex"] = build_res["tex_path"]
-            if (
-                build_res.get("pdf_status") == "published"
-                and build_res.get("pdf_path") is not None
-                and build_res["pdf_path"].is_file()
-            ):
-                outputs["target_pdf"] = build_res["pdf_path"]
-            for key, asset_path in build_res.get("asset_paths", []):
-                outputs[key] = asset_path
-            for key in ("source_md", "target_md"):
-                value = md_res.get(key)
-                if value is not None and getattr(value, "is_file", lambda: False)():
-                    outputs[key] = value
-            for key, asset_path in md_res.get("asset_paths", []):
-                outputs[key] = asset_path
-
+            outputs = _collect_outputs(build_res, md_res)
             target_pages = build_res.get("doc", {}).get("pages", [])
-            expected_pages = [p["page"] for p in target_pages]
-            reports = [
-                PageReport.evaluate(
-                    self.phase, p["page"],
-                    validator.validate_page(res, p),
-                    validator.evaluate_page(res, p),
-                )
-                for p in target_pages
-            ]
-            v = apply_page_gate(staged, self.phase, reports, expected_pages, v, outputs)
             detail = {
-                "pdf_status": build_res.get("pdf_status"),
-                "pdf_mode": build_res.get("pdf_mode"),
-                "expansion_ratio": build_res.get("expansion", {}).get("document_ratio"),
                 "object_count": sum(len(p.get("objects", [])) for p in target_pages),
             }
-
-        inputs = {
-            "document_model": resolve_document_model_path(request.project, ingest_dir=s1_dir),
-            "translation": resolve_translation_path(request.project, translate_dir=s2_dir),
-        }
-        figures_path = s2_dir / "figures.json"
-        if figures_path.is_file():
-            inputs["figures"] = figures_path
 
         return commit_phase_result(
             phase=self.phase,
             project=request.project,
-            gate_path=gp,
             validator_report=v,
             qa_report=q,
-            inputs=inputs,
+            inputs=_phase_inputs(request, s1_dir, s2_dir),
             outputs=outputs,
             staged_dir=staged,
             config=cfg,

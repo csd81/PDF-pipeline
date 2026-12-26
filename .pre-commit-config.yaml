@@ -1,0 +1,48 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.8.4
+    hooks:
+      - id: ruff
+        args: [--fix, --exit-non-zero-on-fix]
+
+  - repo: local
+    hooks:
+      - id: vulture
+        name: Vulture dead-code check
+        entry: vulture
+        language: system
+        args: [".", "--exclude", "tests", "--min-confidence", "80"]
+        pass_filenames: false
+        types: [python]
+
+      - id: max-file-lines
+        name: Block Python files over 350 lines
+        entry: python3
+        language: system
+        args:
+          - -c
+          - |
+            import sys
+            bad = [f for f in sys.argv[1:] if sum(1 for _ in open(f, encoding="utf-8")) > 350]
+            if bad:
+                print("Files >350 LOC: " + ", ".join(bad))
+                sys.exit(1)
+        types: [python]
+
+      - id: warn-diff-bloat
+        name: Warn if commit adds >150 net lines
+        entry: python3
+        language: system
+        args:
+          - -c
+          - |
+            import subprocess
+            out = subprocess.check_output(["git", "diff", "--cached", "--numstat"]).decode()
+            net = sum(
+                int(a) - int(d)
+                for a, d, _ in (line.split("\t") for line in out.splitlines())
+                if a.isdigit() and d.isdigit()
+            )
+            print(f"WARNING: Net LOC change is {net:+d} lines (>150)" if net > 150 else f"Net LOC change: {net:+d}")
+        pass_filenames: false
+        verbose: true

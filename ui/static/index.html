@@ -163,7 +163,7 @@
       <button id="openProjectBtn" title="Open an existing project folder">Open Project</button>
       <button id="uploadBtn" class="primary" title="Drop or select .pdf/.md/.docx/.txt files; with a project open, added files merge into it">+ Drop / Upload File(s)</button>
       <button id="exportBtn" title="Export resolved segments to decisions.json">Export decisions.json</button>
-      <button id="finalizeBtn" class="primary" title="Lock approved segments into central KB and export target.docx / target.md / target.pdf / TSV">Finalize &amp; Export</button>
+      <button id="finalizeBtn" class="primary" title="Lock approved segments into central KB and export target.docx / target.md / TSV">Finalize &amp; Export</button>
       <button id="closeProjectBtn" title="Save pending changes and close the active project">Save &amp; Close Project</button>
     </div>
   </header>
@@ -678,7 +678,7 @@ function renderExportBanner(data) {
   const banner = document.getElementById("exportBanner");
   const summary = document.getElementById("exportSummary");
   const links = document.getElementById("exportLinks");
-  summary.textContent = `Exported (${data.mode}) · ${data.approved_segments ?? data.locked_examples ?? 0} approved segment(s):`;
+  summary.textContent = `Exported (${data.mode}) · ${data.approved_segments ?? 0} approved segment(s):`;
   links.innerHTML = (data.files || []).map((f) =>
     `<a href="${esc(f.url)}" download="${esc(f.name)}" class="pill ok" style="text-decoration:none">${esc(f.name)} (${Math.max(1, Math.round((f.size || 0) / 1024))} KB)</a>`
   ).join("");

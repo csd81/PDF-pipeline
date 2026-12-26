@@ -4,11 +4,11 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-MD_MARK = re.compile(r"@(\d+)@")
+from babel.numbers import NumberFormatError, parse_decimal
 
 NUMBER_CITATION = re.compile(r"\[\s*\^?\d+(?:\s*[,;–—−-]\s*\^?\d+)*\s*\]")
 NUMBER_EN = re.compile(
@@ -23,7 +23,6 @@ NUMBER_HU = re.compile(
     r"|\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?)"
     r"(?P<percent>[   ]*%)?"
 )
-_HU_SPACES = re.compile(r"[   ]")
 
 EN_NUMBER_WORDS: dict[str, str] = {
     "one": "1",
@@ -54,20 +53,58 @@ HU_NUMBER_WORDS: dict[str, str] = {
 _YEAR_RE = re.compile(r"(?:1[89]|20)\d{2}")
 
 
-def _auto_canonical_spelling(text: str) -> str:
-    cleaned = re.sub(r"(?<=\d)[   ](?=\d{3}(?!\d))", "", text)
-    if "," in cleaned and "." in cleaned:
-        last = max(cleaned.rfind(","), cleaned.rfind("."))
-        return re.sub(r"[.,]", "", cleaned[:last]) + "." + cleaned[last + 1 :]
-    sep = "," if "," in cleaned else ("." if "." in cleaned else None)
-    if not sep:
-        return cleaned
-    parts = cleaned.split(sep)
-    if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3 and parts[0] not in ("", "0")):
-        return "".join(parts)
-    if len(parts) == 2:
-        return parts[0] + "." + parts[1]
-    return "".join(parts)
+def _auto_locale_candidate(cleaned: str) -> tuple[str, str]:
+    compact = cleaned.replace("\u00a0", "")
+    if "," in compact and "." in compact:
+        if compact.rfind(",") > compact.rfind("."):
+            return compact.replace(".", ""), "hu_HU"
+        return compact.replace(",", ""), "en_US"
+    if "," in compact:
+        if re.fullmatch(r"[1-9]\d*(?:,\d{3})+", compact):
+            return compact.replace(",", ""), "en_US"
+        return compact, "hu_HU"
+    if "." in compact:
+        if re.fullmatch(r"[1-9]\d*(?:\.\d{3})+", compact):
+            return compact.replace(".", ""), "en_US"
+        return compact, "en_US"
+    return compact, "en_US"
+
+
+def _locale_candidate(cleaned: str, lang_norm: str) -> tuple[str, str]:
+    if lang_norm == "hu":
+        if "," in cleaned and "." in cleaned:
+            return cleaned.replace(".", "\u00a0"), "hu_HU"
+        if "," not in cleaned and "." in cleaned:
+            if re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3})+", cleaned):
+                return cleaned.replace(".", "\u00a0"), "hu_HU"
+            return cleaned.replace(".", ","), "hu_HU"
+        return cleaned, "hu_HU"
+    if lang_norm == "en":
+        return cleaned.replace("\u00a0", ","), "en_US"
+    return _auto_locale_candidate(cleaned)
+
+
+def _parse_locale_decimal(text: str, lang_norm: str) -> Decimal:
+    """Parse EN/HU/auto numbers (including scientific notation) via babel.numbers."""
+    if "e" in text:
+        mantissa, exp = text.split("e", 1)
+    elif "E" in text:
+        mantissa, exp = text.split("E", 1)
+    else:
+        mantissa, exp = text, ""
+    cleaned = mantissa.replace(" ", "\u00a0").replace("\u202f", "\u00a0")
+    candidate, locale = _locale_candidate(cleaned, lang_norm)
+    try:
+        dec = parse_decimal(candidate, locale=locale, strict=True)
+    except (NumberFormatError, ValueError, InvalidOperation):
+        if lang_norm != "auto":
+            raise InvalidOperation(text) from None
+        candidate, locale = _auto_locale_candidate(cleaned)
+        try:
+            dec = parse_decimal(candidate, locale=locale, strict=True)
+        except (NumberFormatError, ValueError, InvalidOperation):
+            raise InvalidOperation(text) from None
+    return dec * (Decimal(10) ** int(exp)) if exp else dec
 
 
 def numeric__canonical(raw: Any, lang: str = "auto") -> str:
@@ -86,15 +123,8 @@ def numeric__canonical(raw: Any, lang: str = "auto") -> str:
         percent = "%"
         text = text[:-1].strip()
 
-    if lang_norm == "hu":
-        text = _HU_SPACES.sub("", text).replace(",", ".")
-    elif lang_norm == "en":
-        text = text.replace(",", "")
-    else:
-        text = _auto_canonical_spelling(text)
-
     try:
-        canonical = format(Decimal(text).normalize(), "f")
+        canonical = format(_parse_locale_decimal(text, lang_norm).normalize(), "f")
     except InvalidOperation:
         canonical = text
     if canonical in ("0", "-0", "+0"):
@@ -188,21 +218,6 @@ def numeric__equal(
     return bool(numeric__compare(source, target, source_lang=source_lang, target_lang=target_lang)["match"])
 
 
-def md__numbers(s: str) -> Iterator[str]:
-    raw = unicodedata.normalize("NFKC", MD_MARK.sub(" ", s))
-    raw = re.sub(r"(?<=\d)[   ](?=\d{3}(?!\d))", "", raw)
-    for num in re.findall(r"(?:(?<!\w)[+−-])?\d+(?:[.,]\d+)*", raw):
-        prev = None
-        while prev != num:
-            prev = num
-            num = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", num)
-        parts = re.split("[.,]", num)
-        if len(parts) == 2 and (len(parts[1]) != 3 or parts[0].lstrip("+-−") == "0"):
-            num = ".".join(parts)
-        yield num.replace("−", "-")
-
-
-
 def numeric__number_words_count(
     text: Any,
     table: Mapping[str, str],
@@ -225,7 +240,6 @@ __all__ = [
     "NUMBER_CITATION",
     "NUMBER_EN",
     "NUMBER_HU",
-    "md__numbers",
     "numeric__canonical",
     "numeric__compare",
     "numeric__counts",

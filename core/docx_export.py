@@ -1,13 +1,14 @@
-"""Zero-dependency OOXML (.docx) writer for canonical DocumentModel / target_document JSON."""
+"""OOXML (.docx) writer backed by python-docx for canonical DocumentModel / target_document JSON."""
 from __future__ import annotations
 
 import io
 import re
-import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from xml.sax.saxutils import escape
+
+from docx import Document
+from docx.shared import Pt
 
 from core.furniture import is_page_furniture
 from core.io_utils import write_bytes_atomic
@@ -19,98 +20,40 @@ _ILLEGAL_XML_CHARS = re.compile(
 )
 
 
-def _xml_text(value: Any) -> str:
-    cleaned = _ILLEGAL_XML_CHARS.sub("", str(value or ""))
-    return escape(cleaned)
-
-_CONTENT_TYPES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
-</Types>
-"""
-
-_RELS_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-</Relationships>
-"""
-
-_DOC_RELS_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-</Relationships>
-"""
-
-_STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
-    <w:name w:val="Normal"/>
-  </w:style>
-  <w:style w:type="paragraph" w:styleId="Title">
-    <w:name w:val="Title"/>
-    <w:basedOn w:val="Normal"/>
-    <w:rPr><w:b/><w:sz w:val="36"/></w:rPr>
-  </w:style>
-  <w:style w:type="paragraph" w:styleId="Heading1">
-    <w:name w:val="heading 1"/>
-    <w:basedOn w:val="Normal"/>
-    <w:rPr><w:b/><w:sz w:val="28"/></w:rPr>
-  </w:style>
-  <w:style w:type="paragraph" w:styleId="Heading2">
-    <w:name w:val="heading 2"/>
-    <w:basedOn w:val="Normal"/>
-    <w:rPr><w:b/><w:sz w:val="24"/></w:rPr>
-  </w:style>
-  <w:style w:type="paragraph" w:styleId="Heading3">
-    <w:name w:val="heading 3"/>
-    <w:basedOn w:val="Normal"/>
-    <w:rPr><w:b/><w:sz w:val="22"/></w:rPr>
-  </w:style>
-  <w:style w:type="paragraph" w:styleId="Caption">
-    <w:name w:val="caption"/>
-    <w:basedOn w:val="Normal"/>
-    <w:rPr><w:i/><w:sz w:val="18"/></w:rPr>
-  </w:style>
-</w:styles>
-"""
+def _clean_xml(value: Any) -> str:
+    return _ILLEGAL_XML_CHARS.sub("", str(value or ""))
 
 
-def _xml_paragraph(text: str, *, style: str = "") -> str:
-    style_xml = f'<w:pPr><w:pStyle w:val="{_xml_text(style)}"/></w:pPr>' if style else ""
-    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    runs: list[str] = []
+def _add_paragraph(doc: Any, text: str, *, style: str | None = None) -> None:
+    cleaned = _clean_xml(text).replace("\r\n", "\n").replace("\r", "\n")
+    para = doc.add_paragraph(style=style)
+    lines = cleaned.split("\n")
     for idx, line in enumerate(lines):
         if idx > 0:
-            runs.append("<w:r><w:br/></w:r>")
-        runs.append(f'<w:r><w:t xml:space="preserve">{_xml_text(line)}</w:t></w:r>')
-    return f"<w:p>{style_xml}{''.join(runs)}</w:p>"
+            para.add_run().add_break()
+        para.add_run(line)
 
 
-def _xml_table(rows: list[list[str]]) -> str:
+def _add_table(doc: Any, rows: list[list[str]]) -> None:
     if not rows:
-        return ""
+        return
     width = max(len(r) for r in rows)
-    tr_xml: list[str] = []
-    for row in rows:
+    table = doc.add_table(rows=len(rows), cols=width)
+    try:
+        table.style = "Table Grid"
+    except KeyError:
+        pass
+    for r_idx, row in enumerate(rows):
         padded = list(row) + [""] * (width - len(row))
-        cells = "".join(f"<w:tc>{_xml_paragraph(str(cell))}</w:tc>" for cell in padded)
-        tr_xml.append(f"<w:tr>{cells}</w:tr>")
-    return (
-        "<w:tbl>"
-        '<w:tblPr><w:tblBorders>'
-        '<w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
-        '<w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
-        '<w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
-        '<w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
-        '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
-        '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
-        "</w:tblBorders></w:tblPr>"
-        + "".join(tr_xml)
-        + "</w:tbl>"
-    )
+        for c_idx, cell_val in enumerate(padded):
+            cell = table.cell(r_idx, c_idx)
+            cell.text = ""
+            para = cell.paragraphs[0]
+            lines = _clean_xml(cell_val).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            for l_idx, line in enumerate(lines):
+                if l_idx > 0:
+                    para.add_run().add_break()
+                para.add_run(line)
 
 
 def render_docx_bytes(
@@ -119,7 +62,10 @@ def render_docx_bytes(
     text_key: str = "target_text",
 ) -> bytes:
     """Serialize a canonical DocumentModel / target_document dict to .docx bytes."""
-    body_parts: list[str] = []
+    docx_doc = Document()
+    if "Caption" in docx_doc.styles:
+        docx_doc.styles["Caption"].font.italic = True
+        docx_doc.styles["Caption"].font.size = Pt(9)
     notes: list[str] = []
 
     for page in doc.get("pages") or ():
@@ -136,47 +82,35 @@ def render_docx_bytes(
                 else table_rows(obj)
             )
             if group == "table" and has_table_cells(rows):
-                body_parts.append(_xml_table(rows))
+                _add_table(docx_doc, rows)
                 continue
             text = str(obj.get(text_key) or obj.get("text") or "").strip()
             if not text:
                 continue
             if kind == "title":
-                body_parts.append(_xml_paragraph(text, style="Title"))
+                _add_paragraph(docx_doc, text, style="Title")
             elif group == "heading":
                 if kind in {"heading3", "heading4", "heading5", "heading6"}:
-                    style = "Heading3"
+                    style = "Heading 3"
                 elif kind in {"section", "heading2"}:
-                    style = "Heading2"
+                    style = "Heading 2"
                 else:
-                    style = "Heading1"
-                body_parts.append(_xml_paragraph(text, style=style))
+                    style = "Heading 1"
+                _add_paragraph(docx_doc, text, style=style)
             elif group == "caption":
-                body_parts.append(_xml_paragraph(text, style="Caption"))
+                _add_paragraph(docx_doc, text, style="Caption")
             elif group == "note":
                 notes.append(text)
             else:
-                body_parts.append(_xml_paragraph(text))
+                _add_paragraph(docx_doc, text)
 
     if notes:
-        body_parts.append(_xml_paragraph("Notes", style="Heading1"))
+        _add_paragraph(docx_doc, "Notes", style="Heading 1")
         for idx, note in enumerate(notes, start=1):
-            body_parts.append(_xml_paragraph(f"[{idx}] {note}"))
-
-    doc_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-        f"<w:body>{''.join(body_parts)}<w:sectPr/></w:body>"
-        "</w:document>"
-    )
+            _add_paragraph(docx_doc, f"[{idx}] {note}")
 
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", _CONTENT_TYPES_XML)
-        zf.writestr("_rels/.rels", _RELS_XML)
-        zf.writestr("word/_rels/document.xml.rels", _DOC_RELS_XML)
-        zf.writestr("word/styles.xml", _STYLES_XML)
-        zf.writestr("word/document.xml", doc_xml)
+    docx_doc.save(buf)
     return buf.getvalue()
 
 

@@ -5,11 +5,10 @@ import re
 from collections.abc import Sequence
 from functools import lru_cache
 
-from quality.models import Category, Detector, QualityIssue, Severity
+from quality.checks import Category, Detector, QualityIssue, Severity
 from quality.math_validation import mask_math_spans
 from core.text_utils import fold_accents
 from quality.morphology import (
-    DeterministicHungarianAnalyzer,
     MorphologicalAnalyzer,
     MorphologicalToken,
     NullMorphologicalAnalyzer,
@@ -18,13 +17,7 @@ from quality.morphology import (
     is_keep_english_inflection as _is_keep_english_inflection,
 )
 from quality.terminology_kb import (
-    AcceptedVariantEntry,
-    DomainRuleEntry,
-    FalseFriendEntry,
-    DntRuleEntry,
-    GlossaryEntry,
     KeepEnglishEntry,
-    StyleRuleEntry,
     TerminologyKnowledgeBase,
 )
 
@@ -257,78 +250,47 @@ class TerminologyValidator:
             return contextual
         return fallback if fallback is not None else default_hu
 
-    def validate_segment(
-        self,
-        segment_id: str,
-        source_text: str,
-        target_text: str,
-        *,
-        document_revision: str | None = None,
-    ) -> tuple[QualityIssue, ...]:
+    def _check_false_friends(
+        self, segment_id: str, source_text: str, source_lower: str,
+        target_text: str, target_tokens: Sequence[MorphologicalToken],
+        document_revision: str | None,
+    ) -> list[QualityIssue]:
         issues: list[QualityIssue] = []
-        source_lower = source_text.lower()
-        target_tokens = self._analyzer.analyze(target_text)
-        if self._require_morphology and not self._analyzer.available:
-            issues.append(
-                QualityIssue(
-                    segment_id=segment_id,
-                    category=Category.TERMINOLOGY,
-                    subtype="morphology_backend_unavailable",
-                    severity=Severity.MAJOR,
-                    detector=Detector.DETERMINISTIC_RULE,
-                    source_span="",
-                    target_span="",
-                    explanation="Required Hungarian morphological backend is unavailable.",
-                    rule_id="TERM_MORPH_UNAVAILABLE",
-                    document_revision=document_revision,
-                    is_hard_gate=True,
-                    is_repairable=False,
-                )
-            )
-            return tuple(issues)
-
-        # Stage 1 (contextual pre-check): high-precision false friends first.
-        for false_friend in self._kb.false_friends:
-            if false_friend.domain not in {"general", self._domain}:
+        for ff in self._kb.false_friends:
+            if ff.domain not in {"general", self._domain}:
                 continue
-            source_span = _find_english_term_span(source_text, false_friend.source_term)
+            source_span = _find_english_term_span(source_text, ff.source_term)
             if source_span is None or not _context_matches(
-                source_lower, false_friend.context_keywords, term_span=source_span
+                source_lower, ff.context_keywords, term_span=source_span
             ):
                 continue
-            target_span = _find_exact_phrase_span(
-                target_text, false_friend.forbidden_hu
-            )
+            target_span = _find_exact_phrase_span(target_text, ff.forbidden_hu)
             if target_span is None and self._analyzer.available:
                 target_span = _find_lemma_sequence_span(
-                    target_tokens, self._lemmas_for(false_friend.forbidden_hu)
+                    target_tokens, self._lemmas_for(ff.forbidden_hu)
                 )
             if target_span is not None:
-                issues.append(
-                    QualityIssue(
-                        segment_id=segment_id,
-                        category=Category.TERMINOLOGY,
-                        subtype="false_friend",
-                        severity=Severity.MAJOR,
-                        detector=Detector.MORPHOLOGICAL_VALIDATOR,
-                        source_span=source_text[source_span[0] : source_span[1]],
-                        target_span=target_text[target_span[0] : target_span[1]],
-                        source_char_span=source_span,
-                        target_char_span=target_span,
-                        explanation=(
-                            f"False friend '{false_friend.forbidden_hu}' used for "
-                            f"'{false_friend.source_term}' in domain '{self._domain}'."
-                        ),
-                        suggested_fix=false_friend.preferred_hu,
-                        confidence=0.98,
-                        rule_id="TERM_FALSE_FRIEND",
-                        document_revision=document_revision,
-                        is_hard_gate=False,
-                        is_repairable=True,
-                    )
-                )
+                issues.append(QualityIssue(
+                    segment_id=segment_id, category=Category.TERMINOLOGY, subtype="false_friend",
+                    severity=Severity.MAJOR, detector=Detector.MORPHOLOGICAL_VALIDATOR,
+                    source_span=source_text[source_span[0] : source_span[1]],
+                    target_span=target_text[target_span[0] : target_span[1]],
+                    source_char_span=source_span, target_char_span=target_span,
+                    explanation=(
+                        f"False friend '{ff.forbidden_hu}' used for "
+                        f"'{ff.source_term}' in domain '{self._domain}'."
+                    ),
+                    suggested_fix=ff.preferred_hu, confidence=0.98,
+                    rule_id="TERM_FALSE_FRIEND", document_revision=document_revision,
+                ))
+        return issues
 
-        # Stages 2 -> 3 -> 4 -> 5: glossary compliance.
+    def _check_glossary(
+        self, segment_id: str, source_text: str, source_lower: str,
+        target_text: str, target_tokens: Sequence[MorphologicalToken],
+        document_revision: str | None,
+    ) -> list[QualityIssue]:
+        issues: list[QualityIssue] = []
         for entry in self._kb.glossary:
             if entry.domain not in {"general", self._domain}:
                 continue
@@ -341,56 +303,36 @@ class TerminologyValidator:
             if _find_exact_phrase_span(target_text, expected_hu) is not None:
                 continue
             variants = self._variants_by_source.get(entry.source_term.lower(), ())
-            if any(
-                _find_exact_phrase_span(target_text, variant) is not None
-                for variant in variants
+            if any(_find_exact_phrase_span(target_text, v) is not None for v in variants):
+                continue
+            keep_en = self._keep_en_by_term.get(entry.source_term.lower())
+            if keep_en is not None and _matches_keep_english(target_text, target_tokens, keep_en):
+                continue
+            if self._analyzer.available and (
+                _find_lemma_sequence_span(target_tokens, self._lemmas_for(expected_hu)) is not None
+                or any(_find_lemma_sequence_span(target_tokens, self._lemmas_for(v)) is not None for v in variants)
             ):
                 continue
-            keep_english = self._keep_en_by_term.get(entry.source_term.lower())
-            if keep_english is not None and _matches_keep_english(
-                target_text, target_tokens, keep_english
-            ):
-                continue
-            if self._analyzer.available:
-                if (
-                    _find_lemma_sequence_span(
-                        target_tokens, self._lemmas_for(expected_hu)
-                    )
-                    is not None
-                ):
-                    continue
-                if any(
-                    _find_lemma_sequence_span(target_tokens, self._lemmas_for(variant))
-                    is not None
-                    for variant in variants
-                ):
-                    continue
-            issues.append(
-                QualityIssue(
-                    segment_id=segment_id,
-                    category=Category.TERMINOLOGY,
-                    subtype="incorrect_domain_term",
-                    severity=Severity.MAJOR,
-                    detector=Detector.MORPHOLOGICAL_VALIDATOR,
-                    source_span=source_text[source_span[0] : source_span[1]],
-                    target_span="",
-                    source_char_span=source_span,
-                    target_char_span=None,
-                    explanation=(
-                        f"Expected Hungarian term '{expected_hu}' for "
-                        f"'{entry.source_term}' was not found "
-                        f"(morphological_backend={self._analyzer.available})."
-                    ),
-                    suggested_fix=expected_hu,
-                    confidence=0.95 if self._analyzer.available else 0.70,
-                    rule_id="TERM_GLOSSARY_MISS",
-                    document_revision=document_revision,
-                    is_hard_gate=False,
-                    is_repairable=True,
-                )
-            )
+            issues.append(QualityIssue(
+                segment_id=segment_id, category=Category.TERMINOLOGY, subtype="incorrect_domain_term",
+                severity=Severity.MAJOR, detector=Detector.MORPHOLOGICAL_VALIDATOR,
+                source_span=source_text[source_span[0] : source_span[1]], target_span="",
+                source_char_span=source_span,
+                explanation=(
+                    f"Expected Hungarian term '{expected_hu}' for '{entry.source_term}' "
+                    f"was not found (morphological_backend={self._analyzer.available})."
+                ),
+                suggested_fix=expected_hu,
+                confidence=0.95 if self._analyzer.available else 0.70,
+                rule_id="TERM_GLOSSARY_MISS", document_revision=document_revision,
+            ))
+        return issues
 
-        # Stage 6: DNT rules (term preservation, hyphenation, and a/az article).
+    def _check_dnt_rules(
+        self, segment_id: str, source_text: str, target_text: str,
+        target_tokens: Sequence[MorphologicalToken], document_revision: str | None,
+    ) -> list[QualityIssue]:
+        issues: list[QualityIssue] = []
         for dnt in self._kb.dnt_rules:
             if dnt.domain not in {"general", self._domain}:
                 continue
@@ -399,166 +341,126 @@ class TerminologyValidator:
                 continue
             matches = _find_dnt_target_matches(target_text, target_tokens, dnt.src_pattern)
             if not matches:
-                issues.append(
-                    QualityIssue(
-                        segment_id=segment_id,
-                        category=Category.TERMINOLOGY,
-                        subtype="dnt_violation",
-                        severity=Severity.MAJOR,
-                        detector=Detector.DETERMINISTIC_RULE,
-                        source_span=source_text[source_span[0] : source_span[1]],
-                        target_span="",
-                        source_char_span=source_span,
-                        target_char_span=None,
-                        explanation=(
-                            f"Do-Not-Translate term '{dnt.src_pattern}' must remain "
-                            f"untranslated in domain '{self._domain}'."
-                        ),
-                        suggested_fix=dnt.src_pattern,
-                        confidence=0.95,
-                        rule_id="TERM_DNT_VIOLATION",
-                        document_revision=document_revision,
-                        is_hard_gate=False,
-                        is_repairable=True,
-                    )
-                )
+                issues.append(QualityIssue(
+                    segment_id=segment_id, category=Category.TERMINOLOGY, subtype="dnt_violation",
+                    severity=Severity.MAJOR, detector=Detector.DETERMINISTIC_RULE,
+                    source_span=source_text[source_span[0] : source_span[1]], target_span="",
+                    source_char_span=source_span,
+                    explanation=f"Do-Not-Translate term '{dnt.src_pattern}' must remain untranslated in domain '{self._domain}'.",
+                    suggested_fix=dnt.src_pattern, confidence=0.95,
+                    rule_id="TERM_DNT_VIOLATION", document_revision=document_revision,
+                ))
                 continue
             term_len = len(dnt.src_pattern)
             for tgt_span, missing_hyphen in matches:
                 surface = target_text[tgt_span[0] : tgt_span[1]]
                 if dnt.hyphenate_suffix and missing_hyphen and len(surface) > term_len:
                     fixed = f"{surface[:term_len]}-{surface[term_len:]}"
-                    issues.append(
-                        QualityIssue(
-                            segment_id=segment_id,
-                            category=Category.TERMINOLOGY,
-                            subtype="dnt_hyphen_missing",
-                            severity=Severity.MINOR,
-                            detector=Detector.MORPHOLOGICAL_VALIDATOR,
-                            source_span=source_text[source_span[0] : source_span[1]],
-                            target_span=surface,
-                            source_char_span=source_span,
-                            target_char_span=tgt_span,
-                            explanation=(
-                                f"DNT term '{dnt.src_pattern}' requires a hyphen before "
-                                f"Hungarian suffixes (use '{fixed}')."
-                            ),
-                            suggested_fix=fixed,
-                            confidence=0.92,
-                            rule_id="TERM_DNT_HYPHEN_MISSING",
-                            document_revision=document_revision,
-                            is_hard_gate=False,
-                            is_repairable=True,
-                        )
-                    )
+                    issues.append(QualityIssue(
+                        segment_id=segment_id, category=Category.TERMINOLOGY, subtype="dnt_hyphen_missing",
+                        severity=Severity.MINOR, detector=Detector.MORPHOLOGICAL_VALIDATOR,
+                        source_span=source_text[source_span[0] : source_span[1]], target_span=surface,
+                        source_char_span=source_span, target_char_span=tgt_span,
+                        explanation=f"DNT term '{dnt.src_pattern}' requires a hyphen before Hungarian suffixes (use '{fixed}').",
+                        suggested_fix=fixed, confidence=0.92,
+                        rule_id="TERM_DNT_HYPHEN_MISSING", document_revision=document_revision,
+                    ))
                 if dnt.article in {"a", "az"}:
                     prefix_match = _ARTICLE_BEFORE_RE.search(target_text[: tgt_span[0]])
-                    if prefix_match is not None:
+                    if prefix_match is not None and prefix_match.group(1).lower() != dnt.article:
                         actual_art = prefix_match.group(1)
-                        if actual_art.lower() != dnt.article:
-                            expected_art = (
-                                dnt.article.capitalize()
-                                if actual_art[0].isupper()
-                                else dnt.article
-                            )
-                            issues.append(
-                                QualityIssue(
-                                    segment_id=segment_id,
-                                    category=Category.LINGUISTIC,
-                                    subtype="dnt_article_mismatch",
-                                    severity=Severity.MINOR,
-                                    detector=Detector.DETERMINISTIC_RULE,
-                                    source_span=source_text[source_span[0] : source_span[1]],
-                                    target_span=target_text[prefix_match.start(1) : tgt_span[1]],
-                                    source_char_span=source_span,
-                                    target_char_span=(prefix_match.start(1), tgt_span[1]),
-                                    explanation=(
-                                        f"Use article '{expected_art}' (not '{actual_art}') "
-                                        f"before '{dnt.src_pattern}'."
-                                    ),
-                                    suggested_fix=f"{expected_art} {surface}",
-                                    confidence=0.95,
-                                    rule_id="TERM_DNT_ARTICLE_MISMATCH",
-                                    document_revision=document_revision,
-                                    is_hard_gate=False,
-                                    is_repairable=True,
-                                )
-                            )
+                        expected_art = dnt.article.capitalize() if actual_art[0].isupper() else dnt.article
+                        issues.append(QualityIssue(
+                            segment_id=segment_id, category=Category.LINGUISTIC, subtype="dnt_article_mismatch",
+                            severity=Severity.MINOR, detector=Detector.DETERMINISTIC_RULE,
+                            source_span=source_text[source_span[0] : source_span[1]],
+                            target_span=target_text[prefix_match.start(1) : tgt_span[1]],
+                            source_char_span=source_span, target_char_span=(prefix_match.start(1), tgt_span[1]),
+                            explanation=f"Use article '{expected_art}' (not '{actual_art}') before '{dnt.src_pattern}'.",
+                            suggested_fix=f"{expected_art} {surface}", confidence=0.95,
+                            rule_id="TERM_DNT_ARTICLE_MISMATCH", document_revision=document_revision,
+                        ))
+        return issues
 
-        # Stage 7: Learned style / calque rules (optional trigger, regex or lemma match).
-        if self._kb.style_rules:
-            masked_target = mask_math_spans(target_text)
-            masked_tokens: tuple[MorphologicalToken, ...] | None = None
-            for style_rule in self._kb.style_rules:
-                if style_rule.domain not in {"general", self._domain}:
+    def _check_style_rules(
+        self, segment_id: str, source_text: str, target_text: str,
+        document_revision: str | None,
+    ) -> list[QualityIssue]:
+        if not self._kb.style_rules:
+            return []
+        issues: list[QualityIssue] = []
+        masked_target = mask_math_spans(target_text)
+        masked_tokens: tuple[MorphologicalToken, ...] | None = None
+        for style_rule in self._kb.style_rules:
+            if style_rule.domain not in {"general", self._domain}:
+                continue
+            if style_rule.trigger_pattern:
+                source_span = _find_exact_phrase_span(source_text, style_rule.trigger_pattern)
+                if source_span is None:
                     continue
-                if style_rule.trigger_pattern:
-                    source_span = _find_exact_phrase_span(source_text, style_rule.trigger_pattern)
-                    if source_span is None:
-                        continue
-                    src_span_text = source_text[source_span[0] : source_span[1]]
-                else:
-                    source_span = None
-                    src_span_text = ""
-                if style_rule.is_regex:
-                    compiled = _compiled_style_regex(style_rule.bad_pattern)
-                    if compiled is None:
-                        continue
-                    match = compiled.search(masked_target)
-                    target_span = (match.start(), match.end()) if match is not None else None
-                else:
-                    target_span = _find_exact_phrase_span(masked_target, style_rule.bad_pattern)
-                    if target_span is None and self._analyzer.available:
-                        if masked_tokens is None:
-                            masked_tokens = self._analyzer.analyze(masked_target)
-                        target_span = _find_lemma_sequence_span(
-                            masked_tokens,
-                            self._lemmas_for(style_rule.bad_pattern),
-                        )
-                if target_span is None:
-                    continue
-                explanation = (
-                    f"Avoid '{style_rule.bad_pattern}' for '{style_rule.trigger_pattern}'; "
-                    f"prefer '{style_rule.preferred_pattern}'."
-                    if style_rule.trigger_pattern
-                    else f"Avoid '{style_rule.bad_pattern}'; prefer '{style_rule.preferred_pattern}'."
-                )
-                issues.append(
-                    QualityIssue(
-                        segment_id=segment_id,
-                        category=Category.STYLE,
-                        subtype="style_rule_violation",
-                        severity=Severity.MINOR,
-                        detector=Detector.DETERMINISTIC_RULE,
-                        source_span=src_span_text,
-                        target_span=target_text[target_span[0] : target_span[1]],
-                        source_char_span=source_span,
-                        target_char_span=target_span,
-                        explanation=explanation,
-                        suggested_fix=style_rule.preferred_pattern,
-                        confidence=0.90,
-                        rule_id="STYLE_RULE_VIOLATION",
-                        document_revision=document_revision,
-                        is_hard_gate=False,
-                        is_repairable=True,
+                src_span_text = source_text[source_span[0] : source_span[1]]
+            else:
+                source_span, src_span_text = None, ""
+            if style_rule.is_regex:
+                compiled = _compiled_style_regex(style_rule.bad_pattern)
+                match = compiled.search(masked_target) if compiled is not None else None
+                target_span = (match.start(), match.end()) if match is not None else None
+            else:
+                target_span = _find_exact_phrase_span(masked_target, style_rule.bad_pattern)
+                if target_span is None and self._analyzer.available:
+                    if masked_tokens is None:
+                        masked_tokens = self._analyzer.analyze(masked_target)
+                    target_span = _find_lemma_sequence_span(
+                        masked_tokens, self._lemmas_for(style_rule.bad_pattern)
                     )
-                )
-        return tuple(issues)
+            if target_span is None:
+                continue
+            explanation = (
+                f"Avoid '{style_rule.bad_pattern}' for '{style_rule.trigger_pattern}'; prefer '{style_rule.preferred_pattern}'."
+                if style_rule.trigger_pattern
+                else f"Avoid '{style_rule.bad_pattern}'; prefer '{style_rule.preferred_pattern}'."
+            )
+            issues.append(QualityIssue(
+                segment_id=segment_id, category=Category.STYLE, subtype="style_rule_violation",
+                severity=Severity.MINOR, detector=Detector.DETERMINISTIC_RULE,
+                source_span=src_span_text, target_span=target_text[target_span[0] : target_span[1]],
+                source_char_span=source_span, target_char_span=target_span,
+                explanation=explanation, suggested_fix=style_rule.preferred_pattern,
+                confidence=0.90, rule_id="STYLE_RULE_VIOLATION", document_revision=document_revision,
+            ))
+        return issues
+
+    def validate_segment(
+        self,
+        segment_id: str,
+        source_text: str,
+        target_text: str,
+        *,
+        document_revision: str | None = None,
+    ) -> tuple[QualityIssue, ...]:
+        source_lower = source_text.lower()
+        target_tokens = self._analyzer.analyze(target_text)
+        if self._require_morphology and not self._analyzer.available:
+            return (
+                QualityIssue(
+                    segment_id=segment_id, category=Category.TERMINOLOGY,
+                    subtype="morphology_backend_unavailable",
+                    severity=Severity.MAJOR, detector=Detector.DETERMINISTIC_RULE,
+                    source_span="", target_span="",
+                    explanation="Required Hungarian morphological backend is unavailable.",
+                    rule_id="TERM_MORPH_UNAVAILABLE", document_revision=document_revision,
+                    is_hard_gate=True, is_repairable=False,
+                ),
+            )
+        return tuple([
+            *self._check_false_friends(segment_id, source_text, source_lower, target_text, target_tokens, document_revision),
+            *self._check_glossary(segment_id, source_text, source_lower, target_text, target_tokens, document_revision),
+            *self._check_dnt_rules(segment_id, source_text, target_text, target_tokens, document_revision),
+            *self._check_style_rules(segment_id, source_text, target_text, document_revision),
+        ])
 
 
 __all__ = [
-    "AcceptedVariantEntry",
-    "DntRuleEntry",
-    "DeterministicHungarianAnalyzer",
-    "DomainRuleEntry",
-    "FalseFriendEntry",
-    "GlossaryEntry",
-    "KeepEnglishEntry",
-    "StyleRuleEntry",
-    "MorphologicalAnalyzer",
-    "MorphologicalToken",
-    "NullMorphologicalAnalyzer",
-    "TerminologyKnowledgeBase",
     "TerminologyValidator",
     "_english_term_variants",
     "_find_english_term_span",

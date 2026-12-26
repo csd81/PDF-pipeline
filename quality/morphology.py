@@ -1,9 +1,12 @@
-"""Hungarian morphological analyzer protocol and deterministic suffix fallback."""
+"""Hungarian morphological analyzer protocol and Snowball-backed analyzer."""
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass
 from typing import Protocol
+
+import snowballstemmer
 
 _WORD_RE = re.compile(r"[0-9A-Za-zÁÉÍÓÖŐÚÜŰáéíóöőúüű\-]+")
 _ALPHA_NUM_WORD_RE = re.compile(r"[0-9A-Za-zÁÉÍÓÖŐÚÜŰáéíóöőúüű]+")
@@ -47,17 +50,6 @@ class NullMorphologicalAnalyzer:
         )
 
 
-# Assimilated instrumental endings whose stem-final digraph must be restored.
-_SUFFIX_REWRITES: tuple[tuple[str, str], ...] = (
-    ("nnyel", "ny"),
-    ("ggyel", "gy"),
-    ("sszal", "sz"),
-    ("sszel", "sz"),
-    ("ccsal", "cs"),
-    ("ccsel", "cs"),
-)
-
-# Ordered longest-first at import time; suffix chains may require several passes.
 _HUNGARIAN_SUFFIXES: tuple[str, ...] = tuple(
     sorted(
         {
@@ -83,62 +75,16 @@ _HUNGARIAN_SUFFIXES: tuple[str, ...] = tuple(
     )
 )
 
-_MIN_STEM_LENGTH = 2
 _MAX_SUFFIX_PASSES = 6
-_FINAL_VOWEL_RESTORE = {"á": "a", "é": "e"}
-_KEEP_FINAL_LONG_VOWEL = frozenset({
-    "alá", "elé", "felé", "köré", "mellé", "mögé", "fölé", "elébe",
-})
-# Single-letter vowel endings are usually part of the Hungarian stem (ráta, hiba);
-# stripping them turns base forms into unrelated fragments.
-_SKIP_SINGLE_VOWEL_SUFFIXES = frozenset({"a", "e", "i"})
+_HU_STEMMER = snowballstemmer.stemmer("hungarian")
 
 
+@functools.lru_cache(maxsize=8192)
 def strip_hungarian_suffixes(token: str) -> str:
-    """Return a deterministic lemma approximation for one lower-case token.
-
-    Only the longest matching inflectional suffix is removed per token.  This
-    keeps stems such as ``korszak`` and ``ráta`` predictable while still
-    normalising common case/plural endings and restoring stem-final vowel
-    lengthening (``rátával`` -> ``ráta``, ``hibát`` -> ``hiba``).
-    """
+    """Return a deterministic Hungarian stem via Snowball."""
     if not token or any(character.isdigit() for character in token):
         return token
-    current = token
-    stripped_any = False
-    candidate: str | None = None
-    for ending, replacement in _SUFFIX_REWRITES:
-        if (
-            current.endswith(ending)
-            and len(current) - len(ending) >= _MIN_STEM_LENGTH
-        ):
-            rewritten = current[: -len(ending)] + replacement
-            if not rewritten.endswith("-"):
-                candidate = rewritten
-                break
-    if candidate is None:
-        for suffix in _HUNGARIAN_SUFFIXES:
-            if suffix in _SKIP_SINGLE_VOWEL_SUFFIXES:
-                continue
-            if (
-                current.endswith(suffix)
-                and len(current) - len(suffix) >= _MIN_STEM_LENGTH
-            ):
-                stripped = current[: -len(suffix)]
-                if stripped and not stripped.endswith("-"):
-                    candidate = stripped
-                    break
-    if candidate is not None and candidate != current:
-        current = candidate
-        stripped_any = True
-    if (
-        stripped_any
-        and len(current) >= 3
-        and current not in _KEEP_FINAL_LONG_VOWEL
-        and current[-1] in _FINAL_VOWEL_RESTORE
-    ):
-        current = current[:-1] + _FINAL_VOWEL_RESTORE[current[-1]]
-    return current
+    return _HU_STEMMER.stemWord(token.casefold())
 
 
 class DeterministicHungarianAnalyzer:

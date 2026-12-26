@@ -12,9 +12,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from pipeline.artifact_contract import required_phase_outputs, validate_artifact_manifest
 from core.config import RuntimeConfig
-from pipeline.gates import GateManifest
 from core.io_utils import (
     read_json,
     sha256_file,
@@ -22,10 +20,11 @@ from core.io_utils import (
     write_json,
     write_text_atomic,
 )
-from pipeline.phase_contract import CONTRACT_PHASES
-from pipeline.phase_helpers import committed_artifact_path, resolve_translation_path
+from pipeline.state import (
+    CONTRACT_PHASES, committed_artifact_path, load_state, resolve_translation_path,
+    state_entry_usable, swap_directory,
+)
 from pipeline.review_tsv import REVIEW_TSV_COLUMNS
-from core.tex_utils import UNSAFE_TEX_RE
 from core.text_utils import (
     FORBIDDEN_MARKDOWN_MARKERS,
     broken_toc_anchors,
@@ -59,7 +58,7 @@ def _render_summary_md(summary: dict[str, Any]) -> str:
     stats = summary.get("stats", {})
     lines = [
         "# Pipeline Summary", "", f"- Status: {summary.get('status')}",
-        f"- Run ID: {summary.get('run_id', '')}", f"- PDF status: {summary.get('pdf_status')}",
+        f"- Run ID: {summary.get('run_id', '')}",
         f"- Languages: {summary.get('source_language')} -> {summary.get('target_language')}",
         f"- Pages: {stats.get('page_count', 0)}", f"- Objects: {stats.get('object_count', 0)}",
         f"- Segments: {stats.get('segment_count', 0)}", "", "## Gates", "",
@@ -92,19 +91,16 @@ def _render_summary_md(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def collect_gate_status(project: Path, gate_path: Path) -> tuple[dict[str, Any], bool, list[dict[str, Any]]]:
-    gates = GateManifest.load(gate_path)
-    failed = gates.failed_phases(CONTRACT_PHASES)
+def collect_gate_status(project: Path) -> tuple[dict[str, Any], bool, list[dict[str, Any]]]:
+    state = load_state(project)
+    failed = [phase for phase in CONTRACT_PHASES if (state.get(phase) or {}).get("passed") is not True]
     manifest_errors: list[dict[str, Any]] = []
     for phase_name in CONTRACT_PHASES:
-        mpath = project / "project" / "artifacts" / phase_name / "manifest.json"
-        checked = validate_artifact_manifest(
-            mpath, root=project,
-            required_outputs=required_phase_outputs(phase_name),
-            require_passed=True,
-        )
-        if not checked.get("passed"):
-            manifest_errors.append({"phase": phase_name, "errors": checked.get("errors", [])})
+        entry = state.get(phase_name)
+        if entry is None:
+            continue
+        if not state_entry_usable(project, entry):
+            manifest_errors.append({"phase": phase_name, "errors": ["state outputs invalid"]})
     ok = not failed and not manifest_errors
     return {"verified": ok, "failed": failed, "manifest_errors": manifest_errors}, ok, manifest_errors
 
@@ -126,12 +122,6 @@ def _check_deliverable(name: str, path: Path) -> list[dict[str, Any]]:
                 issues.append({"code": "internal_marker_in_deliverable", "name": name})
         for target in broken_toc_anchors(text):
             issues.append({"code": "broken_toc_anchor", "name": name, "anchor": target})
-    elif name.endswith(".tex"):
-        text = data.decode("utf-8", "replace")
-        if "\\begin{document}" not in text or "\\end{document}" not in text:
-            issues.append({"code": "invalid_tex_structure", "name": name})
-        if UNSAFE_TEX_RE.search(text):
-            issues.append({"code": "unsafe_tex_command", "name": name})
     elif name.endswith(".tsv"):
         try:
             rows = list(csv.reader(io.StringIO(data.decode("utf-8")), delimiter="\t"))
@@ -141,13 +131,6 @@ def _check_deliverable(name: str, path: Path) -> list[dict[str, Any]]:
             issues.append({"code": "invalid_tsv_header", "name": name})
         elif any(len(row) != len(REVIEW_TSV_COLUMNS) for row in rows[1:]):
             issues.append({"code": "invalid_tsv_row_width", "name": name})
-    elif name.endswith(".pdf"):
-        if not data.startswith(b"%PDF"):
-            issues.append({"code": "invalid_pdf_header", "name": name})
-        if b"%%EOF" not in data[-4096:]:
-            issues.append({"code": "pdf_missing_eof", "name": name})
-        if b"/Encrypt" in data:
-            issues.append({"code": "pdf_encrypted_or_protected", "name": name})
     elif name.endswith(".docx"):
         try:
             with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
@@ -158,7 +141,7 @@ def _check_deliverable(name: str, path: Path) -> list[dict[str, Any]]:
     return issues
 
 
-def _validate_summary(summary: dict[str, Any], results_dir: Path, summary_md: Path, tex_generated: bool) -> dict[str, Any]:
+def _validate_summary(summary: dict[str, Any], results_dir: Path, summary_md: Path) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     gates = summary.get("gates", {})
     if not gates.get("verified"):
@@ -166,7 +149,7 @@ def _validate_summary(summary: dict[str, Any], results_dir: Path, summary_md: Pa
                        "manifest_errors": gates.get("manifest_errors", [])})
     if summary.get("status") != "complete":
         issues.append({"code": "summary_status_not_complete", "status": summary.get("status")})
-    for key in ("pdf_status", "stats", "phase_timings", "deliverables", "discrepancies", "release", "api_usage"):
+    for key in ("stats", "phase_timings", "deliverables", "discrepancies", "release", "api_usage"):
         if key not in summary:
             issues.append({"code": "summary_missing_field", "field": key})
     deliverables = summary.get("deliverables", {})
@@ -180,13 +163,7 @@ def _validate_summary(summary: dict[str, Any], results_dir: Path, summary_md: Pa
         issues.extend(_check_deliverable(name, path))
     if not summary_md.is_file() or not summary_md.read_text(encoding="utf-8").strip():
         issues.append({"code": "missing_summary_md"})
-    if summary.get("pdf_status") == "published" and "target.pdf" not in deliverables:
-        issues.append({"code": "published_pdf_missing_from_deliverables"})
-    if summary.get("pdf_status") != "published" and "target.pdf" in deliverables:
-        issues.append({"code": "unpublished_pdf_in_deliverables"})
     required = ["source.md", "target.md", "target.docx", "final_approved.tsv"]
-    if tex_generated:
-        required.append("target.tex")
     for name in required:
         if name not in deliverables:
             issues.append({"code": "required_deliverable_missing", "name": name})
@@ -199,8 +176,6 @@ def _summary_qa(summary: dict[str, Any], summary_md: Path) -> dict[str, Any]:
         md = summary_md.read_text(encoding="utf-8")
     except OSError:
         return {"status": "failed", "passed": False, "issues": [{"code": "summary_md_unreadable"}]}
-    if f"PDF status: {summary.get('pdf_status')}" not in md:
-        issues.append({"code": "summary_md_pdf_status_missing"})
     for heading in ("## Gates", "## Phase Timings", "## API Usage", "## Deliverables", "## Discrepancies"):
         if heading not in md:
             issues.append({"code": "summary_md_section_missing", "section": heading})
@@ -222,10 +197,9 @@ def discard_publication_staging(project: Path | str) -> None:
 
 
 def publish_project(project: Path, config: dict[str, Any], run_id: str | None = None) -> dict[str, Any]:
-    gate_path = Path(config.get("gate_path") or (project / "project" / "logs" / "gate_manifest.json"))
     s2_dir = committed_artifact_path(project, "translate")
     s3_dir = committed_artifact_path(project, "export")
-    gates_info, gates_ok, _ = collect_gate_status(project, gate_path)
+    gates_info, gates_ok, _ = collect_gate_status(project)
     p9_dir = s3_dir
     target_doc = read_json(s3_dir / "target_document.json")
     proof = read_json(resolve_translation_path(project, translate_dir=s2_dir))
@@ -241,15 +215,11 @@ def publish_project(project: Path, config: dict[str, Any], run_id: str | None = 
         for image in sorted(images_dir.iterdir()):
             if image.is_file():
                 deliverables_src[f"images/{image.name}"] = image
-    if (p9_dir / "target.tex").is_file():
-        deliverables_src["target.tex"] = p9_dir / "target.tex"
-    if target_doc.get("pdf_status") == "published" and (p9_dir / "target.pdf").is_file():
-        deliverables_src["target.pdf"] = p9_dir / "target.pdf"
     staged_dir = project / f".results.staging-{uuid.uuid4().hex[:8]}"
     staged_dir.mkdir(parents=True, exist_ok=True)
     try:
         return _publish_project_staged(
-            project, config, run_id, gate_path, gates_info, gates_ok,
+            project, config, run_id, gates_info, gates_ok,
             p9_dir, target_doc, proof, deliverables_src, staged_dir,
         )
     except BaseException:
@@ -258,7 +228,7 @@ def publish_project(project: Path, config: dict[str, Any], run_id: str | None = 
 
 
 def _publish_project_staged(
-    project: Path, config: dict[str, Any], run_id: str | None, gate_path: Path,
+    project: Path, config: dict[str, Any], run_id: str | None,
     gates_info: dict[str, Any], gates_ok: bool, p9_dir: Path, target_doc: dict[str, Any],
     proof: dict[str, Any], deliverables_src: dict[str, Path], staged_dir: Path,
 ) -> dict[str, Any]:
@@ -271,12 +241,6 @@ def _publish_project_staged(
         write_bytes_atomic(dest, src.read_bytes())
         published[name] = {"path": f"results/{name}", "sha256": sha256_file(dest), "size": dest.stat().st_size}
     discrepancies: list[dict[str, Any]] = []
-    reconciled_path = committed_artifact_path(project, "ingest", "reconciled.json")
-    if reconciled_path.is_file():
-        reconciled = read_json(reconciled_path)
-        discrepancies.extend(reconciled.get("discrepancies", []))
-        discrepancies.extend({"page": r.get("page"), "code": r.get("code"), "resolution": "unresolved"}
-                             for r in reconciled.get("unresolved", []))
     pages = target_doc.get("pages", [])
     rt = RuntimeConfig.from_mapping(config)
     summary = {
@@ -286,7 +250,6 @@ def _publish_project_staged(
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "source_language": proof.get("source_language") or rt.source_language,
         "target_language": proof.get("target_language") or rt.target_language,
-        "pdf_status": target_doc.get("pdf_status", "not_requested"),
         "stats": {"page_count": len(pages),
                   "object_count": sum(len(p.get("objects", [])) for p in pages),
                   "segment_count": len(proof.get("segments", []))},
@@ -294,7 +257,7 @@ def _publish_project_staged(
         "api_usage": aggregate_api_usage(project),
         "gates": gates_info,
         "discrepancies": discrepancies,
-        "release": {"schema_version": 1, "pdf_status": target_doc.get("pdf_status", "not_requested"),
+        "release": {"schema_version": 1,
                     "deliverables": sorted(published.keys()), "editable": True},
         "deliverables": published,
     }
@@ -302,7 +265,7 @@ def _publish_project_staged(
     summary_md = staged_dir / "summary.md"
     write_json(summary_json, summary)
     write_text_atomic(summary_md, _render_summary_md(summary))
-    v = _validate_summary(summary, staged_dir, summary_md, "target.tex" in deliverables_src)
+    v = _validate_summary(summary, staged_dir, summary_md)
     q = _summary_qa(summary, summary_md)
     if not (v.get("passed") and q.get("passed")):
         shutil.rmtree(staged_dir, ignore_errors=True)
@@ -324,19 +287,7 @@ def _publish_project_staged(
 
 def publish_release(project: Path, staged_results_dir: Path) -> Path | None:
     """Swap a validated staged results directory into results as one release."""
-    dest_dir = Path(project) / "results"
-    dest_dir.parent.mkdir(parents=True, exist_ok=True)
-    backup: Path | None = None
-    if dest_dir.exists():
-        backup = dest_dir.with_name(f".results.backup-{uuid.uuid4().hex[:8]}")
-        os.rename(dest_dir, backup)
-    try:
-        os.rename(staged_results_dir, dest_dir)
-    except BaseException:
-        if backup is not None and backup.exists() and not dest_dir.exists():
-            os.rename(backup, dest_dir)
-        raise
-    return backup
+    return swap_directory(Path(staged_results_dir), Path(project) / "results")
 
 
 def rollback_release(project: Path, backup: Path | None) -> None:

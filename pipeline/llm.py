@@ -14,7 +14,6 @@ from core.llm_transport import (
     PROVIDER_PROFILES,
     ProviderHTTPError,
     chat,
-    compute_cost_usd,
     provider_profile,
     resolve_settings,
 )
@@ -329,6 +328,38 @@ def add_provider_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _resolve_strong_provider_config(
+    args: argparse.Namespace,
+    settings: Mapping[str, Any],
+    main_provider: str,
+    main_base_url: str,
+    main_api_key_env: str,
+    main_api: str,
+) -> dict[str, Any]:
+    strong_model = getattr(args, "strong_model", None) or settings.get("llm_strong_model") or ""
+    if not strong_model:
+        return {}
+    out: dict[str, Any] = {"llm_strong_model": strong_model}
+    s_prov = getattr(args, "strong_provider", None) or settings.get("llm_strong_provider")
+    s_url = getattr(args, "strong_base_url", None) or settings.get("llm_strong_base_url")
+    s_env = getattr(args, "strong_api_key_env", None) or settings.get("llm_strong_api_key_env")
+    s_api = getattr(args, "strong_api", None) or settings.get("llm_strong_api")
+    if not (s_prov or s_url or s_env or s_api):
+        return out
+    resolved_prov = s_prov or main_provider
+    profile = provider_profile(resolved_prov)
+    same = resolved_prov == main_provider
+    out["llm_strong_provider"] = resolved_prov
+    base_url = s_url or (main_base_url if same else profile.get("base_url") or "")
+    if base_url:
+        out["llm_strong_base_url"] = base_url
+    key_env = s_env or (main_api_key_env if same else profile.get("api_key_env") or "")
+    if key_env:
+        out["llm_strong_api_key_env"] = key_env
+    out["llm_strong_api"] = s_api or (main_api if same else profile.get("api")) or "chat"
+    return out
+
+
 def build_provider_config(args: argparse.Namespace) -> dict[str, Any]:
     """Build normalized LLM provider configuration keys from parsed CLI args."""
     if getattr(args, "mock_mode", False):
@@ -338,28 +369,22 @@ def build_provider_config(args: argparse.Namespace) -> dict[str, Any]:
     raw_base_url = getattr(args, "base_url", None)
     raw_provider = getattr(args, "provider", None)
     settings_provider = str(settings.get("llm_provider") or DEFAULT_PROVIDER)
-    if raw_provider:
-        provider = raw_provider
-    elif raw_base_url:
-        provider = "openai-compatible"
-    else:
-        provider = settings_provider
-    same_as_settings_provider = provider == settings_provider
+    provider = raw_provider or ("openai-compatible" if raw_base_url else settings_provider)
+    same_settings = provider == settings_provider
     profile = provider_profile(provider)
-    settings_base_url = (
-        str(settings.get("llm_base_url") or "") if same_as_settings_provider else ""
+    base_url = raw_base_url if raw_base_url is not None else (
+        str(settings.get("llm_base_url") or "") if same_settings else ""
     )
-    base_url = raw_base_url if raw_base_url is not None else settings_base_url
     if base_url:
         config["llm_base_url"] = base_url
     main_api_key_env = (
         getattr(args, "api_key_env", None)
-        or (str(settings.get("llm_api_key_env") or "") if same_as_settings_provider else "")
+        or (str(settings.get("llm_api_key_env") or "") if same_settings else "")
         or profile.get("api_key_env") or ""
     )
     main_api = (
         getattr(args, "api", None)
-        or (str(settings.get("llm_api") or "") if same_as_settings_provider else "")
+        or (str(settings.get("llm_api") or "") if same_settings else "")
         or profile.get("api") or "chat"
     )
     main_base_url = base_url or profile.get("base_url") or ""
@@ -369,72 +394,28 @@ def build_provider_config(args: argparse.Namespace) -> dict[str, Any]:
         model = settings.get("llm_model") or DEFAULT_MODEL
     if model:
         config["llm_model"] = model
-
-    strong_model = getattr(args, "strong_model", None)
-    if strong_model is None:
-        strong_model = settings.get("llm_strong_model") or ""
-    if strong_model:
-        config["llm_strong_model"] = strong_model
-        strong_provider_arg = (
-            getattr(args, "strong_provider", None) or settings.get("llm_strong_provider")
-        )
-        strong_base_url = (
-            getattr(args, "strong_base_url", None) or settings.get("llm_strong_base_url")
-        )
-        strong_key_env = (
-            getattr(args, "strong_api_key_env", None) or settings.get("llm_strong_api_key_env")
-        )
-        strong_api = getattr(args, "strong_api", None) or settings.get("llm_strong_api")
-        if strong_provider_arg or strong_base_url or strong_key_env or strong_api:
-            strong_provider = strong_provider_arg or provider
-            strong_profile = provider_profile(strong_provider)
-            same_provider = strong_provider == provider
-            config["llm_strong_provider"] = strong_provider
-            if strong_base_url:
-                config["llm_strong_base_url"] = strong_base_url
-            elif same_provider:
-                if main_base_url:
-                    config["llm_strong_base_url"] = main_base_url
-            elif strong_profile.get("base_url"):
-                config["llm_strong_base_url"] = strong_profile["base_url"]
-            if strong_key_env:
-                config["llm_strong_api_key_env"] = strong_key_env
-            elif same_provider:
-                if main_api_key_env:
-                    config["llm_strong_api_key_env"] = main_api_key_env
-            elif strong_profile.get("api_key_env"):
-                config["llm_strong_api_key_env"] = strong_profile["api_key_env"]
-            config["llm_strong_api"] = (
-                strong_api
-                or (main_api if same_provider else strong_profile.get("api"))
-                or "chat"
-            )
+    config.update(_resolve_strong_provider_config(
+        args, settings, provider, main_base_url, main_api_key_env, main_api,
+    ))
 
     service_tier_arg = getattr(args, "service_tier", None)
     effort_arg = getattr(args, "effort", None)
-    if model or strong_model:
+    if model or config.get("llm_strong_model"):
         config["llm_provider"] = provider
         if main_base_url:
             config["llm_base_url"] = main_base_url
         if main_api_key_env:
             config["llm_api_key_env"] = main_api_key_env
-        api = main_api
-        config["llm_api"] = api
-        settings_tier = (
-            str(settings.get("llm_service_tier") or "") if same_as_settings_provider else ""
+        config["llm_api"] = main_api
+        s_tier = str(settings.get("llm_service_tier") or "") if same_settings else ""
+        s_effort = str(settings.get("llm_effort") or "") if same_settings else ""
+        service_tier = (
+            service_tier_arg if service_tier_arg is not None
+            else (s_tier or profile.get("service_tier") if main_api == "responses" else "")
         )
-        settings_effort = (
-            str(settings.get("llm_effort") or "") if same_as_settings_provider else ""
-        )
-        if service_tier_arg is not None:
-            service_tier = service_tier_arg
-        elif api == "responses":
-            service_tier = settings_tier or profile.get("service_tier")
-        else:
-            service_tier = ""
         if service_tier:
             config["llm_service_tier"] = service_tier
-        effort = effort_arg if effort_arg is not None else (settings_effort or profile.get("effort"))
+        effort = effort_arg if effort_arg is not None else (s_effort or profile.get("effort"))
         if effort:
             config["llm_effort"] = effort
     else:
@@ -501,14 +482,6 @@ def build_provider_callables(config: Mapping[str, Any], project: Path | None = N
     providers: dict[str, Callable[..., Any]] = {
         "translator": llm_translate_callable(text_config, project),
         "vision_caller": llm_vision_callable(config, project),
-        "verification_vision_caller": llm_vision_callable(
-            {**dict(config), "llm_prompt_version": str(config.get("llm_verification_prompt_version") or "verify-v1")},
-            project,
-        ),
-        "figure_verification_caller": llm_vision_callable(
-            {**dict(config), "llm_prompt_version": str(config.get("llm_figure_verification_prompt_version") or "figure-verify-v1")},
-            project,
-        ),
         "proofreader": llm_proofread_callable(text_config, project),
         "rule_distiller": llm_rule_distiller_callable(text_config, project),
     }
@@ -523,10 +496,6 @@ def build_provider_callables(config: Mapping[str, Any], project: Path | None = N
     return providers
 
 
-# Retained for existing regression tests importing _cost_usd directly.
-_cost_usd = compute_cost_usd
-
-
 __all__ = [
     "DEFAULT_MODEL",
     "DEFAULT_PROVIDER",
@@ -538,7 +507,6 @@ __all__ = [
     "TRANSLATE_SYSTEM",
     "VISION_SYSTEM",
     "ProviderHTTPError",
-    "_cost_usd",
     "add_provider_args",
     "build_provider_callables",
     "build_provider_config",

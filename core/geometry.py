@@ -38,55 +38,6 @@ def bbox_intersection(a: Sequence[float] | None, b: Sequence[float] | None) -> f
     return ix * iy
 
 
-def bbox_iou(a: Sequence[float] | None, b: Sequence[float] | None) -> float:
-    """Return the Intersection-over-Union (IoU) of two bounding boxes."""
-    if not a or not b or len(a) != 4 or len(b) != 4:
-        return 0.0
-    try:
-        inter = bbox_intersection(a, b)
-        union = bbox_area(a) + bbox_area(b) - inter
-    except (TypeError, ValueError):
-        return 0.0
-    return inter / union if union > 0 else 0.0
-
-
-def bbox_overlap_ratio(
-    a: Sequence[float] | None,
-    b: Sequence[float] | None,
-    *,
-    margin: float = 0.0,
-) -> float:
-    """Return intersection area divided by the smaller box area (optional margin on b)."""
-    if not a or not b or len(a) != 4 or len(b) != 4:
-        return 0.0
-    expanded = [
-        float(b[0]) - margin,
-        float(b[1]) - margin,
-        float(b[2]) + margin,
-        float(b[3]) + margin,
-    ]
-    denom = min(bbox_area(a), bbox_area(expanded))
-    return bbox_intersection(a, expanded) / denom if denom > 0 else 0.0
-
-
-def x_overlap_ratio(a: Sequence[float], b: Sequence[float]) -> float:
-    """Return horizontal overlap divided by the narrower box width."""
-    inter = max(0.0, min(float(a[2]), float(b[2])) - max(float(a[0]), float(b[0])))
-    denom = min(max(0.0, float(a[2]) - float(a[0])), max(0.0, float(b[2]) - float(b[0])))
-    return inter / denom if denom > 0 else 0.0
-
-
-def boxes_overlap(a: Sequence[float], b: Sequence[float], *, margin: float = 0.0) -> bool:
-    """Return True if boxes overlap when expanded by margin."""
-    return not (
-        float(a[2]) < float(b[0]) - margin
-        or float(a[0]) > float(b[2]) + margin
-        or float(a[3]) < float(b[1]) - margin
-        or float(a[1]) > float(b[3]) + margin
-    )
-
-
-
 def page_origin_offset(page: Any) -> tuple[float, float]:
     """Return the (x0, y0) origin offset of a page rect, defaulting to (0.0, 0.0)."""
     try:
@@ -155,7 +106,6 @@ def validate_bbox_on_page(
 
 
 __all__ = [
-    "bbox_area", "bbox_intersection", "bbox_iou", "bbox_overlap_ratio",
-    "boxes_overlap", "is_number", "normalize_page_origin",
-    "page_origin_offset", "parse_bbox", "validate_bbox_on_page", "x_overlap_ratio",
+    "bbox_area", "bbox_intersection", "is_number", "normalize_page_origin",
+    "page_origin_offset", "parse_bbox", "validate_bbox_on_page",
 ]

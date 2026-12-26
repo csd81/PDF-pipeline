@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 
@@ -42,12 +41,7 @@ class ReverseTranslationProvider(Protocol):
     def __call__(self, target_text: str, source_language: str, target_language: str) -> str | Mapping[str, Any]: ...
 
 
-@runtime_checkable
-class TexCompiler(Protocol):
-    def __call__(self, tex_path: Path) -> bytes: ...
-
-
 __all__ = [
-    "ProofreadingProvider", "ReverseTranslationProvider", "TexCompiler",
+    "ProofreadingProvider", "ReverseTranslationProvider",
     "TranslationProvider", "VisionProvider", "validate_text_provider_result",
 ]

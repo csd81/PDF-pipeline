@@ -5,9 +5,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from core.numeric_validation import numeric__equal
-from pipeline.pre_translation import check_protected_and_glossary
-from pipeline.quality_adapter import quality_hard_issues
+from quality.checks import quality_hard_issues
 from pipeline.semantic_qa import negation_mismatch
 
 
@@ -20,6 +18,7 @@ def validate_candidate_text(
     target_language: str = "hu",
     glossary: Mapping[str, Any] | None = None,
     terminology_dir: Path | str | None = None,
+    is_override: bool = False,
 ) -> dict[str, Any]:
     """Run fast deterministic pipeline gates on a single reviewer draft."""
     src = str(source_text or "")
@@ -40,24 +39,8 @@ def validate_candidate_text(
 
     issues: list[dict[str, Any]] = []
 
-    numbers_ok = numeric__equal(
-        src, cand, source_lang=source_language, target_lang=target_language
-    )
-    if not numbers_ok:
-        issues.append({
-            "code": "numeric_mismatch",
-            "message": "Numeric values differ from the source text.",
-        })
-
     seg = [{"segment_id": segment_id, "source_text": src, "target_text": cand}]
-    pg_issues = check_protected_and_glossary(seg, glossary=glossary or {})
-    protected_ok = not any(
-        i.get("code") in {"protected_token_missing", "named_entity_missing"}
-        for i in pg_issues
-    )
-    glossary_ok = not any(i.get("code") == "glossary_term_missing" for i in pg_issues)
-    issues.extend(pg_issues)
-
+    override_map = {segment_id: cand} if is_override else None
     hard_cfg: dict[str, Any] = {"glossary": dict(glossary or {})}
     if terminology_dir is not None:
         hard_cfg["terminology_dir"] = str(terminology_dir)
@@ -66,9 +49,14 @@ def validate_candidate_text(
         hard_cfg,
         source_language=source_language,
         target_language=target_language,
+        decisions=override_map,
     )
-    math_term_ok = len(hard_issues) == 0
     issues.extend(hard_issues)
+    codes = {str(issue.get("code") or "") for issue in hard_issues}
+    numbers_ok = not (codes & {"STRUCT_NUMBER_UNIT_MISMATCH", "numeric_mismatch"})
+    protected_ok = not (codes & {"protected_token_missing", "named_entity_missing"})
+    glossary_ok = not (codes & {"glossary_term_missing", "TERM_GLOSSARY_MISS"})
+    math_term_ok = len(hard_issues) == 0
 
     neg_ok = not negation_mismatch(
         src, cand, source_language=source_language, target_language=target_language

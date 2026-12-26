@@ -44,7 +44,6 @@ _USAGE_METRIC_KEYS = frozenset({
     "cached_tokens",
     "max_tokens",
     "llm_max_output_tokens",
-    "estimated_input_tokens",
 })
 
 

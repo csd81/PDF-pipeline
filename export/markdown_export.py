@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Any
 from core.furniture import is_page_furniture
 from core.io_utils import read_json, write_bytes_atomic, write_text_atomic
-from pipeline.phase_contract import resolve_resource_limits
+from pipeline.state import resolve_resource_limits
 from core.schema import has_table_cells, kind_group, ordered_page_objects, table_rows
 from core.tex_utils import render_markdown_with_math, unicode_math_to_latex
 from core.text_utils import safe_filename_stem, slugify

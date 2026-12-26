@@ -1,13 +1,12 @@
-"""OpenAI-compatible Responses & Chat Completions HTTP transport and parsing."""
+"""OpenAI SDK Responses & Chat Completions transport and parsing."""
 from __future__ import annotations
 
-import json
 import math
 import os
 from collections.abc import Mapping
 from typing import Any
-from urllib import error as urlerror
-from urllib import request as urlrequest
+
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
 from core.config import ProviderConfig
 from core.errors import ConfigurationError
@@ -90,38 +89,29 @@ def resolve_settings(config: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def post_json(
-    url: str,
-    payload: Mapping[str, Any],
-    api_key: str,
-    timeout_s: float,
-    extra_headers: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+def _sdk_client(
+    settings: Mapping[str, Any],
+    config: Mapping[str, Any],
+) -> OpenAI:
+    base_url = settings["base_url"]
+    if not isinstance(base_url, str) or not base_url.startswith(("https://", "http://")):
         raise ConfigurationError("invalid_llm_base_url")
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    for key, value in (extra_headers or {}).items():
-        if value:
-            headers[str(key)] = str(value)
-    req = urlrequest.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urlrequest.urlopen(req, timeout=timeout_s) as response:  # nosec B310
-            return json.loads(response.read().decode("utf-8"))
-    except urlerror.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read().decode("utf-8", "replace")[:500]
-        except Exception:
-            detail = ""
-        if api_key and detail:
-            detail = detail.replace(api_key, "[REDACTED]")
-        message = f"HTTP {exc.code}" + (f": {detail}" if detail else "")
-        raise ProviderHTTPError(exc.code, message) from exc
-    except (urlerror.URLError, TimeoutError, OSError) as exc:
-        raise ConnectionError(f"provider_transport_error: {type(exc).__name__}") from exc
+    extra_headers: dict[str, str] = {}
+    if settings["provider"].strip().lower() == "openrouter":
+        referer = config.get("llm_http_referer") or os.environ.get("OPENROUTER_HTTP_REFERER")
+        title = config.get("llm_app_title") or os.environ.get("OPENROUTER_X_TITLE")
+        if referer:
+            extra_headers["HTTP-Referer"] = str(referer)
+        if title:
+            extra_headers["X-Title"] = str(title)
+    timeout_s = ProviderConfig.from_mapping(config).timeout_s
+    return OpenAI(
+        api_key=settings["api_key"],
+        base_url=base_url,
+        timeout=timeout_s,
+        max_retries=0,  # Retries are governed centrally by core/execution.py + budget admission
+        default_headers=extra_headers or None,
+    )
 
 
 def compute_cost_usd(
@@ -295,6 +285,22 @@ def parse_chat_completions_output(data: Mapping[str, Any]) -> tuple[str, dict[st
     return content, counts
 
 
+_RESPONSES_KNOWN_KEYS = frozenset({
+    "background", "include", "input", "instructions", "max_output_tokens", "metadata",
+    "model", "parallel_tool_calls", "previous_response_id", "prompt", "prompt_cache_key",
+    "reasoning", "service_tier", "store", "stream", "stream_options", "temperature",
+    "text", "tool_choice", "tools", "top_logprobs", "top_p", "truncation", "user",
+})
+_CHAT_KNOWN_KEYS = frozenset({
+    "audio", "frequency_penalty", "function_call", "functions", "logit_bias", "logprobs",
+    "max_completion_tokens", "max_tokens", "messages", "metadata", "modalities", "model",
+    "n", "parallel_tool_calls", "prediction", "presence_penalty", "prompt_cache_key",
+    "reasoning_effort", "response_format", "seed", "service_tier", "stop", "store",
+    "stream", "stream_options", "temperature", "tool_choice", "tools", "top_logprobs",
+    "top_p", "user", "verbosity", "web_search_options",
+})
+
+
 def send_request(
     payload: Mapping[str, Any],
     settings: Mapping[str, Any],
@@ -306,19 +312,33 @@ def send_request(
     else:
         if not settings["api_key"]:
             raise ConfigurationError("llm_api_key_missing")
-        endpoint = "responses" if settings["api"] == "responses" else "chat/completions"
-        extra_headers: dict[str, str] = {}
-        if settings["provider"].strip().lower() == "openrouter":
-            referer = config.get("llm_http_referer") or os.environ.get("OPENROUTER_HTTP_REFERER")
-            title = config.get("llm_app_title") or os.environ.get("OPENROUTER_X_TITLE")
-            if referer:
-                extra_headers["HTTP-Referer"] = str(referer)
-            if title:
-                extra_headers["X-Title"] = str(title)
-        timeout_s = ProviderConfig.from_mapping(config).timeout_s
-        data = post_json(
-            f"{settings['base_url']}/{endpoint}", payload, settings["api_key"], timeout_s, extra_headers,
-        )
+        client = _sdk_client(settings, config)
+        try:
+            body = dict(payload)
+            if settings["api"] == "responses":
+                known = _RESPONSES_KNOWN_KEYS
+                extra = {k: body.pop(k) for k in list(body) if k not in known}
+                if extra:
+                    body["extra_body"] = {**dict(body.get("extra_body") or {}), **extra}
+                resp = client.responses.create(**body)
+            else:
+                known = _CHAT_KNOWN_KEYS
+                extra = {k: body.pop(k) for k in list(body) if k not in known}
+                if extra:
+                    body["extra_body"] = {**dict(body.get("extra_body") or {}), **extra}
+                resp = client.chat.completions.create(**body)
+            data = resp.model_dump()
+        except APIStatusError as exc:
+            detail = str(exc.message or "")[:500]
+            api_key = settings["api_key"]
+            if api_key and detail:
+                detail = detail.replace(api_key, "[REDACTED]")
+            message = f"HTTP {exc.status_code}" + (f": {detail}" if detail else "")
+            raise ProviderHTTPError(exc.status_code, message) from exc
+        except (APIConnectionError, APITimeoutError, TimeoutError, OSError) as exc:
+            raise ConnectionError(f"provider_transport_error: {type(exc).__name__}") from exc
+        finally:
+            client.close()
     if not isinstance(data, Mapping):
         raise RuntimeError("llm_response_invalid")
     return data
@@ -384,7 +404,6 @@ __all__ = [
     "compute_cost_usd",
     "parse_chat_completions_output",
     "parse_responses_output",
-    "post_json",
     "provider_profile",
     "resolve_settings",
     "send_request",

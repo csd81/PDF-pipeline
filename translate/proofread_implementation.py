@@ -4,7 +4,7 @@ from typing import Any
 from core.config import RuntimeConfig
 from pipeline.decisions import decisions_file, load_decisions
 from core.io_utils import read_json, write_json
-from pipeline.phase_helpers import committed_artifact_path
+from pipeline.state import committed_artifact_path
 from core.protocols import ProofreadingProvider
 from core.schema import flatten_table_rows, table_rows
 from core.execution import invoke_tracked_callable, run_bounded
@@ -33,9 +33,7 @@ def proofread(
         sid = seg["segment_id"]
         if sid in decisions:
             targets.append(decisions[sid])
-        elif seg.get("furniture"):
-            targets.append(str(seg.get("target_text") or seg.get("source_text") or ""))
-        elif seg.get("classification") == "protected":
+        elif seg.get("furniture") or seg.get("classification") == "protected":
             targets.append(str(seg.get("target_text") or seg.get("source_text") or ""))
         elif isinstance(seg.get("target_table"), dict):
             # Preserve structured cell translations; they were generated and

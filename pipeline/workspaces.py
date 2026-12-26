@@ -72,15 +72,18 @@ def write_workspace_sources(workspace: Path | str, paths: Sequence[Path | str]) 
     return sources_path
 
 
-def _ingest_manifest_sources(workspace: Path) -> list[Path]:
-    manifest_path = workspace / "project" / "artifacts" / "ingest" / "manifest.json"
-    if not manifest_path.is_file():
-        return []
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    inputs = data.get("inputs") if isinstance(data, dict) else None
+def manifest_source_paths(workspace: Path) -> list[Path]:
+    """Return ordered existing source files recorded in state.json."""
+    inputs = None
+    candidate = workspace / "project" / "state.json"
+    if candidate.is_file():
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        raw = data.get("ingest", {}).get("inputs") if isinstance(data, dict) else None
+        if isinstance(raw, dict):
+            inputs = raw
     if not isinstance(inputs, dict):
         return []
     keys = sorted(
@@ -138,7 +141,7 @@ def workspace_source_paths(workspace: Path | str) -> list[Path]:
     if upload_files:
         return upload_files
 
-    manifest_sources = _ingest_manifest_sources(root)
+    manifest_sources = manifest_source_paths(root)
     if manifest_sources:
         return manifest_sources
 
@@ -267,6 +270,7 @@ __all__ = [
     "create_empty_workspace",
     "create_upload_workspace",
     "create_upload_workspace_many",
+    "manifest_source_paths",
     "normalize_project_name",
     "resolve_workspaces_dir",
     "workspace_source_paths",

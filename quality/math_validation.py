@@ -15,7 +15,18 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from quality.models import Category, Detector, QualityIssue, Severity
+from pylatexenc.latexwalker import (
+    LatexCharsNode,
+    LatexCommentNode,
+    LatexEnvironmentNode,
+    LatexGroupNode,
+    LatexMacroNode,
+    LatexSpecialsNode,
+    LatexWalker,
+    LatexWalkerParseError,
+)
+
+from quality.checks import Category, Detector, QualityIssue, Severity
 
 # Matches display/inline LaTeX math and common numbered/unnumbered math environments.
 _MATH_BLOCK_RE = re.compile(
@@ -36,9 +47,6 @@ _COSMETIC_SPACING_MACROS = frozenset(
 # Macros whose brace argument contains natural-language prose allowed to be translated.
 _TRANSLATABLE_TEXT_MACROS = frozenset(
     {r"\text", r"\textrm", r"\textbf", r"\textit", r"\mbox"}
-)
-_TRANSLATABLE_TEXT_MACROS_ORDERED = tuple(
-    sorted(_TRANSLATABLE_TEXT_MACROS, key=len, reverse=True)
 )
 
 # Macros whose brace argument is an invariant identifier (must never be translated).
@@ -100,14 +108,10 @@ _OPERATORS = frozenset(
         r"\leftrightarrow",
     }
 )
-_TOKEN_RE = re.compile(
-    r"(?P<comment>%[^\n]*)"
-    r"|(?P<newline>\\\\)"
-    r"|(?P<macro>\\[A-Za-z]+|\\.)"
-    r"|(?P<number>\d+(?:\.\d+)?)"
+_ATOM_RE = re.compile(
+    r"(?P<number>\d+(?:\.\d+)?)"
     r"|(?P<var>[A-Za-z])"
     r"|(?P<op>[+\-=<>*^_/{}()\[\]&|,;:!])"
-    r"|(?P<ws>\s+)"
 )
 
 
@@ -162,106 +166,165 @@ def mask_math_spans(text: str) -> str:
     return "".join(chars)
 
 
-def _extract_brace_group(text: str, pos: int) -> tuple[str, int] | None:
-    """Extract a balanced {...} group starting at pos, returning (content, next_pos)."""
-    if pos >= len(text) or text[pos] != "{":
+def _walk_nodes(tex: str) -> list[object]:
+    nodes, _, _ = LatexWalker(tex, tolerant_parsing=True).get_latex_nodes()
+    return list(nodes or [])
+
+
+def _first_group_arg(node: LatexMacroNode) -> LatexGroupNode | None:
+    if node.nodeargd is None:
         return None
-    depth = 0
-    start = pos + 1
-    i = pos
-    while i < len(text):
-        ch = text[i]
-        if ch == "\\" and i + 1 < len(text):
-            i += 2
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start:i], i + 1
-        i += 1
+    for arg in node.nodeargd.argnlist or ():
+        if isinstance(arg, LatexGroupNode):
+            return arg
     return None
 
 
-def _match_translatable_macro(tex: str, pos: int) -> str | None:
-    """Return the translatable macro starting at pos, respecting macro-name bounds."""
-    for macro in _TRANSLATABLE_TEXT_MACROS_ORDERED:
-        if not tex.startswith(macro, pos):
-            continue
-        end = pos + len(macro)
-        if end == len(tex) or not tex[end].isalpha():
-            return macro
-    return None
+def _node_args(node: LatexMacroNode | LatexEnvironmentNode) -> list[object]:
+    if node.nodeargd is None:
+        return []
+    return [arg for arg in (node.nodeargd.argnlist or ()) if arg is not None]
+
+
+def _group_delimiters(node: LatexGroupNode) -> tuple[str, str]:
+    return ("[", "]") if node.latex_verbatim().startswith("[") else ("{", "}")
+
+
+def _contains_translatable(nodes: Sequence[object]) -> bool:
+    for node in nodes:
+        if isinstance(node, LatexMacroNode):
+            if f"\\{node.macroname}" in _TRANSLATABLE_TEXT_MACROS or _contains_translatable(_node_args(node)):
+                return True
+        elif isinstance(node, LatexEnvironmentNode):
+            if _contains_translatable(_node_args(node)) or _contains_translatable(node.nodelist or ()):
+                return True
+        elif isinstance(node, LatexGroupNode) and _contains_translatable(node.nodelist or ()):
+            return True
+    return False
+
+
+def _render_macro_raw(node: LatexMacroNode, *, allow_translatable: bool) -> str:
+    macro = f"\\{node.macroname}"
+    if allow_translatable and macro in _TRANSLATABLE_TEXT_MACROS and _first_group_arg(node) is not None:
+        return f"{macro}{{<TEXT>}}"
+    args = _node_args(node)
+    if allow_translatable and _contains_translatable(args):
+        return macro + _render_raw_nodes(args, allow_translatable=True)
+    return node.latex_verbatim()
+
+
+def _render_raw_nodes(nodes: Sequence[object], *, allow_translatable: bool) -> str:
+    out: list[str] = []
+    for node in nodes:
+        if isinstance(node, LatexMacroNode):
+            out.append(_render_macro_raw(node, allow_translatable=allow_translatable))
+        elif isinstance(node, LatexEnvironmentNode):
+            args = _render_raw_nodes(_node_args(node), allow_translatable=allow_translatable)
+            inner = _render_raw_nodes(node.nodelist or (), allow_translatable=allow_translatable)
+            out.append(f"\\begin{{{node.environmentname}}}{args}{inner}\\end{{{node.environmentname}}}")
+        elif isinstance(node, LatexGroupNode):
+            open_delim, close_delim = _group_delimiters(node)
+            inner = _render_raw_nodes(node.nodelist or (), allow_translatable=allow_translatable)
+            out.append(f"{open_delim}{inner}{close_delim}")
+        else:
+            out.append(node.latex_verbatim())
+    return "".join(out)
 
 
 def _normalize_raw_tex(tex: str, *, allow_translatable_text_macros: bool) -> str:
     """Normalize cosmetic whitespace and optionally mask translatable \\text{...} prose."""
-    out: list[str] = []
-    i = 0
-    n = len(tex)
-    while i < n:
-        if allow_translatable_text_macros and tex[i] == "\\":
-            matched = _match_translatable_macro(tex, i)
-            if matched is not None:
-                j = i + len(matched)
-                while j < n and tex[j].isspace():
-                    j += 1
-                group = _extract_brace_group(tex, j)
-                if group is not None:
-                    _, next_pos = group
-                    out.append(f"{matched}{{<TEXT>}}")
-                    i = next_pos
-                    continue
-        if tex[i].isspace():
-            if out and not out[-1].endswith(" "):
-                out.append(" ")
-            i += 1
+    try:
+        rendered = _render_raw_nodes(_walk_nodes(tex), allow_translatable=allow_translatable_text_macros)
+    except LatexWalkerParseError:
+        rendered = tex
+    return " ".join(rendered.split())
+
+
+def _emit_chars(raw: str, tokens: list[str]) -> None:
+    for part in raw.split():
+        pos = 0
+        while pos < len(part):
+            match = _ATOM_RE.match(part, pos)
+            if match is not None:
+                tokens.append(match.group(0))
+                pos = match.end()
+            else:
+                tokens.append(part[pos])
+                pos += 1
+
+
+def _emit_macro_group(
+    macro: str, group: LatexGroupNode | None, tokens: list[str], *, allow_translatable: bool,
+) -> bool:
+    if group is None:
+        return False
+    if allow_translatable and macro in _TRANSLATABLE_TEXT_MACROS:
+        tokens.append(f"{macro}{{<TEXT>}}")
+        return True
+    if macro in _INVARIANT_ID_MACROS:
+        inner = "".join(child.latex_verbatim() for child in (group.nodelist or ())).strip()
+        tokens.append(f"{macro}{{{inner}}}")
+        return True
+    return False
+
+
+def _emit_macro_tokens(
+    node: LatexMacroNode, nodes: Sequence[object], index: int,
+    tokens: list[str], *, allow_translatable: bool,
+) -> int:
+    macro = f"\\{node.macroname}"
+    if macro in _COSMETIC_SPACING_MACROS:
+        return index
+    group = _first_group_arg(node)
+    needs_group = macro in _INVARIANT_ID_MACROS or (
+        allow_translatable and macro in _TRANSLATABLE_TEXT_MACROS
+    )
+    if group is None and needs_group and index < len(nodes) and isinstance(nodes[index], LatexGroupNode):
+        group = nodes[index]
+        index += 1
+    if _emit_macro_group(macro, group, tokens, allow_translatable=allow_translatable):
+        return index
+    tokens.append(macro)
+    _emit_node_tokens(_node_args(node), tokens, allow_translatable=allow_translatable)
+    return index
+
+
+def _emit_node_tokens(
+    nodes: Sequence[object], tokens: list[str], *, allow_translatable: bool,
+) -> None:
+    index = 0
+    while index < len(nodes):
+        node = nodes[index]
+        index += 1
+        if isinstance(node, LatexCommentNode):
             continue
-        out.append(tex[i])
-        i += 1
-    return "".join(out).strip()
+        if isinstance(node, LatexCharsNode):
+            _emit_chars(node.chars, tokens)
+        elif isinstance(node, LatexSpecialsNode):
+            _emit_chars(node.specials_chars, tokens)
+        elif isinstance(node, LatexGroupNode):
+            open_delim, close_delim = _group_delimiters(node)
+            tokens.append(open_delim)
+            _emit_node_tokens(node.nodelist or (), tokens, allow_translatable=allow_translatable)
+            tokens.append(close_delim)
+        elif isinstance(node, LatexEnvironmentNode):
+            tokens.append(f"\\begin{{{node.environmentname}}}")
+            _emit_node_tokens(_node_args(node), tokens, allow_translatable=allow_translatable)
+            _emit_node_tokens(node.nodelist or (), tokens, allow_translatable=allow_translatable)
+            tokens.append(f"\\end{{{node.environmentname}}}")
+        elif isinstance(node, LatexMacroNode):
+            index = _emit_macro_tokens(node, nodes, index, tokens, allow_translatable=allow_translatable)
 
 
 def tokenize_math(
     tex: str, *, allow_translatable_text_macros: bool = True
 ) -> tuple[str, ...]:
-    """Produce an ordered, normalized token sequence preserving structure and multiplicity."""
+    """Produce an ordered, normalized token sequence via LatexWalker AST traversal."""
     tokens: list[str] = []
-    pos = 0
-    n = len(tex)
-    while pos < n:
-        match = _TOKEN_RE.match(tex, pos)
-        if match is None:
-            tokens.append(tex[pos])
-            pos += 1
-            continue
-        pos = match.end()
-        if match.group("ws") or match.group("comment"):
-            continue
-        macro = match.group("macro")
-        if macro is not None:
-            if macro in _COSMETIC_SPACING_MACROS:
-                continue
-            if allow_translatable_text_macros and macro in _TRANSLATABLE_TEXT_MACROS:
-                while pos < n and tex[pos].isspace():
-                    pos += 1
-                group = _extract_brace_group(tex, pos)
-                if group is not None:
-                    _, pos = group
-                    tokens.append(f"{macro}{{<TEXT>}}")
-                    continue
-            if macro in _INVARIANT_ID_MACROS or macro in (r"\begin", r"\end"):
-                while pos < n and tex[pos].isspace():
-                    pos += 1
-                group = _extract_brace_group(tex, pos)
-                if group is not None:
-                    content, pos = group
-                    tokens.append(f"{macro}{{{content.strip()}}}")
-                    continue
-            tokens.append(macro)
-            continue
-        tokens.append(match.group(0))
+    try:
+        _emit_node_tokens(_walk_nodes(tex), tokens, allow_translatable=allow_translatable_text_macros)
+    except LatexWalkerParseError:
+        _emit_chars(tex, tokens)
     return tuple(tokens)
 
 
